@@ -197,7 +197,7 @@ class MainActivity : Activity() {
         private const val CHUNK_MAGIC = 0xFE
         private const val CHUNK_HEADER_BYTES = 3
         private const val MAX_NOTIFY_CHUNK = 160
-        private const val VERSION = "0.4.1-m2"
+        private const val VERSION = "0.4.2-m2"
         // ESP32 ble_server.c ADV_TURN_MS: how long each advertising payload
         // stays on air before the other payload's turn.
         private const val ADV_TURN_MS = 1500L
@@ -433,7 +433,11 @@ class MainActivity : Activity() {
         confirmButton = Button(this).apply {
             text = "ペアリングを承認（PTTの代替）"
             isEnabled = false
-            setOnClickListener { doConfirm("screen tap") }
+            // doConfirm sends (sendChunked -> notifyOne waits on a latch
+            // and sleeps between chunks); it must not run on the UI
+            // thread, and it must not race the PTT path's use of the
+            // shared notify latch — hence the worker, like the PTT path.
+            setOnClickListener { worker.execute { doConfirm("screen tap") } }
         }
         root.addView(confirmButton)
         tokenStateView = TextView(this).apply { textSize = 13f }
@@ -648,10 +652,14 @@ class MainActivity : Activity() {
 
     private fun log(msg: String) {
         Log.i(TAG, msg)
-        val line = "${timeFmt.format(Date())} $msg"
-        synchronized(logLines) {
-            logLines.addLast(line)
+        // SimpleDateFormat is not thread-safe and log() is called from
+        // the UI, binder, worker and scheduler threads: the format runs
+        // inside the logLines lock, serialized with the deque it feeds.
+        val line = synchronized(logLines) {
+            val l = "${timeFmt.format(Date())} $msg"
+            logLines.addLast(l)
             while (logLines.size > 40) logLines.removeFirst()
+            l
         }
         runOnUiThread {
             logView.text = synchronized(logLines) { logLines.joinToString("\n") }
@@ -670,14 +678,19 @@ class MainActivity : Activity() {
         val conn = activeConn ?: return
         if (!conn.nusSubscribed) return
         if (isSetUp() && conn.mg.proofMatched != true) return
-        val server = gattServer ?: return
         val bytes = (msg + "\n").toByteArray(Charsets.UTF_8)
         val max = minOf(conn.mtu - 3, 512).coerceAtLeast(1)
         val part = if (bytes.size > max) bytes.copyOfRange(0, max) else bytes
         worker.execute {
             try {
-                tx.value = part
-                server.notifyCharacteristicChanged(conn.device, tx, false)
+                // Through notifyOne, not a raw notify: onNotificationSent
+                // carries no characteristic, so this notification's late
+                // callback could otherwise release the latch a paced send
+                // (notifyOne) is waiting on and defeat its pacing. Paced
+                // like every other send, the mirror's own callback is
+                // consumed before the task ends and nothing of the
+                // mirror's is left outstanding.
+                notifyOne(conn, tx, part)
             } catch (e: Exception) {
                 // silent by design
             }
@@ -1712,18 +1725,24 @@ class MainActivity : Activity() {
                     delayedDisconnect(conn)
                 }
             }
+            // The confirmation gate precedes every sensitive action
+            // (ble_setup.py's dispatch order): an unconfirmed client
+            // hears error_pairing_confirm_required and nothing else —
+            // an unpair must not wipe the stored credentials first, and
+            // a provision_v2 must not reach payload validation first.
+            action in SENSITIVE_ACTIONS && !pairing.confirmed ->
+                sendStatus(conn, "error_pairing_confirm_required")
             action == "provision_v2" && obj != null -> handleProvision(conn, obj)
             action == "unpair" -> {
                 log("pairing: unpair received; clearing stored credentials")
                 clearStoredCredentials()
+                invalidateProofsOnAllConns("unpair")
                 pairing.reset()
                 plaintextBlocked = false
                 refreshConfirmUi()
                 updateStatus("unpaired")
                 refreshAdvertising()
             }
-            action in SENSITIVE_ACTIONS && !pairing.confirmed ->
-                sendStatus(conn, "error_pairing_confirm_required")
             else -> sendStatus(conn, "error_unknown_action")
         }
     }
@@ -1758,6 +1777,11 @@ class MainActivity : Activity() {
             }
             else -> {
                 storeCredentials(obj)
+                // The commit replaced the token pair and K: proofs made
+                // with the old K on live connections stop counting
+                // (protocols/README), so every live connection forgets
+                // its matched proof and sealed session now.
+                invalidateProofsOnAllConns("provision_v2 committed")
                 // Not part of the reference flow (the sdk_token normally rides
                 // device -> app on pairing_confirmed), but if the app sends
                 // one, keep it like any other credential: value never logged.
@@ -1804,6 +1828,23 @@ class MainActivity : Activity() {
         edit.putBoolean("paired", true)
         edit.putLong("paired_at_ms", System.currentTimeMillis())
         edit.apply()
+    }
+
+    /**
+     * protocols/README: once a provision_v2 commits — and likewise when
+     * an unpair wipes the pair — "a token proof made with the old K on a
+     * live musegadgets connection no longer counts". Rewriting the
+     * stored K in prefs is not enough: each live connection's
+     * MgConnection keeps its own matched proof and the sealed session
+     * built on it, so reset them all. (A session credentials_update is
+     * NOT a commit and never triggers this: K is frozen at setup.)
+     */
+    private fun invalidateProofsOnAllConns(why: String) {
+        val live = synchronized(conns) { conns.values.toList() }
+        for (c in live) c.mg.resetProofAndSession()
+        if (live.isNotEmpty()) {
+            log("mg: proof/session invalidated on ${live.size} live connection(s) ($why)")
+        }
     }
 
     private fun clearStoredCredentials() {

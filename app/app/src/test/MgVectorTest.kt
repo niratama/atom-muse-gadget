@@ -283,6 +283,32 @@ private fun compareFrames(
     return null
 }
 
+/**
+ * The exchanges this harness is known to diverge on, and why (name ->
+ * category). Anything outside this list must match byte-for-byte; an
+ * entry that starts passing makes the whitelist stale, which the
+ * passed-count check at the end of sessionSuite fails on purpose.
+ *  - credentials_wait (2): the reference Recorder can hold a
+ *    credentials_saved answer back until room frees up (its "buffer"
+ *    event); our device answers immediately, so at step 1 we send a
+ *    frame the reference has not sent yet. The harness has no buffer
+ *    event to drive, so the models cannot be made to agree here.
+ *  - counters (2): the vectors inject a 'counters' event mid-exchange;
+ *    this harness does not drive that event.
+ *  - device_key (1): the reference device's stored credentials
+ *    document carries a device_key, so the oversized credentials_update
+ *    overflows its 2048-byte stored-document limit and is refused;
+ *    ours holds no device_key, accepts the same update and answers
+ *    with a sealed credentials_saved instead (step 5).
+ */
+private val KNOWN_SESSION_DIVERGENCES = mapOf(
+    "sealed credentials that wait for room at MTU 247" to "credentials_wait",
+    "sealed clear while the credentials wait at MTU 247" to "credentials_wait",
+    "the client's counter at the top at MTU 247" to "counters",
+    "the device's counter at the top at MTU 247" to "counters",
+    "a credentials_update the stored document can't hold at MTU 517" to "device_key"
+)
+
 private fun sessionSuite(dir: String) {
     val root = loadJson("$dir/mg-session-v1.json")
     @Suppress("UNCHECKED_CAST")
@@ -299,6 +325,7 @@ private fun sessionSuite(dir: String) {
     val exchanges = root["exchanges"] as List<Map<String, Any?>>
     var passed = 0
     var diverged = 0
+    val divergedNames = mutableListOf<String>()
     for (ex in exchanges) {
         val name = ex["name"] as String
         val mtu = (ex["mtu"] as Number).toInt()
@@ -372,12 +399,35 @@ private fun sessionSuite(dir: String) {
             println("PASS exchange: $name")
         } else {
             diverged++
-            println("DIVERGED exchange: $name — $problem")
+            divergedNames.add(name)
+            val known = KNOWN_SESSION_DIVERGENCES[name]
+            println(
+                "DIVERGED exchange: $name — $problem" +
+                    if (known != null) " (known harness divergence: $known)" else ""
+            )
         }
     }
     println("session suite: $passed/${exchanges.size} exchanges fully matched, $diverged diverged/stopped (see lines above)")
-    // The front-half scope must fully match at least these exchanges.
     check("session suite ran", exchanges.isNotEmpty())
+    // The whitelist is exact, in both directions: a divergence outside
+    // it is a regression, and a whitelisted exchange that starts
+    // passing (or disappears from the vectors) means the list is stale.
+    val exchangeNames = exchanges.map { it["name"] as String }.toSet()
+    check(
+        "session suite: whitelist names all exist",
+        KNOWN_SESSION_DIVERGENCES.keys.all { it in exchangeNames },
+        "not in vectors: ${KNOWN_SESSION_DIVERGENCES.keys - exchangeNames}"
+    )
+    check(
+        "session suite: no divergence outside the whitelist",
+        divergedNames.all { it in KNOWN_SESSION_DIVERGENCES },
+        "unexpected: ${divergedNames.toSet() - KNOWN_SESSION_DIVERGENCES.keys}"
+    )
+    check(
+        "session suite: passed = total - whitelisted divergences",
+        passed == exchanges.size - KNOWN_SESSION_DIVERGENCES.size,
+        "passed=$passed total=${exchanges.size} whitelist=${KNOWN_SESSION_DIVERGENCES.size}"
+    )
 }
 
 /**

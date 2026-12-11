@@ -283,7 +283,8 @@ class MgConnection(
     private var proofClientNonce: ByteArray? = null
     private var proofDeviceNonce: ByteArray? = null
     private var proofResponded = false
-    var proofMatched = false
+    // Read cross-thread from MainActivity's log mirror, hence @Volatile.
+    @Volatile var proofMatched = false
         private set
 
     // ---- session state (mirrors mg_session_ref.py's Device) ----
@@ -689,7 +690,15 @@ class MgConnection(
         resetProofAndSession()
     }
 
-    private fun resetProofAndSession() {
+    /**
+     * Forget the matched proof and the sealed session built on it.
+     * Internal callers: a fresh token-proof challenge and a proof clear.
+     * External caller: MainActivity, when a provision_v2 commits or an
+     * unpair wipes the stored pair — protocols/README requires that a
+     * proof made with the old K on a live connection no longer counts,
+     * so every live connection's state must be reset at the commit.
+     */
+    fun resetProofAndSession() {
         proofClientNonce = null
         proofDeviceNonce = null
         proofResponded = false
