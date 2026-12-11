@@ -197,7 +197,7 @@ class MainActivity : Activity() {
         private const val CHUNK_MAGIC = 0xFE
         private const val CHUNK_HEADER_BYTES = 3
         private const val MAX_NOTIFY_CHUNK = 160
-        private const val VERSION = "0.4.2-m2"
+        private const val VERSION = "0.4.3-m2-probe"
         // ESP32 ble_server.c ADV_TURN_MS: how long each advertising payload
         // stays on air before the other payload's turn.
         private const val ADV_TURN_MS = 1500L

@@ -269,7 +269,15 @@ class MgConnection(
         const val SET_SPEC_VERSION = 0
         const val SET_PTT_ENABLED = 2
         const val SET_AUDIO_CODEC = 7
+        // Capture rate / bitrate settings (mgcommands.h): u16 values.
+        // NOT offered by this build — the planned LC3 encoder
+        // (lc3-kotlin) is 16 kHz mono only, so there is no 24 kHz or
+        // bitrate choice to accept (see M2-LC3-PLAN.md §2-6). The ids
+        // exist so settingWidth() can state their true widths.
+        const val SET_CAPTURE_RATE = 13
+        const val SET_CAPTURE_BITRATE = 14
         const val AUDIO_CODEC_DEFAULT = 1 // SBC
+        const val DATA_TYPE_LC3 = 19
 
         private val STATE_NAMES = arrayOf(
             "closed", "connecting", "open", "no_network", "auth_failed", "not_enrolled", "too_large"
@@ -501,9 +509,14 @@ class MgConnection(
      * The current type is the configured capture codec (the reference's
      * data_type starts at settings.codec). For SBC the reference sends the
      * 9-byte codec label (mg_codec_label): 16000 Hz, 1 channel, 60-byte
-     * frames (bitpool 26, 16 blocks x 8 subbands), 8000 us per frame. Any
-     * other type takes the plain two-byte form, as mg_codec_change_data_type
-     * does for a type with no format of its own.
+     * frames (bitpool 26, 16 blocks x 8 subbands), 8000 us per frame.
+     * LC3 takes the same 9-byte label with its own format: 16000 Hz,
+     * 1 channel, 40-byte frames, 10000 us per frame (the MG_LC3_DEFAULT_*
+     * values; params 4 and 5 are u16, as mg_codec_label writes them).
+     * settingValue() only ever yields SBC or LC3 (it sanitises the
+     * stored setting), so the plain two-byte form mg_codec_change_data_type
+     * uses for a type with no format of its own never occurs here; the
+     * else branch is the SBC label as a safe fallback.
      *
      * This frame must start with CMD_CHANGE_DATA_TYPE (8): a leading
      * supported_features byte (16) makes the client take the frame for the
@@ -511,7 +524,17 @@ class MgConnection(
      */
     private fun sendDataType() {
         val codec = settingValue(SET_AUDIO_CODEC) ?: AUDIO_CODEC_DEFAULT
-        if (codec == AUDIO_CODEC_DEFAULT) { // SBC
+        if (codec == DATA_TYPE_LC3) {
+            send(
+                byteArrayOf(
+                    CMD_CHANGE_DATA_TYPE.toByte(), DATA_TYPE_LC3.toByte(),
+                    0x80.toByte(), 0x3E, // 16000 Hz, little-endian
+                    1, // channels
+                    40, 0, // frame bytes (u16 LE)
+                    0x10, 0x27 // 10000 us (u16 LE)
+                )
+            )
+        } else { // SBC (and any fallback)
             send(
                 byteArrayOf(
                     CMD_CHANGE_DATA_TYPE.toByte(), 1,
@@ -521,9 +544,13 @@ class MgConnection(
                     0x40, 0x1F // 8000 us
                 )
             )
-        } else {
-            send(byteArrayOf(CMD_CHANGE_DATA_TYPE.toByte(), codec.toByte()))
         }
+    }
+
+    private fun codecName(codec: Int): String = when (codec) {
+        AUDIO_CODEC_DEFAULT -> "SBC"
+        DATA_TYPE_LC3 -> "LC3"
+        else -> "unknown"
     }
 
     private fun sendFeatures() {
@@ -534,16 +561,56 @@ class MgConnection(
         // build's mg_session_caps; sealed_clear is not declared, so Forget
         // goes through the token proof's clear instead).
         send(byteArrayOf(16, 0xFE.toByte(), CMD_SESSION.toByte(), 0x03))
+        // start_mic capture codecs, typed (mgcommands.h): the codecs a
+        // start_mic could capture, SBC first then LC3 — the reference's
+        // mg_codec_list() order. PROBE NOTE: command 1 itself is still
+        // unimplemented in this build and answers ERR_UNSUPPORTED; this
+        // list (and the formats list below) only declare the capture
+        // support, so the on-device probe can observe whether the client
+        // answers by setting audio_codec to LC3 (M2-LC3-PLAN.md §2-5
+        // probe option (i), M2-LC3-PROBE.md).
+        send(byteArrayOf(16, 0xFE.toByte(), CMD_START_MIC.toByte(), 1, DATA_TYPE_LC3.toByte()))
+        // Capture formats per codec, typed, owned by change_data_type:
+        // (codec, count, count x (rate u16 LE, min kb/s u16 LE,
+        // max kb/s u16 LE)). SBC: 16000 Hz at 60..60 kb/s, matching the
+        // 60-byte SBC label. LC3: 16000 Hz at 16..96 kb/s (the ESP32
+        // MG_CODEC_LC3_MIN/MAX_KBPS). 24 kHz is deliberately NOT listed
+        // for either codec: the planned lc3-kotlin encoder is 16 kHz
+        // mono only, and settings 13/14 are not offered (below).
+        send(
+            byteArrayOf(
+                16, 0xFE.toByte(), CMD_CHANGE_DATA_TYPE.toByte(),
+                1, 1, 0x80.toByte(), 0x3E, 60, 0, 60, 0,
+                DATA_TYPE_LC3.toByte(), 1, 0x80.toByte(), 0x3E, 16, 0, 96, 0
+            )
+        )
         // Settings present: spec_version, push_to_talk_enabled, audio_codec.
         send(byteArrayOf(16, 0xFE.toByte(), 65, 0, 2, 7))
     }
 
-    private fun settingWidth(id: Int): Int = if (id in 0..255) 1 else 0
+    /**
+     * Byte width of a setting's value (mgcommands.h); 0 for an id this
+     * build does not know. 13/14 are u16 by spec but are NOT offered:
+     * settingValue() returns null for them, so a set stops as
+     * unsupported (the plan's chosen handling, M2-LC3-PLAN.md §2-6).
+     * Their true widths are recorded here defensively, so the table
+     * stays spec-correct if they are ever accepted.
+     */
+    private fun settingWidth(id: Int): Int = when (id) {
+        SET_SPEC_VERSION, SET_PTT_ENABLED, SET_AUDIO_CODEC -> 1
+        SET_CAPTURE_RATE, SET_CAPTURE_BITRATE -> 2
+        else -> 0
+    }
 
     private fun settingValue(id: Int): Int? = when (id) {
         SET_SPEC_VERSION -> 1
         SET_PTT_ENABLED -> if (pttEnabled) 1 else 0
-        SET_AUDIO_CODEC -> settingGet(id) ?: AUDIO_CODEC_DEFAULT
+        // A stored codec this build cannot encode reads as SBC — the
+        // ESP32 resets an unsupported stored codec to SBC at init
+        // (mg_proto_init / mg_codec_supported).
+        SET_AUDIO_CODEC -> (settingGet(id) ?: AUDIO_CODEC_DEFAULT)
+            .takeIf { it == AUDIO_CODEC_DEFAULT || it == DATA_TYPE_LC3 }
+            ?: AUDIO_CODEC_DEFAULT
         else -> null
     }
 
@@ -585,6 +652,15 @@ class MgConnection(
             var value = 0
             for (j in 0 until width) value = (value shl 8) or (msg[i + 1 + j].toInt() and 0xFF)
             i += 1 + width
+            // Every parsed pair is logged, audio_codec unmistakably: the
+            // LC3 probe reads the client's codec choice from logcat, both
+            // the pre-proof attempt (skipped below) and the post-proof
+            // re-send (persisted further down).
+            if (id == SET_AUDIO_CODEC) {
+                log("mg: set_settings audio_codec=$value (${codecName(value)})")
+            } else {
+                log("mg: set_settings param $id = $value")
+            }
             val writable = id == SET_PTT_ENABLED || id == SET_AUDIO_CODEC
             if (!writable) continue // spec_version is read-only; a set is a no-op
             val persistent = id == SET_AUDIO_CODEC
@@ -596,7 +672,21 @@ class MgConnection(
             }
             when (id) {
                 SET_PTT_ENABLED -> pttEnabled = value != 0
-                SET_AUDIO_CODEC -> settingSet(id, value)
+                SET_AUDIO_CODEC -> {
+                    // Only codecs this build can encode are accepted
+                    // (the ESP32's mg_codec_supported check rejects any
+                    // other value at set time and keeps the old one).
+                    if (value != AUDIO_CODEC_DEFAULT && value != DATA_TYPE_LC3) {
+                        log(
+                            "mg: set_settings audio_codec=$value unsupported " +
+                                "(rejected; keeping ${settingValue(SET_AUDIO_CODEC)})"
+                        )
+                        sendError(CMD_SET_SETTINGS, ERR_INVALID_VALUE)
+                        return
+                    }
+                    settingSet(id, value)
+                    log("mg: audio_codec persisted = $value (${codecName(value)})")
+                }
             }
             applied++
         }
@@ -1027,16 +1117,17 @@ class MgConnection(
      * press is a task (it asks for the VM session with open_request
      * when none is open), then the turn's own frames — [gesture,
      * button_down], then the change_data_type for the capture codec.
-     * The SBC frames themselves are NOT streamed yet: this build has
-     * no SBC encoder (see M2-SESSION.md), so the turn is signalled
-     * exactly as specified but carries no audio.
+     * The audio frames themselves are NOT streamed yet: this probe
+     * build has no encoder (see M2-LC3-PROBE.md), so the turn is
+     * signalled exactly as specified but carries no audio.
      */
     fun pttDown() {
         if (!pttEnabled) {
             log("mg: PTT down ignored (push-to-talk disabled by the client)")
             return
         }
-        log("mg: PTT down — task + [gesture, button_down] + change_data_type (SBC); audio frames not encoded in this build")
+        val codec = settingValue(SET_AUDIO_CODEC) ?: AUDIO_CODEC_DEFAULT
+        log("mg: PTT down — task + [gesture, button_down] + change_data_type (${codecName(codec)}); audio frames not encoded in this build")
         setTask(true)
         send(byteArrayOf(CMD_GESTURE.toByte(), GESTURE_BUTTON_DOWN.toByte()))
         sendDataType()

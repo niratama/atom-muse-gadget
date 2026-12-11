@@ -442,8 +442,11 @@ private fun sessionSuite(dir: String) {
 private fun statusSuite() {
     val h = Harness(247, { ByteArray(32) }, MgCreds("x", "y"))
     val out = h.write(byteArrayOf(10)) // mg_command_request_status
-    check("status frame count", out.size == 4, "got ${out.size}: ${out.map { hex(it) }}")
-    if (out.size != 4) return
+    // 6 frames since the LC3 probe (0.4.3-m2-probe): the start_mic codec
+    // list and the capture formats list were added between the session
+    // caps and the settings list (M2-LC3-PROBE.md).
+    check("status frame count", out.size == 6, "got ${out.size}: ${out.map { hex(it) }}")
+    if (out.size != 6) return
     check(
         "status opens with change_data_type (SBC label)",
         hex(out[0]) == "0801803e013c00401f", "got ${hex(out[0])}"
@@ -454,7 +457,15 @@ private fun statusSuite() {
         out[1].drop(1).any { it == 34.toByte() }, "got ${hex(out[1])}"
     )
     check("status session caps", hex(out[2]) == "10fe8903", "got ${hex(out[2])}")
-    check("status settings typed list", hex(out[3]) == "10fe41000207", "got ${hex(out[3])}")
+    check(
+        "status start_mic codec list (SBC, LC3)",
+        hex(out[3]) == "10fe010113", "got ${hex(out[3])}"
+    )
+    check(
+        "status capture formats list",
+        hex(out[4]) == "10fe080101803e3c003c001301803e10006000", "got ${hex(out[4])}"
+    )
+    check("status settings typed list", hex(out[5]) == "10fe41000207", "got ${hex(out[5])}")
 }
 
 fun main(args: Array<String>) {
