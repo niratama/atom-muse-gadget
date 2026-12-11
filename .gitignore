@@ -1,0 +1,12 @@
+# upstream SDK clone (facebookincubator/muse-gadget-sdk, Apache-2.0)
+muse-gadget-sdk/
+
+# local build outputs and signing key (kept locally only)
+app/*.apk
+app/*.apk.idsig
+app/debug.keystore
+app/local.properties
+
+# raw logs and screenshots (summaries live in the M*.md records)
+*.log
+*.png
