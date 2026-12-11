@@ -35,7 +35,7 @@ mkdir -p "$BUILD/dex"
   -I "$AJAR" \
   --manifest "$APP_DIR/app/src/main/AndroidManifest.xml" \
   --min-sdk-version 28 --target-sdk-version 28 \
-  --version-code 13 --version-name 0.4.0-m2
+  --version-code 14 --version-name 0.4.1-m2
 
 # 3) dex
 "$BT/d8" --min-api 28 --lib "$AJAR" \

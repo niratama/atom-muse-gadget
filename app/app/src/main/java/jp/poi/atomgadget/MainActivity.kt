@@ -36,6 +36,7 @@ import java.io.ByteArrayOutputStream
 import java.math.BigInteger
 import java.security.KeyFactory
 import java.security.KeyPair
+import java.security.SecureRandom
 import java.security.interfaces.ECPrivateKey
 import java.security.spec.ECPrivateKeySpec
 import java.text.SimpleDateFormat
@@ -196,12 +197,7 @@ class MainActivity : Activity() {
         private const val CHUNK_MAGIC = 0xFE
         private const val CHUNK_HEADER_BYTES = 3
         private const val MAX_NOTIFY_CHUNK = 160
-        private const val VERSION = "0.4.0-m2"
-        // First-launch identity pin for THIS Atom unit only (see
-        // loadOrCreateSuffix): the value the original install generated and
-        // paired under, kept so a forced fresh install re-registers under
-        // the same gadget name.
-        private const val PINNED_SUFFIX = "F11126"
+        private const val VERSION = "0.4.1-m2"
         // ESP32 ble_server.c ADV_TURN_MS: how long each advertising payload
         // stays on air before the other payload's turn.
         private const val ADV_TURN_MS = 1500L
@@ -878,24 +874,23 @@ class MainActivity : Activity() {
     private fun loadOrCreateSuffix(): String {
         val prefs = getSharedPreferences("identity", Context.MODE_PRIVATE)
         prefs.getString("suffix", null)?.let { return it }
-        // PINNED IDENTITY for this specific Atom unit (the mic-broken test
-        // unit, serial ATOMHZ0000000357). The original install generated
-        // suffix F11126 at random and paired with the Muse app under that
-        // name; when the 0.3.0 signing key was lost, a fresh install became
-        // unavoidable, and re-randomising would have renamed the gadget and
-        // orphaned the phone-side registration. So the first-launch default
-        // is pinned to the original value instead of SecureRandom. All other
-        // identity fields derive from the suffix as usual:
-        //   name      = MuseGadget-F11126
-        //   node_id   = gadget-f11126
-        //   mac       = 02:00:5a:f1:11:26
-        //   device_id = hatch-link:02:00:5a:f1:11:26
-        // Do NOT reuse this build on a different physical unit without
-        // changing the pin (two gadgets with one identity would collide).
-        val s = PINNED_SUFFIX
+        // First-run identity generation, following the Linux reference
+        // (identity.py): Android exposes no real hardware MAC to apps, so
+        // the identity is a random value generated once and persisted.
+        // 3 random bytes -> 6 uppercase hex digits; all other identity
+        // fields derive from the suffix as usual:
+        //   name      = MuseGadget-XXXXXX
+        //   node_id   = gadget-xxxxxx
+        //   mac       = 02:00:5a:xx:xx:xx   (locally administered)
+        //   device_id = hatch-link:02:00:5a:xx:xx:xx
+        // (Through 0.4.0 a pinned constant was used instead, so a forced
+        // reinstall after the signing key was lost kept the original
+        // identity; see M2-IDENTITY.md.)
+        val bytes = ByteArray(3).also { SecureRandom().nextBytes(it) }
+        val s = bytes.joinToString("") { "%02X".format(it) }
         prefs.edit().putString("suffix", s).apply()
         // No log() here: loadOrCreateSuffix runs before buildUi(), and log()
-        // touches the (lateinit) log view. The pin is visible in the
+        // touches the (lateinit) log view. The value is visible in the
         // "app started; identity suffix=..." line logged right after.
         return s
     }
