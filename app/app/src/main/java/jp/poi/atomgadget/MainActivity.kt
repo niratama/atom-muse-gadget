@@ -22,6 +22,9 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.MediaRecorder
 import android.os.Bundle
 import android.os.ParcelUuid
 import android.util.Log
@@ -31,6 +34,8 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import com.musegadgets.lc3.Lc3
+import com.musegadgets.lc3.Lc3Encoder
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.math.BigInteger
@@ -45,6 +50,9 @@ import java.util.Date
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * M1: advertise as a Muse Gadget (Link setup), expose the Muse Link setup
@@ -197,7 +205,7 @@ class MainActivity : Activity() {
         private const val CHUNK_MAGIC = 0xFE
         private const val CHUNK_HEADER_BYTES = 3
         private const val MAX_NOTIFY_CHUNK = 160
-        private const val VERSION = "0.4.3-m2-probe"
+        private const val VERSION = "0.5.4-m2"
         // ESP32 ble_server.c ADV_TURN_MS: how long each advertising payload
         // stays on air before the other payload's turn.
         private const val ADV_TURN_MS = 1500L
@@ -213,12 +221,60 @@ class MainActivity : Activity() {
         )
         private const val REQ_LOCATION = 1
         private const val REQ_ENABLE_BT = 2
+        // PTT voice capture (0.5.0): 16 kHz mono, LC3 10 ms / 40 B frames.
+        private const val CAPTURE_RATE_HZ = 16000
+        private const val CAPTURE_FRAME_SAMPLES = 160
+        private const val CAPTURE_FRAME_BYTES = 40
+        // Bounded audio queue (400 frames = 4 s of headroom, raised
+        // from 200 in 0.5.3): if the BLE link drains slower than
+        // real time, the oldest frames drop so latency stays
+        // bounded. The PTT-up flush is patient now (15 s cap), so a
+        // deeper queue trades delivery lag for not losing the
+        // turn's tail: at the measured air rate (~78 frames/s vs
+        // 100 captured) the backlog grows ~22 frames/s, and 400
+        // frames absorb ~18 s of speech before the first drop.
+        private const val CAPTURE_QUEUE_FRAMES = 400
+        // How long the sender may wait to fill a batch while
+        // capturing (0.5.3 full batches): a full batch is 12 frames
+        // at MTU 517, which accumulates in 120 ms at 100 frames/s,
+        // so waiting up to 110 ms from the batch's first frame
+        // yields full (or near-full) batches without a backlog.
+        // Eager small batches (0.5.2: maxBatch=4) wasted the scarce
+        // notification rate. A backlog never waits; while draining
+        // after PTT up, partial batches flush at queue-empty.
+        private const val CAPTURE_BATCH_FILL_MS = 110L
+        // 0.5.2 fire-and-queue audio: pause between retries when the
+        // stack's notification queue is full (notify returned false).
+        private const val AUDIO_RETRY_SLEEP_MS = 10L
+        // 0.5.3 outstanding window: the audio sender does not fire a
+        // new batch while this many notifications on the connection
+        // still await onNotificationSent. Fire-and-queue without a
+        // window (0.5.2) overflowed the stack's internal queue,
+        // which then silently dropped notifications the API had
+        // accepted (262 frames fired, 104 reached the phone). The
+        // window paces us to the true air rate instead.
+        private const val AUDIO_OUTSTANDING_WINDOW = 6
+        // If the outstanding count does not decrease at all for this
+        // long while the sender waits on the window, the callbacks
+        // are lost (not merely slow: ~6.5 acks/s are expected), so
+        // the counter is healed back to zero rather than wedging
+        // the turn. Late callbacks are absorbed by the floor at 0.
+        private const val AUDIO_WINDOW_STALL_MS = 3000L
+        // PTT-up flush budget (0.5.3 patient flush): drain until the
+        // queue is empty AND outstanding == 0, up to this cap,
+        // before button_up/stop_mic. The old 2 s cap expired with
+        // 41 notifications still outstanding, and button_up reached
+        // the phone ~8 s late behind them. Worst-case backlog
+        // (400 queued + 6x12 in flight) drains in ~6 s at the
+        // measured air rate, so 15 s has ample headroom.
+        private const val CAPTURE_FLUSH_CAP_MS = 15_000L
     }
 
     private lateinit var statusView: TextView
     private lateinit var logView: TextView
     private lateinit var confirmButton: Button
     private lateinit var tokenStateView: TextView
+    private lateinit var micStateView: TextView
     private lateinit var tokenInput: EditText
     private val logLines = ArrayDeque<String>()
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
@@ -262,6 +318,14 @@ class MainActivity : Activity() {
         @Volatile var dataSubscribed = false
         @Volatile var nusSubscribed = false
         @Volatile var mtu = 23
+        /**
+         * Notifications fired on this connection whose
+         * onNotificationSent has not arrived yet (0.5.2). Counted
+         * per connection so a disconnect takes its pending count
+         * with it instead of wedging a global counter; floored at
+         * zero against late/duplicate callbacks.
+         */
+        val notifyOutstanding = AtomicInteger(0)
         /** The musegadgets protocol state for this connection. */
         val mg: MgConnection by lazy { newMgConnection(this) }
         /**
@@ -335,7 +399,30 @@ class MainActivity : Activity() {
     // (a dropped middle chunk makes the peer's reassembly hang forever,
     // which is indistinguishable from a validation abort on its side).
     @Volatile private var notifyLatch: java.util.concurrent.CountDownLatch? = null
+    // The connection the latch above belongs to: onNotificationSent
+    // carries the device, so a callback for another connection must
+    // not release this latch.
+    @Volatile private var notifyLatchAddress: String? = null
     @Volatile private var lastNotifyStatus: Int = -1
+    // Serializes notifyOne across its callers (the worker: Control,
+    // setup TX, NUS mirror). Since 0.5.2 the audio sender thread no
+    // longer takes this lock — it fires Data batches without waiting
+    // for onNotificationSent (see captureSenderLoop) — so notifyOne
+    // instead waits for the per-connection outstanding counters to
+    // drain before sending, which keeps its latch release
+    // unambiguous (the 0.4.2 mirrorToNus lesson, generalized).
+    private val notifyLock = Any()
+    // Makes "set ch.value + fire notify" atomic across senders: the
+    // stack reads the characteristic's value at notify time, and the
+    // audio thread and the worker can both send on Data (audio vs
+    // the MG-tunnel Link conversation), so an interleaved value swap
+    // would put the wrong bytes on air.
+    private val notifyFireLock = Any()
+    // True while a notifyOne caller is draining/sending/waiting: the
+    // audio sender pauses before its next batch so the outstanding
+    // count can actually reach zero. Only ever set under notifyLock,
+    // so at most one control sender raises it.
+    @Volatile private var controlWaiting = false
 
     private lateinit var suffix: String          // 6 uppercase hex, stable per install
     private val deviceName: String get() = "MuseGadget-$suffix"
@@ -381,23 +468,65 @@ class MainActivity : Activity() {
         log("device identity: device_id=$deviceId mac=$macAddress")
         log("device_info payload: ${buildDeviceInfo()}")
         refreshTokenState()
+        refreshMicState()
         log("PTT receiver registered (PTT.down confirms a pairing prompt)")
-        worker.execute { cryptoSelfTest() }
+        worker.execute {
+            cryptoSelfTest()
+            // lc3-kotlin: warm the encoder's JIT/tables off the audio
+            // path (no baseline profile in the manual build), so the
+            // first PTT frame is not the slow one.
+            val t0 = System.currentTimeMillis()
+            try {
+                Lc3.warmUp()
+                log("lc3 warmUp done in ${System.currentTimeMillis() - t0} ms")
+            } catch (e: Exception) {
+                log("lc3 warmUp failed: ${e.message}")
+            }
+        }
 
+        // Location (BLE scan results on Android 9) and microphone (PTT
+        // voice, 0.5.0) are both runtime permissions at targetSdk 28;
+        // ask for whichever are missing in one dialog. BLE starts
+        // either way: without the mic, PTT degrades to signalling only.
+        val missing = mutableListOf<String>()
         if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
-            log("requesting ACCESS_FINE_LOCATION")
-            requestPermissions(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION), REQ_LOCATION)
-        } else {
+            missing.add(Manifest.permission.ACCESS_FINE_LOCATION)
+        }
+        if (!hasMicPermission()) {
+            missing.add(Manifest.permission.RECORD_AUDIO)
+        }
+        if (missing.isEmpty()) {
             startBle()
+        } else {
+            log("requesting permissions: ${missing.joinToString(", ")}")
+            requestPermissions(missing.toTypedArray(), REQ_LOCATION)
         }
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == REQ_LOCATION) {
-            val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
-            log("location permission granted=$granted")
+            for (i in permissions.indices) {
+                val granted = i < grantResults.size &&
+                    grantResults[i] == PackageManager.PERMISSION_GRANTED
+                log("permission ${permissions[i]} granted=$granted")
+            }
+            refreshMicState()
             startBle()
+        }
+    }
+
+    private fun hasMicPermission(): Boolean =
+        checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+
+    private fun refreshMicState() {
+        runOnUiThread {
+            micStateView.text = if (hasMicPermission()) {
+                "マイク権限: 許可済み（PTT音声 LC3）"
+            } else {
+                "マイク権限: 未許可（PTTはシグナリングのみ）"
+            }
         }
     }
 
@@ -410,6 +539,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        stopCapture(flush = false)
         try { unregisterReceiver(pttReceiver) } catch (e: Exception) { /* ignore */ }
         stopAllAdvertising()
         advScheduler.shutdownNow()
@@ -442,6 +572,8 @@ class MainActivity : Activity() {
         root.addView(confirmButton)
         tokenStateView = TextView(this).apply { textSize = 13f }
         root.addView(tokenStateView)
+        micStateView = TextView(this).apply { textSize = 13f }
+        root.addView(micStateView)
         tokenInput = EditText(this).apply {
             hint = "SDK token (mgst_...)"
             textSize = 13f
@@ -837,37 +969,122 @@ class MainActivity : Activity() {
         },
         settingGet = { id -> mgSettingGet(id) },
         settingSet = { id, v -> mgSettingSet(id, v) },
+        sendData = { bytes -> sendMgData(conn, bytes) },
+        onCaptureStart = { startCapture(conn) },
+        onCaptureStop = { stopCapture(flush = true) },
         log = { msg -> log(msg) },
         registerMessage = { mgRegisterMessage() },
-        invokeHandler = { name -> mgInvoke(name) }
+        invokeHandler = { name -> mgInvoke(name) },
+        // Link-mode timers land back on the worker, the thread that
+        // drives every MgConnection entry point; advScheduler only
+        // keeps the clock (its own work must never block on a send).
+        // A timer that outlives its connection is dropped, so a
+        // mode notification never blocks the worker on a dead link.
+        scheduleDelayed = { delayMs, action ->
+            advScheduler.schedule({
+                worker.execute {
+                    if (synchronized(conns) { conns.values.contains(conn) }) action()
+                }
+            }, delayMs, TimeUnit.MILLISECONDS)
+        }
     )
+
+    /**
+     * Fires one notification without waiting for its callback
+     * (0.5.2): sets the characteristic value and calls
+     * notifyCharacteristicChanged atomically under [notifyFireLock]
+     * (the stack reads the value at notify time, and the audio
+     * thread and the worker share the Data characteristic), and
+     * accounts it in the connection's outstanding counter, which
+     * onNotificationSent decrements. Returns whether the stack
+     * accepted it into its queue; false means the queue is full
+     * (or there is no server) and no callback will come.
+     */
+    private fun fireNotify(
+        conn: ConnState, ch: BluetoothGattCharacteristic, packet: ByteArray
+    ): Boolean {
+        val server = gattServer ?: return false
+        synchronized(notifyFireLock) {
+            ch.value = packet
+            conn.notifyOutstanding.incrementAndGet()
+            val ok = server.notifyCharacteristicChanged(conn.device, ch, false)
+            if (!ok) conn.notifyOutstanding.decrementAndGet()
+            return ok
+        }
+    }
+
+    /** Notifications awaiting onNotificationSent, across all live connections. */
+    private fun totalOutstanding(): Int =
+        synchronized(conns) { conns.values.sumOf { it.notifyOutstanding.get() } }
 
     /**
      * One notification on [ch], paced by onNotificationSent so a fast
      * burst cannot silently overrun the stack's notification queue.
      * Returns (stack accepted the notify, callback status): the status
      * is -1 when the callback never arrived within the wait.
+     *
+     * Since 0.5.2 the audio sender fires Data batches without this
+     * pacing, and onNotificationSent carries no characteristic, so
+     * an audio callback could release this latch early (the 0.4.2
+     * mirrorToNus lesson). To keep the release unambiguous, this
+     * first raises [controlWaiting] (pausing the audio sender) and
+     * waits for every outstanding notification to drain before
+     * sending; the only callback that can then arrive during the
+     * latch wait is this send's own (the latch also checks the
+     * device address). If the drain does not finish within 3 s —
+     * a lost callback, a wedged stack — it logs and proceeds
+     * anyway rather than deadlocking the worker; pacing degrades
+     * to the pre-0.5.2 behaviour for that send.
      */
     private fun notifyOne(
         conn: ConnState, ch: BluetoothGattCharacteristic, packet: ByteArray
-    ): Pair<Boolean, Int> {
-        val server = gattServer ?: return false to -1
-        ch.value = packet
-        val latch = java.util.concurrent.CountDownLatch(1)
-        notifyLatch = latch
-        lastNotifyStatus = -1
-        val ok = server.notifyCharacteristicChanged(conn.device, ch, false)
-        if (!ok) {
+    ): Pair<Boolean, Int> = synchronized(notifyLock) {
+        if (gattServer == null) return false to -1
+        controlWaiting = true
+        try {
+            val drainDeadline = System.nanoTime() + 3_000_000_000L
+            while (totalOutstanding() > 0) {
+                if (System.nanoTime() >= drainDeadline) {
+                    log(
+                        "notifyOne: ${totalOutstanding()} notification(s) still " +
+                            "outstanding after 3 s; sending anyway"
+                    )
+                    break
+                }
+                try {
+                    Thread.sleep(2)
+                } catch (e: InterruptedException) {
+                    break
+                }
+            }
+            val latch = java.util.concurrent.CountDownLatch(1)
+            notifyLatch = latch
+            notifyLatchAddress = conn.address
+            lastNotifyStatus = -1
+            if (!fireNotify(conn, ch, packet)) {
+                notifyLatch = null
+                notifyLatchAddress = null
+                return false to -1
+            }
+            val arrived = try {
+                latch.await(1500, java.util.concurrent.TimeUnit.MILLISECONDS)
+            } catch (e: InterruptedException) {
+                false
+            }
             notifyLatch = null
-            return false to -1
+            notifyLatchAddress = null
+            if (!arrived) {
+                // The callback is lost (or very late): heal the
+                // outstanding counter so later sends do not each
+                // pay the 3 s drain wait. If it does arrive late,
+                // the floor-at-zero decrement absorbs it (at worst
+                // it eats a later notification's count once).
+                conn.notifyOutstanding.updateAndGet { maxOf(0, it - 1) }
+            }
+            true to if (arrived) lastNotifyStatus else -1
+        } finally {
+            controlWaiting = false
         }
-        val arrived = try {
-            latch.await(1500, java.util.concurrent.TimeUnit.MILLISECONDS)
-        } catch (e: InterruptedException) {
-            false
-        }
-        notifyLatch = null
-        return true to if (arrived) lastNotifyStatus else -1
     }
 
     /** One whole Control notification, paced by onNotificationSent like the setup TX. */
@@ -880,6 +1097,471 @@ class MainActivity : Activity() {
         }
         val (ok, _) = notifyOne(conn, ch, bytes)
         if (!ok) log("mg TX notify failed (${bytes.size} bytes)")
+    }
+
+    /**
+     * One whole Data notification (turn audio: whole codec frames
+     * back to back), fired WITHOUT waiting for onNotificationSent
+     * (0.5.2 fire-and-queue): on this stack the callback rate is
+     * ~6.5/s, so pacing audio on it capped throughput at ~78
+     * frames/s even with 12-frame batches and long utterances lost
+     * their tail. Since 0.5.3 the caller (the audio sender) paces
+     * itself with an outstanding-notification window
+     * ([AUDIO_OUTSTANDING_WINDOW]) instead of trusting the stack
+     * queue, which silently drops accepted notifications when it
+     * overflows. False means the stack queue is full and the
+     * caller waits briefly and retries the same batch. Failures
+     * are counted by the caller, not logged per frame (100
+     * frames/s would flood the log).
+     */
+    private fun sendMgData(conn: ConnState, bytes: ByteArray): Boolean {
+        val ch = dataChar ?: return false
+        if (!conn.dataSubscribed) return false
+        if (bytes.size > minOf(conn.mtu - 3, 512)) return false
+        return fireNotify(conn, ch, bytes)
+    }
+
+    // ------------------------------------------------- PTT voice capture (0.5.0)
+    //
+    // One turn's pipeline: a capture thread reads 160-sample (10 ms)
+    // PCM chunks from AudioRecord, encodes each with a fresh Lc3Encoder
+    // (40 B frames), and offers them to a bounded queue; a sender
+    // thread drains the queue through MgConnection.sendAudioData ->
+    // sendMgData, firing Data notifications without waiting for
+    // onNotificationSent (0.5.2; Control keeps its latch pacing),
+    // held to an outstanding-notification window (0.5.3). The
+    // queue drops the OLDEST frame when full (4 s of audio):
+    // latency stays bounded and the turn's tail is never stuck
+    // behind a backlog. On PTT up, stopCapture(flush = true)
+    // stops the recorder, then lets the sender drain what is
+    // queued (patient wait, 15 s cap) before MgConnection
+    // sends [gesture, button_up] / [stop_mic], so audio never lands
+    // after button_up. A partial final frame (< 10 ms) is discarded.
+    // No pre-roll (optional per spec).
+    //
+    // 0.5.1 batching: on device (2026-12-12) one frame per
+    // notification reached only ~14 notifications/s through the
+    // onNotificationSent pacing — far under the 100 frames/s LC3
+    // produces — so most of a 4.5 s utterance dropped from the
+    // queue. The sender now packs whole frames back to back into
+    // one Data notification (legal per mgcommands.h; up to 12 at
+    // MTU 517), which multiplies the frame rate by the batch size
+    // at the same notification rate.
+    //
+    // 0.5.2 fire-and-queue: batching alone was not enough. A short
+    // utterance transcribed, but longer speech lost its tail: the
+    // phone's Driver log showed audio arriving in bursts ~1.1 s
+    // apart ("Audio gap ... resetting decoder"), and the Atom log
+    // showed ~6.8 notifications/s — the onNotificationSent callback
+    // rate on this stack — capping throughput at ~78 frames/s even
+    // with 12-frame batches. The sender now fires batches without
+    // waiting for the callback, pacing only on the stack queue's
+    // full signal (notify returning false -> brief wait -> retry
+    // the same batch). Control/Link sends keep their latch pacing,
+    // protected from audio callbacks by the drain wait in
+    // notifyOne; the audio sender pauses while a control send is
+    // draining/sending (controlWaiting).
+    //
+    // 0.5.3 full batches + outstanding window + patient flush:
+    // fire-and-queue overshot. The sender fired eagerly with small
+    // batches (262 frames in 66 notifications, maxBatch=4,
+    // retries=0 — the stack never said "full"), but the phone
+    // received only 26 packets (104 frames): the stack silently
+    // drops notifications when its internal queue overflows, and
+    // notifyCharacteristicChanged returning true does not
+    // guarantee delivery. The 2 s flush deadline then expired with
+    // 41 notifications still outstanding, and button_up/stop_mic
+    // queued behind them, reaching the phone ~8 s late. So now:
+    // batches are filled before firing (up to ~110 ms wait), the
+    // sender holds off while AUDIO_OUTSTANDING_WINDOW
+    // notifications await their callback (pacing to the true air
+    // rate without overflowing the stack), and the PTT-up flush
+    // waits patiently (15 s cap, progress logged) for queue-empty
+    // AND outstanding==0 before button_up.
+
+    private inner class CaptureSession(val conn: ConnState) {
+        val queue = LinkedBlockingQueue<ByteArray>(CAPTURE_QUEUE_FRAMES)
+        @Volatile var stopRequested = false
+        @Volatile var drainAndExit = false
+        @Volatile var abandoned = false
+        /** Wall-clock deadline for the PTT-up flush; 0 = not draining. */
+        @Volatile var drainDeadlineMs = 0L
+        val sent = AtomicInteger(0)
+        val dropped = AtomicInteger(0)
+        val failed = AtomicInteger(0)
+        val notifications = AtomicInteger(0)
+        val maxBatch = AtomicInteger(0)
+        /** Batches re-fired after the stack queue reported full. */
+        val retries = AtomicInteger(0)
+        var recorder: AudioRecord? = null
+        var captureThread: Thread? = null
+        var senderThread: Thread? = null
+    }
+
+    private val captureLock = Any()
+    @Volatile private var capture: CaptureSession? = null
+
+    /**
+     * Starts LC3 capture for [conn]'s PTT turn. Called from
+     * MgConnection.pttDown (worker thread) after the label is sent.
+     * Any failure (no permission, AudioRecord init/start failure)
+     * degrades the turn to signalling only, with the reason logged.
+     */
+    private fun startCapture(conn: ConnState) {
+        val session = synchronized(captureLock) {
+            if (capture != null) {
+                log("mg: capture already running; ignoring start")
+                return
+            }
+            CaptureSession(conn).also { capture = it }
+        }
+        fun fail(reason: String) {
+            log("mg: capture not started: $reason (signalling only)")
+            synchronized(captureLock) { if (capture === session) capture = null }
+            try { session.recorder?.release() } catch (e: Exception) { /* ignore */ }
+            session.recorder = null
+        }
+        if (!hasMicPermission()) {
+            refreshMicState()
+            fail("RECORD_AUDIO permission not granted")
+            return
+        }
+        val minBuf = AudioRecord.getMinBufferSize(
+            CAPTURE_RATE_HZ, AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT
+        )
+        val bufBytes = maxOf(minBuf, CAPTURE_FRAME_SAMPLES * 2 * 8)
+        val recorder = try {
+            AudioRecord(
+                MediaRecorder.AudioSource.MIC, CAPTURE_RATE_HZ,
+                AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
+                bufBytes
+            )
+        } catch (e: Exception) {
+            fail("AudioRecord constructor threw: ${e.message}")
+            return
+        }
+        session.recorder = recorder
+        if (recorder.state != AudioRecord.STATE_INITIALIZED) {
+            fail("AudioRecord not initialized (state=${recorder.state})")
+            return
+        }
+        try {
+            recorder.startRecording()
+        } catch (e: Exception) {
+            fail("startRecording threw: ${e.message}")
+            return
+        }
+        if (recorder.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+            fail("not recording after startRecording (state=${recorder.recordingState})")
+            return
+        }
+        session.senderThread = Thread({ captureSenderLoop(session) }, "ptt-audio-send")
+            .apply { isDaemon = true; start() }
+        session.captureThread = Thread({ captureLoop(session) }, "ptt-audio-capture")
+            .apply { isDaemon = true; start() }
+        log("mg: capture started (LC3 ${CAPTURE_RATE_HZ} Hz mono, " +
+            "${CAPTURE_FRAME_BYTES} B / 10 ms frames, buffer $bufBytes B)")
+    }
+
+    /** Capture thread: PCM -> LC3 -> bounded queue (drop-oldest). */
+    private fun captureLoop(session: CaptureSession) {
+        val recorder = session.recorder ?: return
+        val encoder = Lc3Encoder()
+        val pcm = ShortArray(CAPTURE_FRAME_SAMPLES)
+        var filled = 0
+        while (!session.stopRequested) {
+            val n = try {
+                recorder.read(pcm, filled, CAPTURE_FRAME_SAMPLES - filled)
+            } catch (e: Exception) {
+                if (!session.stopRequested) log("mg: capture read threw: ${e.message}")
+                break
+            }
+            if (n <= 0) {
+                if (!session.stopRequested) {
+                    log("mg: capture read error $n; stopping capture")
+                }
+                break
+            }
+            filled += n
+            if (filled == CAPTURE_FRAME_SAMPLES) {
+                val frame = ByteArray(CAPTURE_FRAME_BYTES)
+                encoder.encode(pcm, 0, frame, 0, CAPTURE_FRAME_BYTES)
+                if (!session.queue.offer(frame)) {
+                    session.queue.poll() // drop oldest, keep latency bounded
+                    session.dropped.incrementAndGet()
+                    session.queue.offer(frame)
+                }
+                filled = 0
+            }
+        }
+    }
+
+    /**
+     * Sender thread: queue -> full batched Data notifications,
+     * fired without waiting for onNotificationSent but held to an
+     * outstanding-notification window (0.5.3; see the capture
+     * comment block for the 0.5.0-0.5.2 history). Each
+     * notification carries whole LC3 frames back to back, up to
+     * what the connection's MTU holds. While capturing, the sender
+     * accumulates until the batch is full or
+     * [CAPTURE_BATCH_FILL_MS] has passed since its first frame —
+     * eager small batches waste the scarce notification rate. A
+     * backlog fills the batch instantly. While draining for PTT
+     * up, full batches fire at once and the final partial batch
+     * flushes at queue-empty (no fill wait).
+     *
+     * Before firing, the sender waits while the connection's
+     * outstanding count is at [AUDIO_OUTSTANDING_WINDOW]: the
+     * stack silently drops accepted notifications when its
+     * internal queue overflows, so the window paces us to the
+     * true air rate. If the count does not decrease at all for
+     * [AUDIO_WINDOW_STALL_MS] the callbacks are lost, not slow,
+     * and the counter is healed to zero rather than wedging the
+     * turn. A fire returning false (stack queue full) retries the
+     * same batch after a brief pause, bounded by the flush
+     * deadline while draining; permanent failures (Data
+     * unsubscribed — the peer went away) do not retry. While a
+     * Control/Link send is draining/sending ([controlWaiting])
+     * the sender pauses before firing, so that send's latch
+     * release stays unambiguous.
+     */
+    private fun captureSenderLoop(session: CaptureSession) {
+        val batch = ArrayList<ByteArray>()
+        // Window-stall healing state: the outstanding value last
+        // seen to decrease, and when.
+        var lastOutstanding = 0
+        var lastDecreaseMs = System.currentTimeMillis()
+        while (!session.abandoned) {
+            val first = try {
+                session.queue.poll(50, TimeUnit.MILLISECONDS)
+            } catch (e: InterruptedException) {
+                break
+            }
+            if (first == null) {
+                if (session.drainAndExit && session.queue.isEmpty()) break
+                continue
+            }
+            batch.clear()
+            batch.add(first)
+            val maxFrames = audioFramesPerNotification(
+                session.conn.mtu, CAPTURE_FRAME_BYTES
+            )
+            val fillDeadline = System.nanoTime() +
+                CAPTURE_BATCH_FILL_MS * 1_000_000L
+            while (batch.size < maxFrames) {
+                val queued = session.queue.poll()
+                if (queued != null) {
+                    batch.add(queued)
+                    continue
+                }
+                if (session.drainAndExit || session.abandoned) break
+                val remainMs =
+                    (fillDeadline - System.nanoTime()) / 1_000_000L
+                if (remainMs <= 0) break
+                // Poll in short slices so drain/abandon is noticed
+                // promptly instead of after the whole fill wait.
+                val next = try {
+                    session.queue.poll(
+                        minOf(remainMs, 10L), TimeUnit.MILLISECONDS
+                    )
+                } catch (e: InterruptedException) {
+                    null
+                }
+                if (next != null) batch.add(next)
+            }
+            val payload = ByteArray(batch.size * CAPTURE_FRAME_BYTES)
+            for ((i, frame) in batch.withIndex()) {
+                System.arraycopy(
+                    frame, 0, payload, i * CAPTURE_FRAME_BYTES,
+                    CAPTURE_FRAME_BYTES
+                )
+            }
+            // Window-paced fire with retry. Permanent failures
+            // (Data unsubscribed — the peer went away) do not retry;
+            // a full window or a full stack queue waits, until the
+            // flush deadline while draining. While capturing there
+            // is no deadline: the bounded capture queue's
+            // drop-oldest is the backpressure, and order is
+            // preserved.
+            var delivered = false
+            while (!session.abandoned) {
+                if (session.drainAndExit &&
+                    System.currentTimeMillis() >= session.drainDeadlineMs
+                ) break
+                if (!session.conn.dataSubscribed) break
+                // Permanent sendMgData refusals do not retry either.
+                if (dataChar == null ||
+                    payload.size > minOf(session.conn.mtu - 3, 512)
+                ) break
+                if (controlWaiting) {
+                    // A Control/Link send is draining the
+                    // outstanding notifications before its own
+                    // paced send; do not add more.
+                    try {
+                        Thread.sleep(5)
+                    } catch (e: InterruptedException) {
+                        break
+                    }
+                    continue
+                }
+                val outstanding = session.conn.notifyOutstanding.get()
+                if (outstanding < lastOutstanding) {
+                    lastDecreaseMs = System.currentTimeMillis()
+                }
+                lastOutstanding = outstanding
+                if (outstanding >= AUDIO_OUTSTANDING_WINDOW) {
+                    if (System.currentTimeMillis() - lastDecreaseMs >=
+                        AUDIO_WINDOW_STALL_MS
+                    ) {
+                        // No ack at all for seconds: callbacks are
+                        // lost, not slow. Heal the counter (late
+                        // callbacks are absorbed by the floor at
+                        // zero) instead of wedging the turn.
+                        log(
+                            "mg: audio window stalled: outstanding=" +
+                                "$outstanding unchanged for " +
+                                "${AUDIO_WINDOW_STALL_MS} ms; " +
+                                "resetting counter"
+                        )
+                        session.conn.notifyOutstanding.set(0)
+                        lastOutstanding = 0
+                        lastDecreaseMs = System.currentTimeMillis()
+                        continue
+                    }
+                    try {
+                        Thread.sleep(5)
+                    } catch (e: InterruptedException) {
+                        break
+                    }
+                    continue
+                }
+                if (session.conn.mg.sendAudioData(payload)) {
+                    delivered = true
+                    break
+                }
+                session.retries.incrementAndGet()
+                try {
+                    Thread.sleep(AUDIO_RETRY_SLEEP_MS)
+                } catch (e: InterruptedException) {
+                    break
+                }
+            }
+            if (delivered) {
+                session.sent.addAndGet(batch.size)
+                session.notifications.incrementAndGet()
+                session.maxBatch.accumulateAndGet(batch.size) { a, b ->
+                    maxOf(a, b)
+                }
+            } else {
+                session.failed.addAndGet(batch.size)
+            }
+        }
+    }
+
+    /**
+     * Stops capture. With [flush], queued frames are sent before
+     * returning: the flush is complete when the capture queue is
+     * empty AND no fired notification is still outstanding on the
+     * connection, bounded by a generous [CAPTURE_FLUSH_CAP_MS]
+     * budget shared between the two waits (0.5.3 patient flush;
+     * the old 2 s cap expired with 41 notifications outstanding
+     * and button_up reached the phone ~8 s late behind them).
+     * Progress is logged every 2 s once the flush passes 2 s.
+     * Without [flush], the backlog is dropped. Idempotent and
+     * safe to call when nothing is running. Logs the turn's
+     * frame counts and the flush duration.
+     */
+    private fun stopCapture(flush: Boolean) {
+        val session = synchronized(captureLock) {
+            val s = capture
+            capture = null
+            s
+        } ?: return
+        session.stopRequested = true
+        try { session.recorder?.stop() } catch (e: Exception) { /* ignore */ }
+        session.captureThread?.join(1000)
+        var flushMs = 0L
+        if (flush) {
+            val flushStartMs = System.currentTimeMillis()
+            val deadlineMs = flushStartMs + CAPTURE_FLUSH_CAP_MS
+            session.drainDeadlineMs = deadlineMs
+            session.drainAndExit = true
+            var nextProgressMs = flushStartMs + 2000
+            fun logProgress() {
+                val now = System.currentTimeMillis()
+                if (now >= nextProgressMs) {
+                    log(
+                        "mg: capture flush in progress: " +
+                            "queued=${session.queue.size} frames " +
+                            "outstanding=" +
+                            "${session.conn.notifyOutstanding.get()} " +
+                            "sent=${session.sent.get()} " +
+                            "elapsedMs=${now - flushStartMs}"
+                    )
+                    nextProgressMs = now + 2000
+                }
+            }
+            // Wait for the sender to drain the queue (it exits on
+            // its own once the queue is empty), in slices so
+            // progress can be logged.
+            while (session.senderThread?.isAlive == true &&
+                System.currentTimeMillis() < deadlineMs
+            ) {
+                session.senderThread?.join(250)
+                logProgress()
+            }
+            if (session.senderThread?.isAlive == true) {
+                log(
+                    "mg: capture flush TIMED OUT after " +
+                        "${CAPTURE_FLUSH_CAP_MS} ms; dropping " +
+                        "${session.queue.size} queued frames, " +
+                        "outstanding=" +
+                        "${session.conn.notifyOutstanding.get()}"
+                )
+                session.abandoned = true
+            }
+            // Fired is not delivered: wait for the stack to ack the
+            // last batches too, within the same budget, so
+            // button_up (sent by the caller right after) does not
+            // overtake the turn's tail. notifyOne's own drain wait
+            // is the second line of defence.
+            while (session.conn.notifyOutstanding.get() > 0 &&
+                System.currentTimeMillis() < deadlineMs
+            ) {
+                try {
+                    Thread.sleep(5)
+                } catch (e: InterruptedException) {
+                    break
+                }
+                logProgress()
+            }
+            val outstanding = session.conn.notifyOutstanding.get()
+            if (outstanding > 0) {
+                log(
+                    "mg: capture flush: $outstanding notification(s) still " +
+                        "outstanding at deadline; resetting counter"
+                )
+                // Heal the counter: those callbacks are lost or
+                // very late, and leaving the count up would make
+                // every later paced send pay its drain wait. Late
+                // callbacks are absorbed by the floor at zero.
+                session.conn.notifyOutstanding.set(0)
+            }
+            flushMs = System.currentTimeMillis() - flushStartMs
+        } else {
+            session.abandoned = true
+            session.senderThread?.join(300)
+        }
+        try { session.recorder?.release() } catch (e: Exception) { /* ignore */ }
+        session.recorder = null
+        log("mg: ptt audio frames sent=${session.sent.get()} " +
+            "dropped=${session.dropped.get()} failed=${session.failed.get()} " +
+            "notifications=${session.notifications.get()} " +
+            "maxBatch=${session.maxBatch.get()} mtu=${session.conn.mtu} " +
+            "retries=${session.retries.get()} " +
+            "outstanding=${session.conn.notifyOutstanding.get()} " +
+            "flushMs=$flushMs")
     }
 
     // ------------------------------------------------------------------ identity
@@ -1368,6 +2050,12 @@ class MainActivity : Activity() {
                 }
                 if (activeConn === conn) activeConn = null
                 if (pairingConn === conn) pairingConn = null
+                // A disconnect mid-turn ends capture at once (no flush:
+                // the peer is gone). Off the binder thread: stopCapture
+                // joins the audio threads.
+                if (capture?.conn === conn) {
+                    worker.execute { stopCapture(flush = false) }
+                }
                 // Like the reference: a disconnect clears the pairing
                 // session — when this connection carried it.
                 if (conn.hadLinkTraffic) {
@@ -1398,7 +2086,17 @@ class MainActivity : Activity() {
 
         override fun onNotificationSent(device: BluetoothDevice?, status: Int) {
             lastNotifyStatus = status
-            notifyLatch?.countDown()
+            // Account the fired notification (0.5.2). The connection
+            // may already be gone (disconnect takes its counter with
+            // it); the floor at zero absorbs late/duplicate callbacks
+            // and the notifyOne latch-timeout self-heal.
+            val addr = device?.address
+            if (addr != null) {
+                synchronized(conns) { conns[addr] }
+                    ?.notifyOutstanding?.updateAndGet { maxOf(0, it - 1) }
+                // Only this connection's callback releases the latch.
+                if (addr == notifyLatchAddress) notifyLatch?.countDown()
+            }
         }
 
         override fun onCharacteristicReadRequest(
@@ -1943,8 +2641,9 @@ class MainActivity : Activity() {
         }
         val tx = txChar ?: return
         if (!conn.subscribed) { log("TX status skipped: not subscribed"); return }
-        tx.value = text.toByteArray(Charsets.UTF_8)
-        val ok = gattServer?.notifyCharacteristicChanged(conn.device, tx, false) ?: false
+        // Raw (unpaced) as before, but through fireNotify so it is
+        // counted in the outstanding total a paced send drains on.
+        val ok = fireNotify(conn, tx, text.toByteArray(Charsets.UTF_8))
         log("TX raw status sent ok=$ok")
     }
 

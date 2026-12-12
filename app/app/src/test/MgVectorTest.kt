@@ -97,6 +97,9 @@ private class Harness(
     var clearCalls = 0
     var nextDeviceNonce: ByteArray? = null
 
+    /** Link-mode timers, captured instead of run (0.5.4): fireTimers() runs them. */
+    val scheduled = mutableListOf<Pair<Long, () -> Unit>>()
+
     val conn = MgConnection(
         nodeId = nodeId,
         mtu = { mtuVal },
@@ -111,8 +114,16 @@ private class Harness(
         random = { n -> nextDeviceNonce ?: ByteArray(n) { it.toByte() } },
         initialTask = initialTask,
         registerMessage = ::refRegisterMessage,
-        invokeHandler = ::refInvoke
+        invokeHandler = ::refInvoke,
+        scheduleDelayed = { delayMs, action -> scheduled.add(delayMs to action) }
     )
+
+    /** Runs every captured timer action (including ones they schedule: call again). */
+    fun fireTimers() {
+        val due = scheduled.toList()
+        scheduled.clear()
+        due.forEach { it.second() }
+    }
 
     fun write(frame: ByteArray): List<ByteArray> {
         sent.clear()
@@ -129,7 +140,11 @@ private class Harness(
         if (!r1[0].copyOfRange(2, 18).contentEquals(dn)) return false
         val confirm = byteArrayOf(34, 2) + MgCrypto.clientMac(k, cn, dn)
         val r2 = write(confirm)
-        return r2.size == 1 && r2[0].contentEquals(byteArrayOf(34, 3, 1))
+        // Result, then the one-shot effective link-mode report
+        // [get_settings, link_mode, ready] (0.5.4; mgcommands.h,
+        // Link modes + Settings reports).
+        return r2.size == 2 && r2[0].contentEquals(byteArrayOf(34, 3, 1)) &&
+            r2[1].contentEquals(byteArrayOf(63, 16, 1))
     }
 }
 
@@ -158,8 +173,12 @@ private fun tokenProofSuite(dir: String) {
         check("$name challenge->response", resp.size == 1 && hex(resp[0]) == frames["response"],
             "got ${resp.map { hex(it) }} want ${frames["response"]}")
         val result = h.write(unhex(frames["confirm"]!!))
-        check("$name confirm->result", result.size == 1 && hex(result[0]) == frames["result"],
-            "got ${result.map { hex(it) }} want ${frames["result"]}")
+        // The vector's result frame, then our one-shot effective
+        // link-mode report [63, 16, ready] (0.5.4; not in the
+        // reference vectors, which predate our link_mode listing).
+        check("$name confirm->result", result.size == 2 && hex(result[0]) == frames["result"] &&
+            hex(result[1]) == "3f1001",
+            "got ${result.map { hex(it) }} want ${frames["result"]} + 3f1001")
         check("$name proofMatched", h.conn.proofMatched)
         val cleared = h.write(unhex(frames["clear"]!!))
         check("$name clear->result first", cleared.isNotEmpty() && hex(cleared[0]) == frames["result"],
@@ -465,7 +484,154 @@ private fun statusSuite() {
         "status capture formats list",
         hex(out[4]) == "10fe080101803e3c003c001301803e10006000", "got ${hex(out[4])}"
     )
-    check("status settings typed list", hex(out[5]) == "10fe41000207", "got ${hex(out[5])}")
+    // Settings: spec_version, push_to_talk_enabled, audio_codec,
+    // link_mode (16), link_params (17) since 0.5.4.
+    check("status settings typed list", hex(out[5]) == "10fe410002071011", "got ${hex(out[5])}")
+}
+
+// 0.5.1 audio batching: whole 40 B LC3 frames per Data notification,
+// sized by the negotiated MTU (ATT payload mtu - 3, 512 cap).
+private fun batchSuite() {
+    check("batch mtu 517 -> 12", audioFramesPerNotification(517, 40) == 12)
+    check("batch mtu 600 -> 12 (512 cap)", audioFramesPerNotification(600, 40) == 12)
+    check("batch mtu 247 -> 6", audioFramesPerNotification(247, 40) == 6)
+    check("batch mtu 100 -> 2", audioFramesPerNotification(100, 40) == 2)
+    check("batch mtu 83 -> 2", audioFramesPerNotification(83, 40) == 2)
+    check("batch mtu 43 -> 1", audioFramesPerNotification(43, 40) == 1)
+    check("batch mtu 23 -> 1 (fallback)", audioFramesPerNotification(23, 40) == 1)
+}
+
+// 0.5.4 link mode (mgcommands.h, Link modes): settings 16/17,
+// effective-mode notifications [63, 16, mode], client writes held
+// during our activity, PTT forcing active, the 5 s activity tail
+// and the 30 s client-active fallback. Timers are captured by the
+// harness and fired manually. All writes here happen without a
+// token proof: link_mode is per-connection and never proof-refused.
+private fun linkModeSuite() {
+    fun frames(out: List<ByteArray>) = out.map { hex(it) }
+    val h = Harness(247, { ByteArray(32) }, MgCreds("x", "y"))
+
+    var out = h.write(byteArrayOf(63, 16))
+    check("link get mode ready at connect", frames(out) == listOf("3f1001"), "got ${frames(out)}")
+    out = h.write(byteArrayOf(63, 17))
+    check("link get params zeros", frames(out) == listOf("3f11000000000000"), "got ${frames(out)}")
+    out = h.write(byteArrayOf(63, 16, 17))
+    check(
+        "link get mode+params", frames(out) == listOf("3f100111000000000000"),
+        "got ${frames(out)}"
+    )
+    out = h.write(byteArrayOf(65, 17, 0, 0, 0, 0, 0, 0))
+    check(
+        "link set params refused invalid_value", frames(out) == listOf("1941010300"),
+        "got ${frames(out)}"
+    )
+    out = h.write(byteArrayOf(65, 16, 3))
+    check(
+        "link set mode invalid refused", frames(out) == listOf("1941010300"),
+        "got ${frames(out)}"
+    )
+    out = h.write(byteArrayOf(65, 16, 0))
+    check("link client sleep notifies", frames(out) == listOf("3f1000"), "got ${frames(out)}")
+    out = h.write(byteArrayOf(65, 16, 1))
+    check("link client ready notifies", frames(out) == listOf("3f1001"), "got ${frames(out)}")
+
+    // Client-written active falls back to ready after 30 s idle.
+    out = h.write(byteArrayOf(65, 16, 2))
+    check("link client active notifies", frames(out) == listOf("3f1002"), "got ${frames(out)}")
+    check(
+        "link client active arms 30 s timer",
+        h.scheduled.map { it.first } == listOf(30_000L), "got ${h.scheduled.map { it.first }}"
+    )
+    h.sent.clear()
+    h.fireTimers()
+    check(
+        "link client active timeout -> ready", frames(h.sent) == listOf("3f1001"),
+        "got ${frames(h.sent)}"
+    )
+
+    // PTT down goes active before the gesture; up keeps the 5 s tail.
+    val h2 = Harness(247, { ByteArray(32) }, MgCreds("x", "y"))
+    h2.conn.pttDown()
+    val downFrames = frames(h2.sent)
+    check(
+        "link ptt down notifies active first",
+        downFrames.firstOrNull() == "3f1002" && downFrames.indexOf("0b00") > 0,
+        "got $downFrames"
+    )
+    h2.sent.clear()
+    h2.conn.pttUp()
+    val upFrames = frames(h2.sent)
+    check(
+        "link ptt up keeps active (tail)",
+        upFrames.contains("0b01") && upFrames.contains("02") &&
+            upFrames.none { it.startsWith("3f10") },
+        "got $upFrames"
+    )
+    check(
+        "link activity tail arms 5 s timer",
+        h2.scheduled.map { it.first } == listOf(5_000L), "got ${h2.scheduled.map { it.first }}"
+    )
+    h2.sent.clear()
+    h2.fireTimers()
+    check(
+        "link tail end -> ready", frames(h2.sent) == listOf("3f1001"),
+        "got ${frames(h2.sent)}"
+    )
+
+    // A client write of sleep during our activity is held: reads
+    // return the effective mode, the held mode notifies at the end.
+    val h3 = Harness(247, { ByteArray(32) }, MgCreds("x", "y"))
+    h3.conn.pttDown()
+    out = h3.write(byteArrayOf(65, 16, 0))
+    check("link held sleep write silent", out.isEmpty(), "got ${frames(out)}")
+    out = h3.write(byteArrayOf(63, 16))
+    check("link read returns effective", frames(out) == listOf("3f1002"), "got ${frames(out)}")
+    h3.conn.pttUp()
+    h3.sent.clear()
+    h3.fireTimers()
+    check(
+        "link held sleep notifies at activity end", frames(h3.sent) == listOf("3f1000"),
+        "got ${frames(h3.sent)}"
+    )
+
+    // A re-press during the tail cancels the return to ready.
+    val h4 = Harness(247, { ByteArray(32) }, MgCreds("x", "y"))
+    h4.conn.pttDown()
+    h4.conn.pttUp()
+    h4.sent.clear()
+    h4.conn.pttDown()
+    check(
+        "link re-press in tail stays active silently",
+        frames(h4.sent).none { it.startsWith("3f10") }, "got ${frames(h4.sent)}"
+    )
+    h4.sent.clear()
+    h4.fireTimers() // the stale tail timer must not fire the return
+    check("link stale tail timer ignored", h4.sent.isEmpty(), "got ${frames(h4.sent)}")
+    h4.conn.pttUp()
+    h4.sent.clear()
+    h4.fireTimers()
+    check(
+        "link second tail end -> ready", frames(h4.sent) == listOf("3f1001"),
+        "got ${frames(h4.sent)}"
+    )
+
+    // Client-written active survives our activity, then the 30 s
+    // fallback (re-armed at the activity end) returns it to ready.
+    val h5 = Harness(247, { ByteArray(32) }, MgCreds("x", "y"))
+    h5.write(byteArrayOf(65, 16, 2))
+    h5.conn.pttDown()
+    h5.conn.pttUp()
+    h5.sent.clear()
+    h5.fireTimers() // 5 s tail: still active, 30 s fallback re-armed
+    check(
+        "link client active survives activity", h5.sent.isEmpty(),
+        "got ${frames(h5.sent)}"
+    )
+    h5.fireTimers() // 30 s fallback
+    check(
+        "link re-armed fallback -> ready", frames(h5.sent) == listOf("3f1001"),
+        "got ${frames(h5.sent)}"
+    )
 }
 
 fun main(args: Array<String>) {
@@ -474,6 +640,8 @@ fun main(args: Array<String>) {
     sealSuite(dir)
     sessionSuite(dir)
     statusSuite()
+    batchSuite()
+    linkModeSuite()
     println("checks=$checks failures=$failures")
     if (failures > 0) kotlin.system.exitProcess(1)
 }

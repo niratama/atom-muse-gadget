@@ -28,14 +28,15 @@ mkdir -p "$BUILD/dex"
   -d "$BUILD/classes.jar" \
   "$APP_DIR/app/src/main/java/jp/poi/atomgadget/MainActivity.kt" \
   "$APP_DIR/app/src/main/java/jp/poi/atomgadget/Pairing.kt" \
-  "$APP_DIR/app/src/main/java/jp/poi/atomgadget/MgProtocol.kt"
+  "$APP_DIR/app/src/main/java/jp/poi/atomgadget/MgProtocol.kt" \
+  "$APP_DIR"/third_party/lc3-kotlin/src/com/musegadgets/lc3/*.kt
 
 # 2) aapt2 link (manifest + resources) -> base APK
 "$BT/aapt2" link -o "$BUILD/base.apk" \
   -I "$AJAR" \
   --manifest "$APP_DIR/app/src/main/AndroidManifest.xml" \
   --min-sdk-version 28 --target-sdk-version 28 \
-  --version-code 16 --version-name 0.4.3-m2-probe
+  --version-code 21 --version-name 0.5.4-m2
 
 # 3) dex
 "$BT/d8" --min-api 28 --lib "$AJAR" \

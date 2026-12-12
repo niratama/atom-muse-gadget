@@ -160,11 +160,50 @@ object MgCrypto {
     }
 }
 
+/**
+ * How many whole [frameBytes]-byte codec frames fit in one Data
+ * notification at [mtu]: the ATT payload is mtu - 3, capped at the
+ * 512-byte characteristic value limit the platform send path also
+ * applies. A live-audio notification carries whole codec frames
+ * only, back to back, and a frame is never split across
+ * notifications (mgcommands.h, Data) — so the sender batches up to
+ * this many frames per notification. Falls back to 1 when the MTU
+ * is unknown or too small for even one frame (the send then fails
+ * cleanly and is counted, as a single-frame send would).
+ */
+fun audioFramesPerNotification(mtu: Int, frameBytes: Int): Int {
+    if (frameBytes <= 0) return 1
+    return (minOf(mtu - 3, 512) / frameBytes).coerceAtLeast(1)
+}
+
 class MgConnection(
     private val nodeId: String,
     private val mtu: () -> Int,
     /** Sends one whole Control notification (already sized to the link). */
     private val send: (ByteArray) -> Unit,
+    /**
+     * Sends one whole Data notification; returns whether the stack
+     * accepted it. Turn audio rides here: a notification carries
+     * whole codec frames back to back, each independently decodable
+     * (mgcommands.h, Data).
+     */
+    private val sendData: (ByteArray) -> Boolean = { false },
+    /**
+     * A PTT turn's audio should start (the codec is the persisted
+     * audio_codec setting, LC3 only — see pttDown). Called after
+     * [gesture, button_down] and the change_data_type label are sent.
+     * The platform side owns recording and encoding; frames come back
+     * through [sendAudioData].
+     */
+    private val onCaptureStart: (Int) -> Unit = {},
+    /**
+     * The PTT turn is ending: stop capture and flush queued frames.
+     * Called BEFORE [gesture, button_up] / [stop_mic] are sent, and
+     * expected to block until the flush is done (bounded), so the
+     * turn's audio never lands after its button_up. Idempotent: a
+     * no-op when no capture is running.
+     */
+    private val onCaptureStop: () -> Unit = {},
     /** The frozen token proof key K, or null when no token is stored. */
     private val proofKey: () -> ByteArray?,
     /** The stored credentials, or null when no token pair is stored. */
@@ -194,7 +233,16 @@ class MgConnection(
      * device implements, or null for "no command named ..." (the
      * reference's TEST_PAYLOADS lookup).
      */
-    private val invokeHandler: (String) -> Any? = { null }
+    private val invokeHandler: (String) -> Any? = { null },
+    /**
+     * Runs [action] after [delayMs] on the same thread that drives
+     * this connection (the platform's worker). Only the link-mode
+     * timers use it (the 5 s activity tail, the 30 s client-active
+     * fallback); stale actions are filtered by a generation counter,
+     * so the scheduler needs no cancellation. Default no-op keeps
+     * the JVM harness deterministic (it captures and fires manually).
+     */
+    private val scheduleDelayed: (Long, () -> Unit) -> Unit = { _, _ -> }
 ) {
     companion object {
         const val CMD_ERROR = 25
@@ -276,6 +324,17 @@ class MgConnection(
         // exist so settingWidth() can state their true widths.
         const val SET_CAPTURE_RATE = 13
         const val SET_CAPTURE_BITRATE = 14
+        // Link mode / link params (mgcommands.h, Link modes): 16 is a
+        // per-connection uint8 mg_link_mode_t (ready at every connect,
+        // never proof-refused); 17 is the read-only 6-byte report of
+        // the connection parameters the controller granted (all zero
+        // when it hasn't reported any — Android's GATT server never
+        // reports them, so zeros are what we answer).
+        const val SET_LINK_MODE = 16
+        const val SET_LINK_PARAMS = 17
+        const val LINK_SLEEP = 0
+        const val LINK_READY = 1
+        const val LINK_ACTIVE = 2
         const val AUDIO_CODEC_DEFAULT = 1 // SBC
         const val DATA_TYPE_LC3 = 19
 
@@ -286,6 +345,17 @@ class MgConnection(
 
     // ---- per-connection settings (never persisted) ----
     private var pttEnabled = true
+
+    // Link mode (mgcommands.h, Link modes). linkClientMode is the
+    // mode the client last wrote (ready until it writes); linkActivity
+    // is our own activity (a PTT turn) forcing active; linkEffective
+    // is the last effective mode notified to the client. linkGen
+    // invalidates pending timer actions (the 5 s activity tail, the
+    // 30 s client-active fallback) whenever the state moves on.
+    private var linkClientMode = LINK_READY
+    private var linkActivity = false
+    private var linkEffective = LINK_READY
+    private var linkGen = 0
 
     // ---- token proof state ----
     private var proofClientNonce: ByteArray? = null
@@ -563,12 +633,11 @@ class MgConnection(
         send(byteArrayOf(16, 0xFE.toByte(), CMD_SESSION.toByte(), 0x03))
         // start_mic capture codecs, typed (mgcommands.h): the codecs a
         // start_mic could capture, SBC first then LC3 — the reference's
-        // mg_codec_list() order. PROBE NOTE: command 1 itself is still
-        // unimplemented in this build and answers ERR_UNSUPPORTED; this
-        // list (and the formats list below) only declare the capture
-        // support, so the on-device probe can observe whether the client
-        // answers by setting audio_codec to LC3 (M2-LC3-PLAN.md §2-5
-        // probe option (i), M2-LC3-PROBE.md).
+        // mg_codec_list() order. NOTE: command 1 itself is still
+        // unimplemented and answers ERR_UNSUPPORTED (M2-LC3-PLAN.md
+        // §2-5); PTT turns are the capture path this build implements
+        // (LC3 audio since 0.5.0; SBC stays declared for the reference
+        // list shape but has no encoder here — see pttDown).
         send(byteArrayOf(16, 0xFE.toByte(), CMD_START_MIC.toByte(), 1, DATA_TYPE_LC3.toByte()))
         // Capture formats per codec, typed, owned by change_data_type:
         // (codec, count, count x (rate u16 LE, min kb/s u16 LE,
@@ -584,8 +653,20 @@ class MgConnection(
                 DATA_TYPE_LC3.toByte(), 1, 0x80.toByte(), 0x3E, 16, 0, 96, 0
             )
         )
-        // Settings present: spec_version, push_to_talk_enabled, audio_codec.
-        send(byteArrayOf(16, 0xFE.toByte(), 65, 0, 2, 7))
+        // Settings present: spec_version, push_to_talk_enabled,
+        // audio_codec, link_mode, link_params. Listing link_mode is
+        // what tells the client this gadget holds a link mode at all
+        // (mgcommands.h, Link modes); without it the client keeps the
+        // link slow and PTT audio arrives in ~1.1 s bursts (0.5.3
+        // on-device evidence, M2-AUDIO.md).
+        send(
+            byteArrayOf(
+                16, 0xFE.toByte(), 65,
+                SET_SPEC_VERSION.toByte(), SET_PTT_ENABLED.toByte(),
+                SET_AUDIO_CODEC.toByte(), SET_LINK_MODE.toByte(),
+                SET_LINK_PARAMS.toByte()
+            )
+        )
     }
 
     /**
@@ -597,8 +678,9 @@ class MgConnection(
      * stays spec-correct if they are ever accepted.
      */
     private fun settingWidth(id: Int): Int = when (id) {
-        SET_SPEC_VERSION, SET_PTT_ENABLED, SET_AUDIO_CODEC -> 1
+        SET_SPEC_VERSION, SET_PTT_ENABLED, SET_AUDIO_CODEC, SET_LINK_MODE -> 1
         SET_CAPTURE_RATE, SET_CAPTURE_BITRATE -> 2
+        SET_LINK_PARAMS -> 6
         else -> 0
     }
 
@@ -611,7 +693,104 @@ class MgConnection(
         SET_AUDIO_CODEC -> (settingGet(id) ?: AUDIO_CODEC_DEFAULT)
             .takeIf { it == AUDIO_CODEC_DEFAULT || it == DATA_TYPE_LC3 }
             ?: AUDIO_CODEC_DEFAULT
+        // Reads return the effective mode, never a held client write
+        // (mgcommands.h, Link modes).
+        SET_LINK_MODE -> linkEffective
+        // Six zero bytes: the controller hasn't reported any
+        // parameters (on Android it never does). The value is only a
+        // known-marker here; onGetSettings writes width-many bytes.
+        SET_LINK_PARAMS -> 0
         else -> null
+    }
+
+    // ------------------------------------------------------------ link mode
+
+    private fun linkModeName(mode: Int): String = when (mode) {
+        LINK_SLEEP -> "sleep"
+        LINK_READY -> "ready"
+        LINK_ACTIVE -> "active"
+        else -> "unknown"
+    }
+
+    /**
+     * The unsolicited settings report for the effective link mode:
+     * [get_settings, link_mode, mode] (mgcommands.h, Link modes +
+     * Settings reports). Goes through the ordinary Control send, so
+     * on device it rides the notifyOne latch path.
+     */
+    private fun notifyLinkMode() {
+        send(
+            byteArrayOf(
+                CMD_GET_SETTINGS.toByte(), SET_LINK_MODE.toByte(),
+                linkEffective.toByte()
+            )
+        )
+    }
+
+    /** Recompute the effective mode; notify the client on a change. */
+    private fun recomputeLinkMode(reason: String) {
+        val effective =
+            if (linkActivity || linkClientMode == LINK_ACTIVE) LINK_ACTIVE else linkClientMode
+        if (effective == linkEffective) return
+        linkEffective = effective
+        log("mg: link_mode -> ${linkModeName(effective)} ($reason)")
+        notifyLinkMode()
+    }
+
+    /**
+     * Our own activity starts (a PTT press): the device goes active
+     * on its own, at touch-down, never slower than without the
+     * setting (mgcommands.h, Link modes).
+     */
+    private fun linkActivityStart(reason: String) {
+        linkGen++ // a pending tail / client-active timer is stale now
+        if (!linkActivity) {
+            linkActivity = true
+            recomputeLinkMode(reason)
+        }
+    }
+
+    /**
+     * Our own activity ended (stop_mic sent): stay active for a 5 s
+     * tail, then return to the client's mode. A press during the
+     * tail re-enters linkActivityStart and invalidates this timer.
+     */
+    private fun linkActivityEnd(reason: String) {
+        if (!linkActivity) return
+        val gen = ++linkGen
+        scheduleDelayed(5_000) {
+            if (gen != linkGen) return@scheduleDelayed
+            linkActivity = false
+            recomputeLinkMode(reason)
+            armClientActiveTimeout()
+        }
+    }
+
+    /**
+     * A client write of active pins the link fast ahead of a stream;
+     * with no activity for 30 s it falls back to ready, so a client
+     * that disappears can't pin it active (mgcommands.h, Link modes).
+     */
+    private fun armClientActiveTimeout() {
+        if (linkClientMode != LINK_ACTIVE || linkActivity) return
+        val gen = ++linkGen
+        scheduleDelayed(30_000) {
+            if (gen != linkGen) return@scheduleDelayed
+            if (linkClientMode == LINK_ACTIVE && !linkActivity) {
+                linkClientMode = LINK_READY
+                recomputeLinkMode("client active timeout")
+            }
+        }
+    }
+
+    private fun onLinkModeWrite(value: Int) {
+        // The write itself is logged by onSetSettings' pair log.
+        linkClientMode = value
+        // A write of ready/sleep during our activity is held: the
+        // effective mode stays active and the client sees the held
+        // mode in the notification when the activity ends.
+        recomputeLinkMode("client write")
+        armClientActiveTimeout()
     }
 
     private fun onGetSettings(msg: ByteArray) {
@@ -626,7 +805,10 @@ class MgConnection(
                 break
             }
             out.write(id)
-            out.write(value)
+            // Value in its parameter's width, little-endian (every
+            // offered setting but link_params is one byte; link_params
+            // is six zero bytes — see settingValue).
+            for (j in 0 until settingWidth(id)) out.write((value shr (8 * j)) and 0xFF)
             i++
         }
         val frame = out.toByteArray()
@@ -649,29 +831,54 @@ class MgConnection(
                 sendError(CMD_SET_SETTINGS, ERR_INVALID_LENGTH)
                 return
             }
+            // Little-endian, the spec's byte order for multi-byte
+            // setting values (link_params says so explicitly). Only
+            // the first four bytes are accumulated: the one wider
+            // value (link_params, 6 bytes) is read-only and refused
+            // below whatever it holds.
             var value = 0
-            for (j in 0 until width) value = (value shl 8) or (msg[i + 1 + j].toInt() and 0xFF)
+            for (j in 0 until minOf(width, 4)) {
+                value = value or ((msg[i + 1 + j].toInt() and 0xFF) shl (8 * j))
+            }
             i += 1 + width
             // Every parsed pair is logged, audio_codec unmistakably: the
             // LC3 probe reads the client's codec choice from logcat, both
             // the pre-proof attempt (skipped below) and the post-proof
             // re-send (persisted further down).
-            if (id == SET_AUDIO_CODEC) {
-                log("mg: set_settings audio_codec=$value (${codecName(value)})")
-            } else {
-                log("mg: set_settings param $id = $value")
+            when (id) {
+                SET_AUDIO_CODEC ->
+                    log("mg: set_settings audio_codec=$value (${codecName(value)})")
+                SET_LINK_MODE ->
+                    log("mg: set_settings link_mode=${linkModeName(value)} (client)")
+                else -> log("mg: set_settings param $id = $value")
             }
-            val writable = id == SET_PTT_ENABLED || id == SET_AUDIO_CODEC
-            if (!writable) continue // spec_version is read-only; a set is a no-op
+            if (id == SET_SPEC_VERSION) continue // read-only; a set is a no-op
+            if (id == SET_LINK_PARAMS) {
+                // Read-only: set_settings refuses it with invalid_value
+                // (mgcommands.h, mg_setting_parameter_link_params).
+                log("mg: set_settings link_params is read-only (refused)")
+                sendError(CMD_SET_SETTINGS, ERR_INVALID_VALUE)
+                return
+            }
             val persistent = id == SET_AUDIO_CODEC
             if (persistent && !proofMatched) {
                 // A persistent change on a set-up device needs the proof.
+                // Per-connection settings (push_to_talk_enabled, link_mode)
+                // are never refused for this.
                 log("mg: set_settings: persistent change without a matched proof (skipped)")
                 sendError(CMD_SET_SETTINGS, ERR_PROOF_REQUIRED)
                 return
             }
             when (id) {
                 SET_PTT_ENABLED -> pttEnabled = value != 0
+                SET_LINK_MODE -> {
+                    if (value != LINK_SLEEP && value != LINK_READY && value != LINK_ACTIVE) {
+                        log("mg: set_settings link_mode=$value invalid (rejected)")
+                        sendError(CMD_SET_SETTINGS, ERR_INVALID_VALUE)
+                        return
+                    }
+                    onLinkModeWrite(value)
+                }
                 SET_AUDIO_CODEC -> {
                     // Only codecs this build can encode are accepted
                     // (the ESP32's mg_codec_supported check rejects any
@@ -765,6 +972,15 @@ class MgConnection(
             log("mg: token_proof confirm did not match (state=${if (cn == null) "no challenge" else "responded=$proofResponded"})")
         }
         send(byteArrayOf(CMD_TOKEN_PROOF.toByte(), 3, if (matched) 1 else 0))
+        if (matched) {
+            // Tell the client the current effective link mode once
+            // setup completes (ready, unless a turn is already
+            // running): the unsolicited [get_settings, link_mode,
+            // mode] report (mgcommands.h, Link modes + Settings
+            // reports). Later changes notify through recomputeLinkMode.
+            log("mg: link_mode = ${linkModeName(linkEffective)} (proof matched; notifying)")
+            notifyLinkMode()
+        }
     }
 
     private fun onProofClear() {
@@ -1116,10 +1332,12 @@ class MgConnection(
      * The Atom's PTT key went down (mgcommands.h, Push-to-talk): the
      * press is a task (it asks for the VM session with open_request
      * when none is open), then the turn's own frames — [gesture,
-     * button_down], then the change_data_type for the capture codec.
-     * The audio frames themselves are NOT streamed yet: this probe
-     * build has no encoder (see M2-LC3-PROBE.md), so the turn is
-     * signalled exactly as specified but carries no audio.
+     * button_down], then the change_data_type for the capture codec —
+     * then the audio frames on Data until the key goes up. Capture is
+     * LC3-only in this build (lc3-kotlin, vendored; M2-AUDIO.md): if
+     * the persisted audio_codec is SBC the turn is signalled exactly
+     * as specified but carries no audio, since there is no SBC
+     * encoder. No pre-roll (optional per spec; not implemented).
      */
     fun pttDown() {
         if (!pttEnabled) {
@@ -1127,19 +1345,50 @@ class MgConnection(
             return
         }
         val codec = settingValue(SET_AUDIO_CODEC) ?: AUDIO_CODEC_DEFAULT
-        log("mg: PTT down — task + [gesture, button_down] + change_data_type (${codecName(codec)}); audio frames not encoded in this build")
+        // Go active at touch-down, before the turn's own frames, so
+        // the client can speed the link up at the turn's start
+        // (mgcommands.h, Link modes).
+        linkActivityStart("ptt down")
         setTask(true)
         send(byteArrayOf(CMD_GESTURE.toByte(), GESTURE_BUTTON_DOWN.toByte()))
         sendDataType()
+        if (codec == DATA_TYPE_LC3) {
+            log("mg: PTT down — task + [gesture, button_down] + change_data_type (LC3); starting capture")
+            onCaptureStart(codec)
+        } else {
+            log("mg: PTT down — task + [gesture, button_down] + change_data_type (${codecName(codec)}); no SBC encoder in this build, signalling only")
+        }
     }
 
-    /** The PTT key went up: [gesture, button_up], then [stop_mic] ends the utterance. */
+    /**
+     * The PTT key went up: flush the turn's audio first (onCaptureStop
+     * blocks until queued frames are sent), then [gesture, button_up]
+     * and [stop_mic] end the utterance. Capture is stopped even when
+     * push-to-talk was disabled mid-turn, so the microphone never
+     * outlives the press.
+     */
     fun pttUp() {
-        if (!pttEnabled) return
-        log("mg: PTT up — [gesture, button_up] + [stop_mic]")
-        send(byteArrayOf(CMD_GESTURE.toByte(), GESTURE_BUTTON_UP.toByte()))
-        send(byteArrayOf(CMD_STOP_MIC.toByte()))
+        onCaptureStop()
+        if (pttEnabled) {
+            log("mg: PTT up — [gesture, button_up] + [stop_mic]")
+            send(byteArrayOf(CMD_GESTURE.toByte(), GESTURE_BUTTON_UP.toByte()))
+            send(byteArrayOf(CMD_STOP_MIC.toByte()))
+        }
+        // The turn's activity ends here; the link stays active for
+        // the 5 s tail, then returns to the client's mode. Runs even
+        // when push-to-talk was disabled mid-turn (no button_up sent),
+        // so the link never stays pinned by a turn that ended.
+        linkActivityEnd("activity ended")
     }
+
+    /**
+     * Turn audio on Data: [payload] is one notification's worth of
+     * whole codec frames back to back (see
+     * [audioFramesPerNotification] for how many fit). Called by the
+     * platform capture pipeline; returns whether the stack accepted
+     * the notification.
+     */
+    fun sendAudioData(payload: ByteArray): Boolean = sendData(payload)
 
     /** Gives back the un-credited bytes of the data message being received, plus [extra]. */
     private fun dropIn(extra: Int) {
