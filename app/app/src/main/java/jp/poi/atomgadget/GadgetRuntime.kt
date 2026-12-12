@@ -1,0 +1,2845 @@
+package jp.poi.atomgadget
+
+import android.Manifest
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothGatt
+import android.bluetooth.BluetoothGattCharacteristic
+import android.bluetooth.BluetoothGattDescriptor
+import android.bluetooth.BluetoothGattServer
+import android.bluetooth.BluetoothGattServerCallback
+import android.bluetooth.BluetoothGattService
+import android.bluetooth.BluetoothManager
+import android.bluetooth.BluetoothProfile
+import android.bluetooth.le.AdvertiseData
+import android.bluetooth.le.AdvertisingSet
+import android.bluetooth.le.AdvertisingSetCallback
+import android.bluetooth.le.AdvertisingSetParameters
+import android.bluetooth.le.BluetoothLeAdvertiser
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.MediaRecorder
+import android.os.ParcelUuid
+import android.os.PowerManager
+import android.util.Log
+import com.musegadgets.lc3.Lc3
+import com.musegadgets.lc3.Lc3Encoder
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.math.BigInteger
+import java.security.KeyFactory
+import java.security.KeyPair
+import java.security.SecureRandom
+import java.security.interfaces.ECPrivateKey
+import java.security.spec.ECPrivateKeySpec
+import java.text.SimpleDateFormat
+import java.util.ArrayDeque
+import java.util.Date
+import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+
+/**
+ * M1: advertise as a Muse Gadget (Link setup), expose the Muse Link setup
+ * GATT service, and run the community pairing v5 handshake (Pairing.kt):
+ * pairing_client_hello -> pairing_ready, encrypted pairing_client_finished,
+ * a physical PTT-key press (or screen tap) as the confirmation, encrypted
+ * pairing_confirmed, then token-only provision_v2 -> auth_ok.
+ *
+ * M2 (front half): once set up, advertise the musegadgets service and
+ * serve it (Control / Data + Battery + Device Information + Nordic
+ * UART), with the token proof and the sealed device session's credential
+ * handover (MgProtocol.kt). The Link setup service stays in the GATT table
+ * after setup, as Gadget setup v2 requires.
+ *
+ * M2 address fix (0.3.3): the legacy advertiser let the stack pick the
+ * advertising address, and this MediaTek stack rotates a resolvable
+ * private address (observed on air: 49:5C:..., then 44:1A:...; neither is
+ * the adapter identity FE:13:C6:EB:DD:FE). The Muse app's setup flow
+ * (CDM association) connects back to the address it recorded at pairing
+ * time, so once the RPA rotated, no connection ever reached this device
+ * again. Advertising now uses the AdvertisingSet API instead of the
+ * legacy advertiser: the public SDK offers NO own-address-type selection
+ * (verified against android.jar: AdvertisingSetParameters has neither
+ * OWN_ADDRESS_* constants nor setOwnAddressType), so the address remains
+ * the stack's choice on either path — but stacks commonly assign a
+ * per-set random address that stays fixed while the set lives, unlike
+ * the legacy path's rotating RPA. Whether that holds on this stack is
+ * an empirical question, judged by external scans over time; see
+ * M2-ADDR.md.
+ *
+ * M2 fast run (0.3.4): the empirical answer came back negative — the
+ * AdvertisingSet path ALSO rotates on a ~15-minute timer (observed
+ * 7B:FB:... -> 7E:47:... while the set kept running). No app-side
+ * setting can stop the rotation, so the strategy is speed plus never
+ * making it worse: complete delete -> re-add -> pairing -> setup
+ * (CDM reconnect + token proof) inside one RPA window, and NEVER
+ * stop/start an advertising set mid-run. In particular the instant
+ * provisioning flips setUp false->true used to trigger a full
+ * advertising restart (refreshAdvertising), which could hand the
+ * stack a fresh RPA right when the phone was about to reconnect to
+ * the address it had just recorded. Now that flip leaves the running
+ * Link set completely untouched (its payload keeps the 0x02 byte for
+ * the rest of the run; the 0x03 switch happens at the next app start,
+ * which re-reads isSetUp()). See M2-FAST.md.
+ *
+ * M2 advertising freeze (0.3.6): even ADDING the musegadgets set as an
+ * additional AdvertisingSet at the flip (the 0.3.4/0.3.5 behaviour)
+ * coincided with the phone's CDM reconnect timing out (20:31 run,
+ * TIMED_OUT, nothing reached the Atom) — on this MediaTek stack any
+ * change to the advertising configuration seems to re-roll the RPAs of
+ * the sets already running. So 0.3.6 freezes the advertising
+ * configuration completely at app start: a run that starts not-set-up
+ * advertises the Link set alone for its whole life, even after
+ * provisioning flips setUp; the musegadgets set and the 0x03 payload
+ * only appear at the next app start, which begins with the full
+ * Link(0x03) + musegadgets configuration and likewise never changes
+ * it during that run. See M2-FREEZE.md.
+ *
+ * M2 Link-over-MG tunnel (0.3.5): the current Muse app no longer speaks
+ * the Link setup protocol on the Link service. Observed on air
+ * (2026-12-11 20:21 run): it connects, negotiates MTU 517, subscribes the
+ * musegadgets **Data** CCCD only, and writes 28 bytes starting with '{'
+ * to **Control** — byte-for-byte {"action":"get_device_info"}. So the
+ * app tunnels the Link setup JSON over the musegadgets service: requests
+ * land on Control, responses are expected as Data notifications (the
+ * MG Control/Data pair taking the Link RX/TX roles). This build routes
+ * any Control write that starts a JSON object into the existing Link
+ * dispatch (framing reassembly and raw-JSON accumulation both supported)
+ * and remembers the conversation's transport per connection: Link-service
+ * conversations keep answering on Link TX (always chunk-framed, as
+ * before); MG conversations answer on Data — the raw JSON in a single
+ * notification when it fits, [0xFE] chunk framing only as a fallback.
+ * Binary mg commands on Control are untouched. See M2-TUNNEL.md.
+ *
+ * M4 residency (0.6.0): this runtime is owned by GadgetService (a
+ * foreground service), not the Activity, so the connection survives
+ * screen-off and Activity death. MainActivity is UI only. See
+ * M4-RESIDENT.md.
+ *
+ * M2 back half (0.4.0): the VM session payload runs end to end
+ * (MgProtocol.kt: POST /link-control + link.register on state open,
+ * link.invoke answered with link.result), the PTT key opens a session
+ * and signals its turn ([gesture] + change_data_type; the SBC audio
+ * frames themselves are not encoded yet — no SBC encoder is available
+ * to this build, see M2-SESSION.md), and all per-connection state
+ * (subscriptions, MTU, the mg session object, the tunnel latch and
+ * reassemblers) now lives in a ConnState keyed by device address. In
+ * the 22:02 run the setup connection's late DISCONNECTED callback
+ * landed after the operational connection's CONNECTED and wiped the
+ * single global state, so the app's "Enable push-to-talk" and
+ * "Device session hello" Control writes died with "no connection
+ * state"; a disconnect now removes only its own connection's state,
+ * and a write for a device whose CONNECTED callback was missed still
+ * gets a state on demand instead of being dropped. See M2-SESSION.md.
+ *
+ * M2 sequential GATT add (0.3.7): in the 20:53 run the phone connected,
+ * discovered all seven services, then failed to subscribe the MG Control
+ * CCCD — its driver log shows "Could not subscribe to mg control" after
+ * a 5 s wait, and the Atom's system log shows the framework dropping the
+ * write before it ever reached this app: "BluetoothGattServer:
+ * onDescriptorWriteRequest() no desc for handle 49". The Data CCCD
+ * write, by contrast, has been delivered reliably in every run. The
+ * prime suspect is the old init path, which fired all five addService
+ * calls back to back without waiting for onServiceAdded — a classic way
+ * to end up with an inconsistent handle table on vendor stacks. 0.3.7
+ * adds the services strictly one at a time, chained from onServiceAdded,
+ * and starts advertising only once the whole table is in. Service order
+ * and contents are unchanged. See M2-GATT.md.
+ *
+ * M2 advertising fix (0.3.1): the ESP32 reference (ble_server.c) advertises
+ * ONE 128-bit UUID per turn from a single advertiser and, when both are
+ * wanted, takes turns between the Link setup payload and the musegadgets
+ * payload every ADV_TURN_MS (1500 ms). Set up, it may keep Link setup in
+ * rotation with the manufacturer flags byte 0x03 (set up | BLE gadget).
+ * The 0.3.0 build advertised musegadgets only after setup, so a phone
+ * re-running setup (which scans for the Link signature) never found the
+ * device. Now: before setup, Link only (0x02), as before; after setup,
+ * Link (0x03) and musegadgets take turns (or run simultaneously when the
+ * adapter supports multiple advertisements). The musegadgets turn matches
+ * the ESP32 companion turn exactly: flags + MG UUID only, name in the
+ * scan response (the Battery UUID no longer rides in the adv data).
+ *
+ * Protocol facts are from the official muse-gadget-sdk (protocols/README.md,
+ * "Gadget setup over Muse Link" / "Gadget setup v2", and esp32/main/ble_server.c):
+ *  - Setup service 7fdd3d1c-38ea-46cf-8b46-314ecf5f240c
+ *    RX 4d593029-28a2-4a6e-a1f0-3c2d5e8f9b01 (write), TX d75dc4ca-7b2b-4e9c-8f0a-1d2e3f4a5b6c (read/notify)
+ *  - Chunk framing both ways: [0xFE, index, total, ...payload]
+ *  - Advertisement: flags + setup service UUID + manufacturer data FF FF <flags byte>;
+ *    before setup the flags byte is 0x02 (BLE Muse Gadget, not set up).
+ *    The scan response carries the name MuseGadget-XXXXXX (last 3 BD-address bytes, uppercase hex).
+ *  - Messages are JSON with an "action" field; get_device_info is answered in plaintext.
+ */
+class GadgetRuntime(private val appContext: Context) {
+
+    companion object {
+        private const val TAG = "AtomGadget"
+        private val SVC_UUID: UUID = UUID.fromString("7fdd3d1c-38ea-46cf-8b46-314ecf5f240c")
+        private val RX_UUID: UUID = UUID.fromString("4d593029-28a2-4a6e-a1f0-3c2d5e8f9b01")
+        private val TX_UUID: UUID = UUID.fromString("d75dc4ca-7b2b-4e9c-8f0a-1d2e3f4a5b6c")
+        private val CCCD_UUID: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
+        // musegadgets (protocols/mgcommands.h) and the standard services.
+        private val MG_SVC_UUID: UUID = UUID.fromString("65e6635d-174a-4af0-805e-d1eded7c2a63")
+        private val MG_CONTROL_UUID: UUID = UUID.fromString("732ce4ab-9f36-4f11-9147-0bac4fce97c4")
+        private val MG_DATA_UUID: UUID = UUID.fromString("5b84afdf-3b31-4fef-89e6-514a4a97abb3")
+        private val BAS_UUID: UUID = UUID.fromString("0000180f-0000-1000-8000-00805f9b34fb")
+        private val BAS_LEVEL_UUID: UUID = UUID.fromString("00002a19-0000-1000-8000-00805f9b34fb")
+        private val DIS_UUID: UUID = UUID.fromString("0000180a-0000-1000-8000-00805f9b34fb")
+        private val DIS_MANUFACTURER_UUID: UUID = UUID.fromString("00002a29-0000-1000-8000-00805f9b34fb")
+        private val DIS_MODEL_UUID: UUID = UUID.fromString("00002a24-0000-1000-8000-00805f9b34fb")
+        private val DIS_FIRMWARE_UUID: UUID = UUID.fromString("00002a26-0000-1000-8000-00805f9b34fb")
+        private val DIS_SOFTWARE_UUID: UUID = UUID.fromString("00002a28-0000-1000-8000-00805f9b34fb")
+        private val NUS_SVC_UUID: UUID = UUID.fromString("6e400001-b5a3-f393-e0a9-e50e24dcca9e")
+        private val NUS_RX_UUID: UUID = UUID.fromString("6e400002-b5a3-f393-e0a9-e50e24dcca9e")
+        private val NUS_TX_UUID: UUID = UUID.fromString("6e400003-b5a3-f393-e0a9-e50e24dcca9e")
+        private const val CHUNK_MAGIC = 0xFE
+        private const val CHUNK_HEADER_BYTES = 3
+        private const val MAX_NOTIFY_CHUNK = 160
+        const val VERSION = "0.6.0-m4"
+        // ESP32 ble_server.c ADV_TURN_MS: how long each advertising payload
+        // stays on air before the other payload's turn.
+        private const val ADV_TURN_MS = 1500L
+        private val SENSITIVE_ACTIONS = setOf(
+            "provision", "provision_v2", "wifi_scan", "ota", "device.ota",
+            "unpair", "set_wifi", "set_auth"
+        )
+        // Statuses the reference may send as a raw plaintext string when no
+        // encrypted session exists (linux pairing/ble_setup PLAINTEXT_STATUSES).
+        private val PLAINTEXT_STATUSES = setOf(
+            "error_encryption_required", "error_pairing_invalid_hello",
+            "error_pairing_unavailable", "error_pairing_decrypt"
+        )
+        private const val REQ_LOCATION = 1
+        private const val REQ_ENABLE_BT = 2
+        // PTT voice capture (0.5.0): 16 kHz mono, LC3 10 ms / 40 B frames.
+        private const val CAPTURE_RATE_HZ = 16000
+        private const val CAPTURE_FRAME_SAMPLES = 160
+        private const val CAPTURE_FRAME_BYTES = 40
+        // Bounded audio queue (400 frames = 4 s of headroom, raised
+        // from 200 in 0.5.3): if the BLE link drains slower than
+        // real time, the oldest frames drop so latency stays
+        // bounded. The PTT-up flush is patient (30 s cap since
+        // 0.5.5), so a deeper queue trades delivery lag for not
+        // losing the turn's tail: at the ack-paced delivery rate
+        // (~78 frames/s vs 100 captured) the backlog grows
+        // ~22 frames/s, and 400 frames absorb ~18 s of speech
+        // before the first drop.
+        private const val CAPTURE_QUEUE_FRAMES = 400
+        // How long the sender may wait to fill a batch while
+        // capturing (0.5.3 full batches): a full batch is 12 frames
+        // at MTU 517, which accumulates in 120 ms at 100 frames/s,
+        // so waiting up to 110 ms from the batch's first frame
+        // yields full (or near-full) batches without a backlog.
+        // Eager small batches (0.5.2: maxBatch=4) wasted the scarce
+        // notification rate. A backlog never waits; while draining
+        // after PTT up, partial batches flush at queue-empty.
+        private const val CAPTURE_BATCH_FILL_MS = 110L
+        // Pause between retries when the stack's notification queue
+        // is full (notify returned false).
+        private const val AUDIO_RETRY_SLEEP_MS = 10L
+        // 0.5.5 strict ack pacing: the audio sender fires one batch
+        // and waits for its onNotificationSent before firing the
+        // next — one notification in flight, ever. The 0.5.3
+        // outstanding window (6) still let the stack's internal
+        // queue overflow and silently drop accepted notifications
+        // (598 frames fired, 300 reached the phone), and its 3 s
+        // stall-reset fired yet more into the wedged queue. The
+        // only version that delivered ~90% was 0.5.1's latch
+        // pacing; with full 12-frame batches the same ~6.5 acks/s
+        // carries ~78 frames/s. This bound is how long one ack may
+        // take before the batch is counted lost and the counter
+        // healed. 10 s in 0.5.5; cut to 4 s in 0.6.0-m4: on device
+        // the timeouts were genuine stack drops (sent - lost matched
+        // the phone's receipt exactly), so waiting longer only added
+        // stall latency, while firing past a live batch is what lost
+        // audio — 4 s stays well above the ~1.1 s burst cadence.
+        private const val AUDIO_ACK_TIMEOUT_MS = 4_000L
+        // PTT-up flush budget (patient flush since 0.5.3, cap
+        // raised to 30 s in 0.5.5): drain until the queue is empty
+        // AND outstanding == 0, up to this cap, before
+        // button_up/stop_mic. The old 2 s cap expired with 41
+        // notifications still outstanding, and button_up reached
+        // the phone ~8 s late behind them. Worst-case backlog
+        // (400 queued + 12 in flight) is ~35 batches, ~5.4 s at
+        // the measured ~6.5 acks/s; 30 s keeps the whole turn
+        // deliverable even if the ack cadence is several times
+        // slower than measured. Slow but complete beats fast with
+        // the tail missing: the phone keeps recording until
+        // stop_mic.
+        private const val CAPTURE_FLUSH_CAP_MS = 30_000L
+    }
+
+    /**
+     * UI observation (0.6.0-m4): the Activity renders this state when
+     * it exists; the runtime keeps the latest values so a recreated
+     * Activity paints correctly on bind. Callbacks arrive on runtime
+     * threads; the Activity posts to its UI thread.
+     */
+    interface UiListener {
+        fun onLog(text: String)
+        fun onStatus(text: String)
+        fun onTokenState(text: String)
+        fun onMicState(text: String)
+        fun onConfirmEnabled(enabled: Boolean)
+        fun onBluetoothOff()
+    }
+
+    @Volatile var uiListener: UiListener? = null
+    /** Fired on connection up/down (the service's notification text). */
+    @Volatile var onConnectionChanged: ((Boolean) -> Unit)? = null
+    @Volatile var statusText: String = "starting"
+        private set
+    @Volatile var tokenStateText: String = ""
+        private set
+    @Volatile var micStateText: String = ""
+        private set
+    @Volatile var confirmEnabled: Boolean = false
+        private set
+
+    fun logText(): String = synchronized(logLines) { logLines.joinToString("\n") }
+    private val logLines = ArrayDeque<String>()
+    private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
+
+    private lateinit var pairing: PairingSession
+    @Volatile private var plaintextBlocked = false
+
+    private var bluetoothManager: BluetoothManager? = null
+    private var adapter: BluetoothAdapter? = null
+    private var advertiser: BluetoothLeAdvertiser? = null
+    private var gattServer: BluetoothGattServer? = null
+    // Sequential GATT table build (0.3.7): services are queued here in
+    // order and added one at a time, chained from onServiceAdded; the
+    // table is final (and advertising may start) only when the queue
+    // drains. See M2-GATT.md.
+    private var gattServiceQueue: List<Pair<String, BluetoothGattService>> = emptyList()
+    @Volatile private var gattServiceIndex = 0
+    @Volatile private var gattTableReady = false
+    private var txChar: BluetoothGattCharacteristic? = null
+    private var controlChar: BluetoothGattCharacteristic? = null
+    private var dataChar: BluetoothGattCharacteristic? = null
+    private var batteryChar: BluetoothGattCharacteristic? = null
+    private var nusTxChar: BluetoothGattCharacteristic? = null
+
+    /**
+     * Everything that belongs to ONE connection (0.4.0). The phone's
+     * address is a fresh RPA per connection, and Android delivers the
+     * callbacks of two connections interleaved — the setup connection's
+     * DISCONNECTED can land after the operational connection's
+     * CONNECTED. Up to 0.3.8 all of this lived in single globals, so
+     * that late disconnect wiped the live connection's state and its
+     * Control writes ("Enable push-to-talk", "Device session hello")
+     * died with "no connection state". Now a disconnect removes only
+     * its own address's state, and [connFor] creates state on demand so
+     * a write whose CONNECTED callback was missed is still served.
+     */
+    private inner class ConnState(val device: BluetoothDevice) {
+        val address: String get() = device.address
+        @Volatile var subscribed = false
+        @Volatile var controlSubscribed = false
+        @Volatile var dataSubscribed = false
+        @Volatile var nusSubscribed = false
+        @Volatile var mtu = 23
+        /**
+         * Notifications fired on this connection whose
+         * onNotificationSent has not arrived yet (0.5.2). Counted
+         * per connection so a disconnect takes its pending count
+         * with it instead of wedging a global counter; floored at
+         * zero against late/duplicate callbacks.
+         */
+        val notifyOutstanding = AtomicInteger(0)
+        /** The musegadgets protocol state for this connection. */
+        val mg: MgConnection by lazy { newMgConnection(this) }
+        /**
+         * Which bearer this connection's Link-protocol conversation
+         * runs on (0.3.5 tunnel). Latched by its first Link message and
+         * never mixed afterwards: Link-service conversations answer on
+         * Link TX (always chunk-framed); MG conversations answer on
+         * Data — raw JSON in one notification when it fits, [0xFE]
+         * chunk framing only as a fallback. Null until then.
+         */
+        @Volatile var linkTransport: LinkTransport? = null
+        /** True once any Link-protocol message arrived on this connection. */
+        @Volatile var hadLinkTraffic = false
+        // RX chunk reassembly, one per bearer (sequences never interleave).
+        val linkRx = ChunkReassembler("RX")
+        val mgRx = ChunkReassembler("MG RX")
+        /**
+         * Raw-JSON accumulation for the MG tunnel: a tunneled message
+         * over one write (provision_v2's envelope can be) may arrive as
+         * bare JSON split across writes with no framing; bytes collect
+         * here until a complete JSON object is present.
+         */
+        val mgJsonBuf = ByteArrayOutputStream()
+    }
+
+    private enum class LinkTransport { LINK, MG }
+
+    /** Live connections by device address. */
+    private val conns = LinkedHashMap<String, ConnState>()
+    /** The most recently connected connection (PTT and the log mirror go here). */
+    @Volatile private var activeConn: ConnState? = null
+    /** The connection carrying the Link pairing conversation, if any. */
+    @Volatile private var pairingConn: ConnState? = null
+
+    /** The state for [device], created on demand (see ConnState). */
+    private fun connFor(device: BluetoothDevice): ConnState {
+        val addr = device.address
+        synchronized(conns) {
+            conns[addr]?.let { return it }
+            val conn = ConnState(device)
+            conns[addr] = conn
+            return conn
+        }
+    }
+
+    // Which advertisement payload is currently running (true = musegadgets).
+    @Volatile private var advModeSetUp: Boolean? = null
+    // Advertising rotation state (set-up devices alternate the Link setup
+    // payload and the musegadgets payload on the single advertiser, like
+    // the ESP32 reference; simultaneous when multiple advertisement is
+    // supported). advGeneration invalidates stale scheduled flips.
+    @Volatile private var multiAdvSupported: Boolean = false
+    @Volatile private var advGeneration: Int = 0
+    @Volatile private var advTurnLink: Boolean = true
+    private val advScheduler = Executors.newSingleThreadScheduledExecutor()
+    // Live-set bookkeeping for the 0.3.4 fast-run rule: the code that
+    // reacts to the setUp flip must know whether the Link set is on air
+    // (leave it alone) and whether the musegadgets set already runs
+    // (do not start it twice). Maintained by the set callbacks.
+    @Volatile private var linkSetRunning: Boolean = false
+    @Volatile private var mgSetRunning: Boolean = false
+
+    // (0.3.3 removed an own-address-type selection block that was written
+    // against AdvertisingSetParameters.OWN_ADDRESS_PUBLIC/RANDOM: those
+    // constants and Builder.setOwnAddressType do not exist in the public
+    // Android SDK at any API level — the advertising address type is
+    // chosen by the Bluetooth stack, not by apps. See M2-ADDR.md.)
+
+    // TX flow control: sendChunked waits for onNotificationSent per chunk so
+    // a fast burst cannot silently overrun the stack's notification queue
+    // (a dropped middle chunk makes the peer's reassembly hang forever,
+    // which is indistinguishable from a validation abort on its side).
+    @Volatile private var notifyLatch: java.util.concurrent.CountDownLatch? = null
+    // The connection the latch above belongs to: onNotificationSent
+    // carries the device, so a callback for another connection must
+    // not release this latch.
+    @Volatile private var notifyLatchAddress: String? = null
+    @Volatile private var lastNotifyStatus: Int = -1
+    // Serializes notifyOne across its callers (the worker: Control,
+    // setup TX, NUS mirror). The audio sender thread does not take
+    // this lock; it paces itself on the outstanding counter (strict
+    // ack pacing since 0.5.5, see captureSenderLoop) and pauses
+    // while controlWaiting is raised. notifyOne waits for the
+    // per-connection outstanding counters to drain before sending,
+    // which keeps its latch release unambiguous (the 0.4.2
+    // mirrorToNus lesson, generalized).
+    private val notifyLock = Any()
+    // Makes "set ch.value + fire notify" atomic across senders: the
+    // stack reads the characteristic's value at notify time, and the
+    // audio thread and the worker can both send on Data (audio vs
+    // the MG-tunnel Link conversation), so an interleaved value swap
+    // would put the wrong bytes on air.
+    private val notifyFireLock = Any()
+    // True while a notifyOne caller is draining/sending/waiting: the
+    // audio sender pauses before its next batch so the outstanding
+    // count can actually reach zero. Set under notifyLock (at most
+    // one control sender raises it) and, since 0.5.5, also under
+    // notifyFireLock, so an audio fire that checks it inside
+    // fireNotify cannot slip a batch in between the raise and
+    // notifyOne's drain check.
+    @Volatile private var controlWaiting = false
+
+    private lateinit var suffix: String          // 6 uppercase hex, stable per install
+    val deviceName: String get() = "MuseGadget-$suffix"
+    val nodeId: String get() = "gadget-" + suffix.lowercase(Locale.US)
+
+    // Synthetic persistent MAC, in the spirit of the Linux client's generated
+    // identity (identity.py generates and stores a MAC). Android 9 will not
+    // reveal the real Bluetooth address to apps. The format must match the
+    // references exactly: lowercase hex, colon-separated (identity.py
+    // validates its stored MAC against [0-9a-f]{2}(:[0-9a-f]{2}){5} and
+    // esp32 identity.c formats s_mac with %02x). An earlier build used
+    // uppercase ("02:00:5A:F1:11:26"), which no reference ever emits; the
+    // Muse app plausibly rejects it when validating pairing_ready
+    // (see M1-DEBUG2.md). The last three bytes are the identity suffix, so
+    // mac-without-colons ends with the six hex digits of node_id, digit for
+    // digit including case, as the apps expect (linux/AGENTS.md, "Pairing").
+    private val macAddress: String
+        get() = "02:00:5a:" + suffix.lowercase(Locale.US).chunked(2).joinToString(":")
+    private val deviceId: String get() = "hatch-link:$macAddress"
+
+    private val worker = Executors.newSingleThreadExecutor()
+
+    // ------------------------------------------------------------------ lifecycle (0.6.0-m4)
+    //
+    // The runtime lives in the foreground service (GadgetService), not
+    // the Activity: screen-off and Activity death must not take the
+    // BLE connection with them. start() is idempotent within a process
+    // (the service may receive repeated start commands); a process
+    // restart is a fresh run, with the same advertising-freeze
+    // semantics an Activity restart had before.
+
+    @Volatile private var started = false
+
+    fun start() {
+        synchronized(this) {
+            if (started) return
+            started = true
+        }
+        suffix = loadOrCreateSuffix()
+        pairing = PairingSession(
+            nodeId = nodeId,
+            deviceId = deviceId,
+            mac = macAddress,
+            firmwareVersion = VERSION,
+            sdkTokenProvider = {
+                pairingPrefs().getString("sdk_token", null)?.takeIf { it.isNotEmpty() }
+            },
+            log = { msg -> log(msg) }
+        )
+        // Registered on the service context: the Unihertz PTT broadcasts
+        // must land with the screen off and no Activity alive.
+        appContext.registerReceiver(pttReceiver, IntentFilter().apply {
+            addAction("android.intent.action.PTT.down")
+            addAction("android.intent.action.PTT.up")
+        })
+        log("app started; identity suffix=$suffix name=$deviceName node=$nodeId")
+        log("device identity: device_id=$deviceId mac=$macAddress")
+        log("device_info payload: ${buildDeviceInfo()}")
+        refreshTokenState()
+        refreshMicState()
+        log("PTT receiver registered (PTT.down confirms a pairing prompt)")
+        worker.execute {
+            cryptoSelfTest()
+            // lc3-kotlin: warm the encoder's JIT/tables off the audio
+            // path (no baseline profile in the manual build), so the
+            // first PTT frame is not the slow one.
+            val t0 = System.currentTimeMillis()
+            try {
+                Lc3.warmUp()
+                log("lc3 warmUp done in ${System.currentTimeMillis() - t0} ms")
+            } catch (e: Exception) {
+                log("lc3 warmUp failed: ${e.message}")
+            }
+        }
+        // Permission gating lives in the Activity (it owns the dialogs);
+        // by the time the service starts they are granted, and on a
+        // START_STICKY restart they persist. Advertising needs no
+        // location permission on Android 9, and a missing mic only
+        // degrades PTT to signalling, so BLE starts either way.
+        startBle()
+    }
+
+    fun stop() {
+        synchronized(this) {
+            if (!started) return
+            started = false
+        }
+        stopCapture(flush = false)
+        try { appContext.unregisterReceiver(pttReceiver) } catch (e: Exception) { /* ignore */ }
+        stopAllAdvertising()
+        advScheduler.shutdownNow()
+        try { gattServer?.close() } catch (e: Exception) { /* ignore */ }
+        releaseWakeLock()
+        worker.shutdownNow()
+    }
+
+    /** Screen-tap pairing confirmation (the PTT key is the other path). */
+    fun confirmFromUi() {
+        // doConfirm sends (sendChunked -> notifyOne waits on a latch
+        // and sleeps between chunks); it must not run on the UI
+        // thread, and it must not race the PTT path's use of the
+        // shared notify latch — hence the worker, like the PTT path.
+        worker.execute { doConfirm("screen tap") }
+    }
+
+    /** Re-check BLE after the user enabled Bluetooth from the Activity. */
+    fun retryBle() {
+        worker.execute { startBle() }
+    }
+
+    fun isConnected(): Boolean = synchronized(conns) { conns.isNotEmpty() }
+
+    // Wake lock (0.6.0-m4): held while a connection is live so CPU
+    // sleep cannot stall ack pacing or capture mid-turn. Released on
+    // the last disconnect — advertising alone does not hold it, so an
+    // idle, disconnected gadget still lets the Atom sleep. The BLE
+    // controller keeps the link itself; this only keeps our threads
+    // schedulable. Battery cost is bounded by connection time, which
+    // is exactly when the gadget is in use.
+    private var wakeLock: PowerManager.WakeLock? = null
+
+    private fun acquireWakeLock() {
+        try {
+            if (wakeLock == null) {
+                val pm = appContext.getSystemService(Context.POWER_SERVICE) as PowerManager
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AtomGadget:connection")
+                    .apply { setReferenceCounted(false) }
+            }
+            if (wakeLock?.isHeld != true) {
+                wakeLock?.acquire()
+                log("wake lock acquired (connection live)")
+            }
+        } catch (e: Exception) {
+            log("wake lock acquire failed: ${e.message}")
+        }
+    }
+
+    private fun releaseWakeLock() {
+        try {
+            if (wakeLock?.isHeld == true) {
+                wakeLock?.release()
+                log("wake lock released (no live connection)")
+            }
+        } catch (e: Exception) { /* ignore */ }
+    }
+
+
+    private fun hasMicPermission(): Boolean =
+        appContext.checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+
+    fun refreshMicState() {
+        micStateText = if (hasMicPermission()) {
+            "マイク権限: 許可済み（PTT音声 LC3）"
+        } else {
+            "マイク権限: 未許可（PTTはシグナリングのみ）"
+        }
+        uiListener?.onMicState(micStateText)
+    }
+
+
+    private fun pairingPrefs() = appContext.getSharedPreferences("pairing", Context.MODE_PRIVATE)
+
+    /**
+     * One-shot on-device check of the JCA pieces Pairing.kt relies on
+     * (P-256 keygen, ECDH normalization, HKDF, AES-GCM record roundtrip),
+     * so a provider quirk on this Android 9 build shows up in the log at
+     * startup instead of mid-handshake. Logs only ok/fail and lengths.
+     */
+    private fun cryptoSelfTest() {
+        try {
+            val a = PairingCrypto.generateKeyPair()
+            val b = PairingCrypto.generateKeyPair()
+            val pubA = PairingCrypto.publicPointBytes(a.public as java.security.interfaces.ECPublicKey)
+            val pubB = PairingCrypto.publicPointBytes(b.public as java.security.interfaces.ECPublicKey)
+            val secretA = PairingCrypto.ecdh(
+                a.private as java.security.interfaces.ECPrivateKey,
+                PairingCrypto.publicFromPointBytes(pubB)
+            )
+            val secretB = PairingCrypto.ecdh(
+                b.private as java.security.interfaces.ECPrivateKey,
+                PairingCrypto.publicFromPointBytes(pubA)
+            )
+            if (!secretA.contentEquals(secretB)) throw IllegalStateException("ECDH mismatch")
+            val nonce = ByteArray(16) { it.toByte() }
+            val th = PairingCrypto.sha256("self-test".toByteArray(Charsets.UTF_8))
+            val keys = PairingCrypto.deriveSessionKeys(secretA, nonce, nonce, th)
+            val plain = "{\"type\":\"status\",\"status\":\"self_test\"}"
+            val (ct, tag) = PairingCrypto.gcmEncrypt(
+                keys.txKey, plain.toByteArray(Charsets.UTF_8),
+                PairingCrypto.DIR_FROM_DEVICE, 0, keys.sessionIdB64
+            )
+            val opened = PairingCrypto.gcmDecrypt(
+                keys.txKey, ct, tag, PairingCrypto.DIR_FROM_DEVICE, 0, keys.sessionIdB64
+            )
+            if (String(opened, Charsets.UTF_8) != plain) throw IllegalStateException("GCM roundtrip mismatch")
+            log("crypto self-test: OK (ecdh ${secretA.size} bytes, record roundtrip ok)")
+        } catch (e: Exception) {
+            log("crypto self-test: FAILED (${e.javaClass.simpleName}: ${e.message})")
+        }
+        vectorKat()
+    }
+
+    /**
+     * Known-answer test: run the published community_v5 vector
+     * (esp32/tests/vectors/link_pairing_v5.json) through PairingSession on
+     * this device's JCA provider. The JVM vector test proves the code; this
+     * proves Android 9's Conscrypt derives the same ECDH secret, transcript
+     * hash and session_id for the published inputs. session_id is the one
+     * pairing_ready value that cannot be verified from the wire, so if the
+     * phone ever silently aborts after pairing_ready, this line is the
+     * evidence that clears (or convicts) the on-device key schedule.
+     */
+    private fun vectorKat() {
+        try {
+            val devicePriv = KeyFactory.getInstance("EC").generatePrivate(
+                ECPrivateKeySpec(
+                    BigInteger(
+                        "0000000000000000000000000000000000000000000000000000000000000002", 16
+                    ),
+                    PairingCrypto.ecParams
+                )
+            ) as ECPrivateKey
+            val devicePub = PairingCrypto.publicFromPointBytes(
+                B64Url.decode("BHzyexiNA09-ilI4AwS1GsPAiWnid_IbNaYLSPxHZpl4B3dVENuO0EApPZrGn3Qw27p9reY86YIpngS3nSJ4c9E")
+            )
+            val mobilePub = PairingCrypto.publicFromPointBytes(
+                B64Url.decode("BGsX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU")
+            )
+            val ecdh = PairingCrypto.ecdh(devicePriv, mobilePub)
+            val ecdhHex = ecdh.joinToString("") { "%02x".format(it) }
+            if (ecdhHex != "7cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc47669978") {
+                log("vector KAT: ECDH MISMATCH got $ecdhHex")
+                return
+            }
+            val deviceNonce = B64Url.decode("EBESExQVFhcYGRobHB0eHw")
+            val session = PairingSession(
+                nodeId = "homelink-000001",
+                deviceId = "hatch-link:02:00:00:00:00:01",
+                mac = "02:00:00:00:00:01",
+                firmwareVersion = "1.0.0",
+                policy = PairingCrypto.POLICY_BUTTON,
+                keyPairFactory = { KeyPair(devicePub, devicePriv) },
+                randomBytes = { deviceNonce.copyOf() }
+            )
+            val hello = "{\"action\":\"pairing_client_hello\",\"version\":5," +
+                "\"mobile_pub\":\"BGsX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU\"," +
+                "\"mobile_nonce\":\"AAECAwQFBgcICQoLDA0ODw\"," +
+                "\"pairing_auth\":\"none\",\"pairing_policy\":\"confirm_press\"}"
+            val ready = MiniJson.parseObject(session.handleClientHello(hello))
+            val sidOk = ready["session_id"] == "9ZhHd6Rbkqedw5ffaHFDBA"
+            val thOk = ready["transcript_hash"] == "4JPG41T-py33iUwUikEuwGB9fRWtuCVZ487wR9rmf_0"
+            log(
+                "vector KAT (community_v5): ecdh=ok" +
+                    " session_id=${if (sidOk) "ok" else "MISMATCH " + ready["session_id"]}" +
+                    " transcript_hash=${if (thOk) "ok" else "MISMATCH"}"
+            )
+        } catch (e: Exception) {
+            log("vector KAT: FAILED (${e.javaClass.simpleName}: ${e.message})")
+        }
+    }
+
+    private fun refreshTokenState() {
+        val token = pairingPrefs().getString("sdk_token", null)
+        tokenStateText =
+            if (token.isNullOrEmpty()) "SDK token: not set"
+            else "SDK token: set (len=${token.length})"
+        uiListener?.onTokenState(tokenStateText)
+    }
+
+    private fun refreshConfirmUi() {
+        confirmEnabled = pairing.awaitingConfirmation
+        uiListener?.onConfirmEnabled(confirmEnabled)
+    }
+
+    fun storeSdkToken(value: String, source: String) {
+        // The token value is never logged; only the fact and its length.
+        pairingPrefs().edit().putString("sdk_token", value).apply()
+        log("sdk_token stored from $source (len=${value.length})")
+        refreshTokenState()
+    }
+
+    // The Atom's side PTT key: Unihertz broadcasts PTT.down / PTT.up while the
+    // "Use of PTT key" smart-assistant setting is on (verified in Phase 0).
+    // While a pairing prompt waits, a press confirms it, like the reference
+    // firmware's button. Once set up, the same key is the gadget's
+    // push-to-talk: down asks for the VM session and signals the turn,
+    // up ends it (MgConnection.pttDown / pttUp).
+    private val pttReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                "android.intent.action.PTT.down" -> {
+                    log("PTT down broadcast received")
+                    if (pairing.awaitingConfirmation) {
+                        worker.execute { doConfirm("PTT key") }
+                    } else if (isSetUp()) {
+                        worker.execute {
+                            val conn = activeConn
+                            if (conn == null) {
+                                log("PTT down: no live connection; the press is not signalled")
+                            } else {
+                                conn.mg.pttDown()
+                            }
+                        }
+                    }
+                }
+                "android.intent.action.PTT.up" -> {
+                    log("PTT up broadcast received")
+                    if (!pairing.awaitingConfirmation && isSetUp()) {
+                        worker.execute { activeConn?.mg?.pttUp() }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun doConfirm(source: String) {
+        if (pairing.confirm()) {
+            log("pairing: confirmed via $source; sending pairing_confirmed")
+            updateStatus("confirmed; waiting for provision_v2")
+            val conn = pairingConn ?: activeConn
+            if (conn != null) {
+                sendStatus(conn, "pairing_confirmed")
+            } else {
+                log("pairing: confirmed but no live connection to answer on")
+            }
+        } else {
+            log("pairing: confirm via $source ignored (state=${pairing.state})")
+        }
+        refreshConfirmUi()
+    }
+
+    private fun updateStatus(text: String) {
+        statusText = "name: $deviceName\nnode: $nodeId\nstatus: $text"
+        uiListener?.onStatus(statusText)
+    }
+
+    private fun log(msg: String) {
+        Log.i(TAG, msg)
+        // SimpleDateFormat is not thread-safe and log() is called from
+        // the UI, binder, worker and scheduler threads: the format runs
+        // inside the logLines lock, serialized with the deque it feeds.
+        val line = synchronized(logLines) {
+            val l = "${timeFmt.format(Date())} $msg"
+            logLines.addLast(l)
+            while (logLines.size > 40) logLines.removeFirst()
+            l
+        }
+        uiListener?.onLog(logText())
+        mirrorToNus(msg)
+    }
+
+    /**
+     * The Nordic UART TX is the gadget's debug console (mgcommands.h): the
+     * log mirrors there, on a set-up device only for a connection whose
+     * token proof matched. Best effort and silent: a failed mirror must
+     * never recurse into the log.
+     */
+    private fun mirrorToNus(msg: String) {
+        val tx = nusTxChar ?: return
+        val conn = activeConn ?: return
+        if (!conn.nusSubscribed) return
+        if (isSetUp() && conn.mg.proofMatched != true) return
+        val bytes = (msg + "\n").toByteArray(Charsets.UTF_8)
+        val max = minOf(conn.mtu - 3, 512).coerceAtLeast(1)
+        val part = if (bytes.size > max) bytes.copyOfRange(0, max) else bytes
+        worker.execute {
+            try {
+                // Through notifyOne, not a raw notify: onNotificationSent
+                // carries no characteristic, so this notification's late
+                // callback could otherwise release the latch a paced send
+                // (notifyOne) is waiting on and defeat its pacing. Paced
+                // like every other send, the mirror's own callback is
+                // consumed before the task ends and nothing of the
+                // mirror's is left outstanding.
+                notifyOne(conn, tx, part)
+            } catch (e: Exception) {
+                // silent by design
+            }
+        }
+    }
+
+    // ------------------------------------------------- musegadgets storage
+
+    /** Set up = a provisioned token pair is stored (M1's commit marker). */
+    private fun isSetUp(): Boolean {
+        val prefs = pairingPrefs()
+        return prefs.getBoolean("paired", false) &&
+            !prefs.getString("access_token", null).isNullOrEmpty()
+    }
+
+    /**
+     * The token proof key K. Derived once from the access token setup
+     * provisioned (mgcommands.h: "K is derived once, at setup, and not
+     * again at a credentials_update") and frozen in prefs; a later
+     * credentials_update replaces the pair but never K. A fresh setup
+     * (storeCredentials) re-derives and replaces it.
+     */
+    private fun frozenProofKey(): ByteArray? {
+        val prefs = pairingPrefs()
+        prefs.getString("proof_key_b64", null)?.let {
+            try {
+                return android.util.Base64.decode(it, android.util.Base64.NO_WRAP)
+            } catch (e: Exception) {
+                // fall through and derive
+            }
+        }
+        val token = prefs.getString("access_token", null)?.takeIf { it.isNotEmpty() } ?: return null
+        val k = MgCrypto.proofKey(token, nodeId)
+        prefs.edit()
+            .putString("proof_key_b64", android.util.Base64.encodeToString(k, android.util.Base64.NO_WRAP))
+            .apply()
+        log("mg: proof key K derived from the provisioned access token and frozen (len=${k.size})")
+        return k
+    }
+
+    private fun storedMgCreds(): MgCreds? {
+        val prefs = pairingPrefs()
+        val access = prefs.getString("access_token", null)?.takeIf { it.isNotEmpty() } ?: return null
+        val refresh = prefs.getString("refresh_token", null)?.takeIf { it.isNotEmpty() } ?: return null
+        val expires = prefs.getLong("access_expires_at", -1L).takeIf { it > 0 }
+        return MgCreds(access, refresh, expires)
+    }
+
+    /** credentials_update storage: the pair (+expiry) only; K stays frozen. */
+    private fun storeMgCreds(c: MgCreds): Boolean {
+        return try {
+            val edit = pairingPrefs().edit()
+            edit.putString("access_token", c.accessToken)
+            edit.putString("refresh_token", c.refreshToken)
+            if (c.expiresAt != null) edit.putLong("access_expires_at", c.expiresAt)
+            else edit.remove("access_expires_at")
+            edit.apply()
+            true
+        } catch (e: Exception) {
+            log("mg: credentials_update store failed: ${e.message}")
+            false
+        }
+    }
+
+    private fun mgSettingGet(id: Int): Int? {
+        if (id != MgConnection.SET_AUDIO_CODEC) return null
+        val v = appContext.getSharedPreferences("mg_settings", Context.MODE_PRIVATE).getInt("audio_codec", -1)
+        return if (v >= 0) v else null
+    }
+
+    private fun mgSettingSet(id: Int, value: Int) {
+        if (id != MgConnection.SET_AUDIO_CODEC) return
+        appContext.getSharedPreferences("mg_settings", Context.MODE_PRIVATE).edit()
+            .putInt("audio_codec", value).apply()
+    }
+
+    /** The link.register document this Atom sends when a VM session opens. */
+    private fun mgRegisterMessage(): Map<String, Any?> = linkedMapOf(
+        "type" to "req",
+        "id" to "reg-1",
+        "method" to "link.register",
+        "params" to linkedMapOf(
+            "node_id" to nodeId,
+            "display_name" to deviceName,
+            "platform" to "android",
+            "version" to VERSION,
+            "device_family" to "gadget",
+            "model_id" to "atom",
+            "is_wakeup_supported" to true,
+            "commands_v2" to linkedMapOf(
+                "display.card" to linkedMapOf(
+                    "description" to "Show a card on the home screen: a title and a body.",
+                    "required" to linkedMapOf(
+                        "title" to linkedMapOf(
+                            "type" to "string", "description" to "Up to 40 characters"
+                        ),
+                        "body" to linkedMapOf(
+                            "type" to "string", "description" to "Up to 200 characters"
+                        )
+                    ),
+                    "optional" to emptyMap<String, Any?>(),
+                    "timeout_ms" to 5000
+                ),
+                "device.health" to linkedMapOf(
+                    "description" to "Battery and connection status.",
+                    "required" to emptyMap<String, Any?>(),
+                    "optional" to emptyMap<String, Any?>(),
+                    "timeout_ms" to 5000
+                )
+            )
+        )
+    )
+
+    /**
+     * Answers a link.invoke for the commands mgRegisterMessage declares
+     * (the invoke handler receives the command name, as the reference's
+     * TEST_PAYLOADS lookup does). display.card is acknowledged and
+     * logged for now (rendering the card lands in M3); device.health
+     * reports the battery level.
+     */
+    private fun mgInvoke(name: String): Any? = when (name) {
+        "display.card" -> {
+            log("mg: display.card invoked (rendering lands in M3)")
+            updateStatus("display.card invoked")
+            linkedMapOf("shown" to true)
+        }
+        "device.health" -> linkedMapOf(
+            "battery" to currentBatteryLevel(), "overall" to "ok"
+        )
+        else -> null
+    }
+
+    private fun newMgConnection(conn: ConnState): MgConnection = MgConnection(
+        nodeId = nodeId,
+        mtu = { conn.mtu },
+        send = { bytes -> sendMgControl(conn, bytes) },
+        proofKey = { frozenProofKey() },
+        creds = { storedMgCreds() },
+        storeCreds = { c -> storeMgCreds(c) },
+        clearCreds = {
+            clearStoredCredentials()
+            refreshAdvertising()
+            updateStatus("credentials cleared (forget)")
+        },
+        settingGet = { id -> mgSettingGet(id) },
+        settingSet = { id, v -> mgSettingSet(id, v) },
+        sendData = { bytes -> sendMgData(conn, bytes) },
+        onCaptureStart = { startCapture(conn) },
+        onCaptureStop = { stopCapture(flush = true) },
+        log = { msg -> log(msg) },
+        registerMessage = { mgRegisterMessage() },
+        invokeHandler = { name -> mgInvoke(name) },
+        // Link-mode timers land back on the worker, the thread that
+        // drives every MgConnection entry point; advScheduler only
+        // keeps the clock (its own work must never block on a send).
+        // A timer that outlives its connection is dropped, so a
+        // mode notification never blocks the worker on a dead link.
+        scheduleDelayed = { delayMs, action ->
+            advScheduler.schedule({
+                worker.execute {
+                    if (synchronized(conns) { conns.values.contains(conn) }) action()
+                }
+            }, delayMs, TimeUnit.MILLISECONDS)
+        }
+    )
+
+    /**
+     * Fires one notification without waiting for its callback:
+     * sets the characteristic value and calls
+     * notifyCharacteristicChanged atomically under [notifyFireLock]
+     * (the stack reads the value at notify time, and the audio
+     * thread and the worker share the Data characteristic), and
+     * accounts it in the connection's outstanding counter, which
+     * onNotificationSent decrements. Returns whether the stack
+     * accepted it into its queue; false means the queue is full
+     * (or there is no server) and no callback will come.
+     *
+     * With [respectControlWaiting] (the audio sender, 0.5.5) the
+     * fire is refused — false, nothing counted — if a notifyOne
+     * caller has raised [controlWaiting]. The check is inside
+     * [notifyFireLock] and notifyOne raises the flag under the
+     * same lock, so the two are atomic against each other: either
+     * the audio batch is counted outstanding before notifyOne's
+     * drain check (and notifyOne waits for its ack), or the flag
+     * is up first and the batch does not fire. No audio ack can
+     * then release notifyOne's latch.
+     */
+    private fun fireNotify(
+        conn: ConnState, ch: BluetoothGattCharacteristic, packet: ByteArray,
+        respectControlWaiting: Boolean = false
+    ): Boolean {
+        val server = gattServer ?: return false
+        synchronized(notifyFireLock) {
+            if (respectControlWaiting && controlWaiting) return false
+            ch.value = packet
+            conn.notifyOutstanding.incrementAndGet()
+            val ok = server.notifyCharacteristicChanged(conn.device, ch, false)
+            if (!ok) conn.notifyOutstanding.decrementAndGet()
+            return ok
+        }
+    }
+
+    /** Notifications awaiting onNotificationSent, across all live connections. */
+    private fun totalOutstanding(): Int =
+        synchronized(conns) { conns.values.sumOf { it.notifyOutstanding.get() } }
+
+    /**
+     * One notification on [ch], paced by onNotificationSent so a fast
+     * burst cannot silently overrun the stack's notification queue.
+     * Returns (stack accepted the notify, callback status): the status
+     * is -1 when the callback never arrived within the wait.
+     *
+     * The audio sender fires Data batches from its own thread, and
+     * onNotificationSent carries no characteristic, so an audio
+     * callback could release this latch early (the 0.4.2
+     * mirrorToNus lesson). To keep the release unambiguous, this
+     * first raises [controlWaiting] (pausing the audio sender;
+     * raised under [notifyFireLock] so an audio fire checking the
+     * flag inside fireNotify is atomic against it) and waits for
+     * every outstanding notification to drain before sending; the
+     * only callback that can then arrive during the latch wait is
+     * this send's own (the latch also checks the device address).
+     * If the drain does not finish within 3 s — a lost callback, a
+     * wedged stack — it logs and proceeds anyway rather than
+     * deadlocking the worker; pacing degrades for that send.
+     */
+    private fun notifyOne(
+        conn: ConnState, ch: BluetoothGattCharacteristic, packet: ByteArray
+    ): Pair<Boolean, Int> = synchronized(notifyLock) {
+        if (gattServer == null) return false to -1
+        synchronized(notifyFireLock) { controlWaiting = true }
+        try {
+            val drainDeadline = System.nanoTime() + 3_000_000_000L
+            while (totalOutstanding() > 0) {
+                if (System.nanoTime() >= drainDeadline) {
+                    log(
+                        "notifyOne: ${totalOutstanding()} notification(s) still " +
+                            "outstanding after 3 s; sending anyway"
+                    )
+                    break
+                }
+                try {
+                    Thread.sleep(2)
+                } catch (e: InterruptedException) {
+                    break
+                }
+            }
+            val latch = java.util.concurrent.CountDownLatch(1)
+            notifyLatch = latch
+            notifyLatchAddress = conn.address
+            lastNotifyStatus = -1
+            if (!fireNotify(conn, ch, packet)) {
+                notifyLatch = null
+                notifyLatchAddress = null
+                return false to -1
+            }
+            val arrived = try {
+                latch.await(1500, java.util.concurrent.TimeUnit.MILLISECONDS)
+            } catch (e: InterruptedException) {
+                false
+            }
+            notifyLatch = null
+            notifyLatchAddress = null
+            if (!arrived) {
+                // The callback is lost (or very late): heal the
+                // outstanding counter so later sends do not each
+                // pay the 3 s drain wait. If it does arrive late,
+                // the floor-at-zero decrement absorbs it (at worst
+                // it eats a later notification's count once).
+                conn.notifyOutstanding.updateAndGet { maxOf(0, it - 1) }
+            }
+            true to if (arrived) lastNotifyStatus else -1
+        } finally {
+            synchronized(notifyFireLock) { controlWaiting = false }
+        }
+    }
+
+    /** One whole Control notification, paced by onNotificationSent like the setup TX. */
+    private fun sendMgControl(conn: ConnState, bytes: ByteArray) {
+        val ch = controlChar ?: return
+        if (!conn.controlSubscribed) { log("mg TX skipped: Control not subscribed"); return }
+        if (bytes.size > minOf(conn.mtu - 3, 512)) {
+            log("mg TX skipped: ${bytes.size} bytes over the link maximum")
+            return
+        }
+        val (ok, _) = notifyOne(conn, ch, bytes)
+        if (!ok) log("mg TX notify failed (${bytes.size} bytes)")
+    }
+
+    /**
+     * One whole Data notification (turn audio: whole codec frames
+     * back to back). The caller (the audio sender) paces itself
+     * strictly on onNotificationSent since 0.5.5: it fires one
+     * batch, waits for the connection's outstanding count to
+     * return to zero, and only then fires the next. Every looser
+     * scheme lost audio to this stack's internal queue, which
+     * silently drops notifications the API accepted when it
+     * overflows (0.5.2 fire-and-queue: 262 frames fired, 104
+     * delivered; 0.5.3 window of 6: 598 fired, 300 delivered).
+     * False means the stack queue is full — or a control send
+     * raised [controlWaiting] in the race window and the fire was
+     * refused atomically — and the caller waits briefly and
+     * retries the same batch. Failures are counted by the caller,
+     * not logged per frame (100 frames/s would flood the log).
+     */
+    private fun sendMgData(conn: ConnState, bytes: ByteArray): Boolean {
+        val ch = dataChar ?: return false
+        if (!conn.dataSubscribed) return false
+        if (bytes.size > minOf(conn.mtu - 3, 512)) return false
+        return fireNotify(conn, ch, bytes, respectControlWaiting = true)
+    }
+
+    // ------------------------------------------------- PTT voice capture (0.5.0)
+    //
+    // One turn's pipeline: a capture thread reads 160-sample (10 ms)
+    // PCM chunks from AudioRecord, encodes each with a fresh Lc3Encoder
+    // (40 B frames), and offers them to a bounded queue; a sender
+    // thread drains the queue through MgConnection.sendAudioData ->
+    // sendMgData under strict ack pacing (0.5.5: one Data
+    // notification in flight, wait for onNotificationSent before
+    // firing the next; Control keeps its latch pacing, protected
+    // by controlWaiting). The queue drops the OLDEST frame when
+    // full (4 s of audio): latency stays bounded and the turn's
+    // tail is never stuck behind a backlog. On PTT up,
+    // stopCapture(flush = true) stops the recorder, then lets the
+    // sender drain what is queued (patient wait, 30 s cap) before
+    // MgConnection sends [gesture, button_up] / [stop_mic], so
+    // audio never lands after button_up. A partial final frame
+    // (< 10 ms) is discarded.
+    // No pre-roll (optional per spec).
+    //
+    // 0.5.1 batching: on device (2026-12-12) one frame per
+    // notification reached only ~14 notifications/s through the
+    // onNotificationSent pacing — far under the 100 frames/s LC3
+    // produces — so most of a 4.5 s utterance dropped from the
+    // queue. The sender now packs whole frames back to back into
+    // one Data notification (legal per mgcommands.h; up to 12 at
+    // MTU 517), which multiplies the frame rate by the batch size
+    // at the same notification rate.
+    //
+    // 0.5.2 fire-and-queue: batching alone was not enough. A short
+    // utterance transcribed, but longer speech lost its tail: the
+    // phone's Driver log showed audio arriving in bursts ~1.1 s
+    // apart ("Audio gap ... resetting decoder"), and the Atom log
+    // showed ~6.8 notifications/s — the onNotificationSent callback
+    // rate on this stack — capping throughput at ~78 frames/s even
+    // with 12-frame batches. The sender now fires batches without
+    // waiting for the callback, pacing only on the stack queue's
+    // full signal (notify returning false -> brief wait -> retry
+    // the same batch). Control/Link sends keep their latch pacing,
+    // protected from audio callbacks by the drain wait in
+    // notifyOne; the audio sender pauses while a control send is
+    // draining/sending (controlWaiting).
+    //
+    // 0.5.3 full batches + outstanding window + patient flush:
+    // fire-and-queue overshot. The sender fired eagerly with small
+    // batches (262 frames in 66 notifications, maxBatch=4,
+    // retries=0 — the stack never said "full"), but the phone
+    // received only 26 packets (104 frames): the stack silently
+    // drops notifications when its internal queue overflows, and
+    // notifyCharacteristicChanged returning true does not
+    // guarantee delivery. The 2 s flush deadline then expired with
+    // 41 notifications still outstanding, and button_up/stop_mic
+    // queued behind them, reaching the phone ~8 s late. So now:
+    // batches are filled before firing (up to ~110 ms wait), the
+    // sender holds off while AUDIO_OUTSTANDING_WINDOW
+    // notifications await their callback (pacing to the true air
+    // rate without overflowing the stack), and the PTT-up flush
+    // waits patiently (15 s cap, progress logged) for queue-empty
+    // AND outstanding==0 before button_up.
+    //
+    // 0.5.5 strict ack pacing: window 6 was still too deep. On
+    // device the sender fired 598 frames in 50 full batches and
+    // the phone received 300; onNotificationSent stalled for
+    // seconds at a time, each 3 s stall-reset fired six more
+    // batches into the wedged stack queue, and roughly half the
+    // audio vanished silently. link_mode (0.5.4) changed nothing
+    // on air: the client acknowledged active and wrote it back,
+    // but the burst cadence (~1 packet / 1.12 s at the phone) was
+    // identical — connection-parameter requests are the device's
+    // L2CAP job, which Android's public API cannot send, and the
+    // client does not do it for us. The one scheme that delivered
+    // ~90% was 0.5.1's latch pacing (one notification in flight);
+    // its only problem was throughput with small batches. So the
+    // sender now combines full 12-frame batches with strict
+    // one-at-a-time ack pacing and NO stall-reset firing: a batch
+    // whose ack does not arrive within AUDIO_ACK_TIMEOUT_MS is
+    // counted lost, the counter is healed, and only then does the
+    // next batch fire. Delivered rate is the ack rate times 12
+    // (~78 frames/s at the measured ~6.5 acks/s); the 400-frame
+    // queue plus the 30 s patient flush make utterances up to
+    // ~18 s arrive complete, late rather than truncated. The
+    // phone tolerates the gaps and keeps recording until
+    // stop_mic, which still goes out only after the drain.
+
+    private inner class CaptureSession(val conn: ConnState) {
+        val queue = LinkedBlockingQueue<ByteArray>(CAPTURE_QUEUE_FRAMES)
+        @Volatile var stopRequested = false
+        @Volatile var drainAndExit = false
+        @Volatile var abandoned = false
+        /** Wall-clock deadline for the PTT-up flush; 0 = not draining. */
+        @Volatile var drainDeadlineMs = 0L
+        val sent = AtomicInteger(0)
+        val dropped = AtomicInteger(0)
+        val failed = AtomicInteger(0)
+        val notifications = AtomicInteger(0)
+        val maxBatch = AtomicInteger(0)
+        /** Batches re-fired after the stack queue reported full. */
+        val retries = AtomicInteger(0)
+        /** Batches whose ack never arrived within the bound (0.5.5). */
+        val ackTimeouts = AtomicInteger(0)
+        /** Frames in ack-timed-out batches: fired, presumed dropped. */
+        val lost = AtomicInteger(0)
+        /** Slowest fire-to-ack wait of the turn, ms (0.5.5). */
+        val maxAckMs = AtomicInteger(0)
+        var recorder: AudioRecord? = null
+        var captureThread: Thread? = null
+        var senderThread: Thread? = null
+    }
+
+    private val captureLock = Any()
+    @Volatile private var capture: CaptureSession? = null
+
+    /**
+     * Starts LC3 capture for [conn]'s PTT turn. Called from
+     * MgConnection.pttDown (worker thread) after the label is sent.
+     * Any failure (no permission, AudioRecord init/start failure)
+     * degrades the turn to signalling only, with the reason logged.
+     */
+    private fun startCapture(conn: ConnState) {
+        val session = synchronized(captureLock) {
+            if (capture != null) {
+                log("mg: capture already running; ignoring start")
+                return
+            }
+            CaptureSession(conn).also { capture = it }
+        }
+        fun fail(reason: String) {
+            log("mg: capture not started: $reason (signalling only)")
+            synchronized(captureLock) { if (capture === session) capture = null }
+            try { session.recorder?.release() } catch (e: Exception) { /* ignore */ }
+            session.recorder = null
+        }
+        if (!hasMicPermission()) {
+            refreshMicState()
+            fail("RECORD_AUDIO permission not granted")
+            return
+        }
+        val minBuf = AudioRecord.getMinBufferSize(
+            CAPTURE_RATE_HZ, AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT
+        )
+        val bufBytes = maxOf(minBuf, CAPTURE_FRAME_SAMPLES * 2 * 8)
+        val recorder = try {
+            AudioRecord(
+                MediaRecorder.AudioSource.MIC, CAPTURE_RATE_HZ,
+                AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
+                bufBytes
+            )
+        } catch (e: Exception) {
+            fail("AudioRecord constructor threw: ${e.message}")
+            return
+        }
+        session.recorder = recorder
+        if (recorder.state != AudioRecord.STATE_INITIALIZED) {
+            fail("AudioRecord not initialized (state=${recorder.state})")
+            return
+        }
+        try {
+            recorder.startRecording()
+        } catch (e: Exception) {
+            fail("startRecording threw: ${e.message}")
+            return
+        }
+        if (recorder.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+            fail("not recording after startRecording (state=${recorder.recordingState})")
+            return
+        }
+        session.senderThread = Thread({ captureSenderLoop(session) }, "ptt-audio-send")
+            .apply { isDaemon = true; start() }
+        session.captureThread = Thread({ captureLoop(session) }, "ptt-audio-capture")
+            .apply { isDaemon = true; start() }
+        log("mg: capture started (LC3 ${CAPTURE_RATE_HZ} Hz mono, " +
+            "${CAPTURE_FRAME_BYTES} B / 10 ms frames, buffer $bufBytes B)")
+    }
+
+    /** Capture thread: PCM -> LC3 -> bounded queue (drop-oldest). */
+    private fun captureLoop(session: CaptureSession) {
+        val recorder = session.recorder ?: return
+        val encoder = Lc3Encoder()
+        val pcm = ShortArray(CAPTURE_FRAME_SAMPLES)
+        var filled = 0
+        while (!session.stopRequested) {
+            val n = try {
+                recorder.read(pcm, filled, CAPTURE_FRAME_SAMPLES - filled)
+            } catch (e: Exception) {
+                if (!session.stopRequested) log("mg: capture read threw: ${e.message}")
+                break
+            }
+            if (n <= 0) {
+                if (!session.stopRequested) {
+                    log("mg: capture read error $n; stopping capture")
+                }
+                break
+            }
+            filled += n
+            if (filled == CAPTURE_FRAME_SAMPLES) {
+                val frame = ByteArray(CAPTURE_FRAME_BYTES)
+                encoder.encode(pcm, 0, frame, 0, CAPTURE_FRAME_BYTES)
+                if (!session.queue.offer(frame)) {
+                    session.queue.poll() // drop oldest, keep latency bounded
+                    session.dropped.incrementAndGet()
+                    session.queue.offer(frame)
+                }
+                filled = 0
+            }
+        }
+    }
+
+    /**
+     * Sender thread: queue -> full batched Data notifications
+     * under strict ack pacing (0.5.5; see the capture comment
+     * block for the 0.5.0-0.5.4 history). Each notification
+     * carries whole LC3 frames back to back, up to what the
+     * connection's MTU holds. While capturing, the sender
+     * accumulates until the batch is full or
+     * [CAPTURE_BATCH_FILL_MS] has passed since its first frame —
+     * eager small batches waste the scarce notification rate. A
+     * backlog fills the batch instantly. While draining for PTT
+     * up, full batches fire at once and the final partial batch
+     * flushes at queue-empty (no fill wait).
+     *
+     * One notification is in flight at a time, ever: after firing
+     * a batch the sender waits for the connection's outstanding
+     * count to return to zero (the batch's onNotificationSent)
+     * before collecting the next batch. The stack silently drops
+     * accepted notifications when its internal queue overflows,
+     * and every scheme that let more than one batch queue up —
+     * fire-and-queue (0.5.2), a window of six (0.5.3) — lost
+     * roughly half the audio that way. If an ack does not arrive
+     * within [AUDIO_ACK_TIMEOUT_MS] the batch is counted lost,
+     * the counter is healed, and only then does sending continue;
+     * there is no stall-reset firing. Before firing, the sender
+     * also waits for a quiet link — no [controlWaiting] control
+     * send draining/sending, nothing else outstanding (a raw
+     * status, say) — so the batch's ack is unambiguous and no
+     * audio ack can release a control send's latch; the fire
+     * itself re-checks [controlWaiting] atomically inside
+     * fireNotify. A fire returning false (stack queue full)
+     * retries the same batch after a brief pause, bounded by the
+     * flush deadline while draining; permanent failures (Data
+     * unsubscribed — the peer went away) do not retry.
+     */
+    private fun captureSenderLoop(session: CaptureSession) {
+        val batch = ArrayList<ByteArray>()
+        while (!session.abandoned) {
+            val first = try {
+                session.queue.poll(50, TimeUnit.MILLISECONDS)
+            } catch (e: InterruptedException) {
+                break
+            }
+            if (first == null) {
+                if (session.drainAndExit && session.queue.isEmpty()) break
+                continue
+            }
+            batch.clear()
+            batch.add(first)
+            val maxFrames = audioFramesPerNotification(
+                session.conn.mtu, CAPTURE_FRAME_BYTES
+            )
+            val fillDeadline = System.nanoTime() +
+                CAPTURE_BATCH_FILL_MS * 1_000_000L
+            while (batch.size < maxFrames) {
+                val queued = session.queue.poll()
+                if (queued != null) {
+                    batch.add(queued)
+                    continue
+                }
+                if (session.drainAndExit || session.abandoned) break
+                val remainMs =
+                    (fillDeadline - System.nanoTime()) / 1_000_000L
+                if (remainMs <= 0) break
+                // Poll in short slices so drain/abandon is noticed
+                // promptly instead of after the whole fill wait.
+                val next = try {
+                    session.queue.poll(
+                        minOf(remainMs, 10L), TimeUnit.MILLISECONDS
+                    )
+                } catch (e: InterruptedException) {
+                    null
+                }
+                if (next != null) batch.add(next)
+            }
+            val payload = ByteArray(batch.size * CAPTURE_FRAME_BYTES)
+            for ((i, frame) in batch.withIndex()) {
+                System.arraycopy(
+                    frame, 0, payload, i * CAPTURE_FRAME_BYTES,
+                    CAPTURE_FRAME_BYTES
+                )
+            }
+            // Ack-paced fire with retry. Permanent failures (Data
+            // unsubscribed — the peer went away) do not retry; a
+            // busy link or a full stack queue waits, until the
+            // flush deadline while draining. While capturing there
+            // is no deadline: the bounded capture queue's
+            // drop-oldest is the backpressure, and order is
+            // preserved.
+            var delivered = false
+            var fireStartMs = 0L
+            // Pre-fire quiet-link wait state: when the wait began
+            // (reset whenever an ack lands, i.e. the link is alive)
+            // and the outstanding value last seen.
+            var waitStartMs = System.currentTimeMillis()
+            var lastOutstanding = session.conn.notifyOutstanding.get()
+            while (!session.abandoned) {
+                if (session.drainAndExit &&
+                    System.currentTimeMillis() >= session.drainDeadlineMs
+                ) break
+                if (!session.conn.dataSubscribed) break
+                // Permanent sendMgData refusals do not retry either.
+                if (dataChar == null ||
+                    payload.size > minOf(session.conn.mtu - 3, 512)
+                ) break
+                val outstanding = session.conn.notifyOutstanding.get()
+                if (outstanding < lastOutstanding) {
+                    waitStartMs = System.currentTimeMillis()
+                }
+                lastOutstanding = outstanding
+                if (controlWaiting || outstanding > 0) {
+                    // A Control/Link send is draining/sending, or a
+                    // non-audio notification is still outstanding:
+                    // wait for a quiet link so this batch is the
+                    // only notification in flight. notifyOne
+                    // self-heals its own count on latch timeout, so
+                    // this clears in seconds; the generous bound
+                    // only guards a lost callback, and healing the
+                    // counter here cannot lose audio — nothing of
+                    // ours is in flight yet.
+                    if (System.currentTimeMillis() - waitStartMs >=
+                        AUDIO_ACK_TIMEOUT_MS
+                    ) {
+                        log(
+                            "mg: audio pre-fire wait stuck: " +
+                                "outstanding=$outstanding " +
+                                "controlWaiting=$controlWaiting for " +
+                                "${AUDIO_ACK_TIMEOUT_MS} ms; " +
+                                "resetting counter"
+                        )
+                        session.conn.notifyOutstanding.set(0)
+                        lastOutstanding = 0
+                        waitStartMs = System.currentTimeMillis()
+                        continue
+                    }
+                    try {
+                        Thread.sleep(5)
+                    } catch (e: InterruptedException) {
+                        break
+                    }
+                    continue
+                }
+                if (session.conn.mg.sendAudioData(payload)) {
+                    delivered = true
+                    fireStartMs = System.currentTimeMillis()
+                    break
+                }
+                // False: the stack queue is full, or a control send
+                // raised controlWaiting in the race window and
+                // fireNotify refused atomically. Only the former
+                // is a retry; the latter just pauses at the top of
+                // the loop.
+                if (!controlWaiting) session.retries.incrementAndGet()
+                try {
+                    Thread.sleep(AUDIO_RETRY_SLEEP_MS)
+                } catch (e: InterruptedException) {
+                    break
+                }
+            }
+            if (delivered) {
+                session.sent.addAndGet(batch.size)
+                session.notifications.incrementAndGet()
+                session.maxBatch.accumulateAndGet(batch.size) { a, b ->
+                    maxOf(a, b)
+                }
+                // Strict ack pacing: wait for this batch's
+                // onNotificationSent (outstanding back to zero)
+                // before collecting the next batch. Frames keep
+                // accumulating in the queue meanwhile, so the next
+                // batch is full from the backlog. The flush join
+                // in stopCapture is bounded by its own deadline
+                // and abandons the session on timeout, which also
+                // ends this wait.
+                var acked = false
+                while (!session.abandoned) {
+                    if (session.conn.notifyOutstanding.get() == 0) {
+                        acked = true
+                        break
+                    }
+                    if (System.currentTimeMillis() - fireStartMs >=
+                        AUDIO_ACK_TIMEOUT_MS
+                    ) break
+                    try {
+                        Thread.sleep(2)
+                    } catch (e: InterruptedException) {
+                        break
+                    }
+                }
+                val ackMs = (System.currentTimeMillis() - fireStartMs)
+                    .toInt()
+                session.maxAckMs.accumulateAndGet(ackMs) { a, b ->
+                    maxOf(a, b)
+                }
+                if (!acked && !session.abandoned) {
+                    // No ack within the bound: the stack most
+                    // likely dropped the batch (or its callback).
+                    // Count it lost, heal the counter (a late
+                    // callback is absorbed by the floor at zero),
+                    // and only then carry on. Firing more into a
+                    // wedged queue is what lost half the audio in
+                    // 0.5.2-0.5.4.
+                    session.ackTimeouts.incrementAndGet()
+                    session.lost.addAndGet(batch.size)
+                    log(
+                        "mg: audio ack timeout: batch of " +
+                            "${batch.size} frames unacked for " +
+                            "$ackMs ms; counting as lost, " +
+                            "resetting counter"
+                    )
+                    session.conn.notifyOutstanding.set(0)
+                }
+            } else {
+                session.failed.addAndGet(batch.size)
+            }
+        }
+    }
+
+    /**
+     * Stops capture. With [flush], queued frames are sent before
+     * returning: the flush is complete when the capture queue is
+     * empty AND no fired notification is still outstanding on the
+     * connection, bounded by a generous [CAPTURE_FLUSH_CAP_MS]
+     * budget shared between the two waits (patient flush since
+     * 0.5.3, 30 s cap since 0.5.5; the old 2 s cap expired with
+     * 41 notifications outstanding and button_up reached the
+     * phone ~8 s late behind them). With strict ack pacing the
+     * sender exits only after its last batch is acked, so the
+     * outstanding wait is normally already satisfied; it remains
+     * as a second line of defence. Progress is logged every 2 s
+     * once the flush passes 2 s. Without [flush], the backlog is
+     * dropped. Idempotent and safe to call when nothing is
+     * running. Logs the turn's frame counts and flush duration.
+     */
+    private fun stopCapture(flush: Boolean) {
+        val session = synchronized(captureLock) {
+            val s = capture
+            capture = null
+            s
+        } ?: return
+        session.stopRequested = true
+        try { session.recorder?.stop() } catch (e: Exception) { /* ignore */ }
+        session.captureThread?.join(1000)
+        var flushMs = 0L
+        if (flush) {
+            val flushStartMs = System.currentTimeMillis()
+            val deadlineMs = flushStartMs + CAPTURE_FLUSH_CAP_MS
+            session.drainDeadlineMs = deadlineMs
+            session.drainAndExit = true
+            var nextProgressMs = flushStartMs + 2000
+            fun logProgress() {
+                val now = System.currentTimeMillis()
+                if (now >= nextProgressMs) {
+                    log(
+                        "mg: capture flush in progress: " +
+                            "queued=${session.queue.size} frames " +
+                            "outstanding=" +
+                            "${session.conn.notifyOutstanding.get()} " +
+                            "sent=${session.sent.get()} " +
+                            "elapsedMs=${now - flushStartMs}"
+                    )
+                    nextProgressMs = now + 2000
+                }
+            }
+            // Wait for the sender to drain the queue (it exits on
+            // its own once the queue is empty), in slices so
+            // progress can be logged.
+            while (session.senderThread?.isAlive == true &&
+                System.currentTimeMillis() < deadlineMs
+            ) {
+                session.senderThread?.join(250)
+                logProgress()
+            }
+            if (session.senderThread?.isAlive == true) {
+                log(
+                    "mg: capture flush TIMED OUT after " +
+                        "${CAPTURE_FLUSH_CAP_MS} ms; dropping " +
+                        "${session.queue.size} queued frames, " +
+                        "outstanding=" +
+                        "${session.conn.notifyOutstanding.get()}"
+                )
+                session.abandoned = true
+            }
+            // Fired is not delivered: wait for the stack to ack the
+            // last batches too, within the same budget, so
+            // button_up (sent by the caller right after) does not
+            // overtake the turn's tail. notifyOne's own drain wait
+            // is the second line of defence.
+            while (session.conn.notifyOutstanding.get() > 0 &&
+                System.currentTimeMillis() < deadlineMs
+            ) {
+                try {
+                    Thread.sleep(5)
+                } catch (e: InterruptedException) {
+                    break
+                }
+                logProgress()
+            }
+            val outstanding = session.conn.notifyOutstanding.get()
+            if (outstanding > 0) {
+                log(
+                    "mg: capture flush: $outstanding notification(s) still " +
+                        "outstanding at deadline; resetting counter"
+                )
+                // Heal the counter: those callbacks are lost or
+                // very late, and leaving the count up would make
+                // every later paced send pay its drain wait. Late
+                // callbacks are absorbed by the floor at zero.
+                session.conn.notifyOutstanding.set(0)
+            }
+            flushMs = System.currentTimeMillis() - flushStartMs
+        } else {
+            session.abandoned = true
+            session.senderThread?.join(300)
+        }
+        try { session.recorder?.release() } catch (e: Exception) { /* ignore */ }
+        session.recorder = null
+        log("mg: ptt audio frames sent=${session.sent.get()} " +
+            "dropped=${session.dropped.get()} failed=${session.failed.get()} " +
+            "notifications=${session.notifications.get()} " +
+            "maxBatch=${session.maxBatch.get()} mtu=${session.conn.mtu} " +
+            "retries=${session.retries.get()} " +
+            "outstanding=${session.conn.notifyOutstanding.get()} " +
+            "flushMs=$flushMs " +
+            "ackTimeouts=${session.ackTimeouts.get()} " +
+            "lost=${session.lost.get()} maxAckMs=${session.maxAckMs.get()}")
+    }
+
+    // ------------------------------------------------------------------ identity
+
+    private fun loadOrCreateSuffix(): String {
+        val prefs = appContext.getSharedPreferences("identity", Context.MODE_PRIVATE)
+        prefs.getString("suffix", null)?.let { return it }
+        // First-run identity generation, following the Linux reference
+        // (identity.py): Android exposes no real hardware MAC to apps, so
+        // the identity is a random value generated once and persisted.
+        // 3 random bytes -> 6 uppercase hex digits; all other identity
+        // fields derive from the suffix as usual:
+        //   name      = MuseGadget-XXXXXX
+        //   node_id   = gadget-xxxxxx
+        //   mac       = 02:00:5a:xx:xx:xx   (locally administered)
+        //   device_id = hatch-link:02:00:5a:xx:xx:xx
+        // (Through 0.4.0 a pinned constant was used instead, so a forced
+        // reinstall after the signing key was lost kept the original
+        // identity; see M2-IDENTITY.md.)
+        val bytes = ByteArray(3).also { SecureRandom().nextBytes(it) }
+        val s = bytes.joinToString("") { "%02X".format(it) }
+        prefs.edit().putString("suffix", s).apply()
+        // No log() here: the value is visible in the
+        // "app started; identity suffix=..." line logged right after.
+        return s
+    }
+
+    // ------------------------------------------------------------------ BLE setup
+
+    private fun startBle() {
+        if (gattServer != null) return
+        bluetoothManager = appContext.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
+        adapter = bluetoothManager?.adapter
+        val ad = adapter
+        if (ad == null) {
+            log("ERROR: no Bluetooth adapter")
+            updateStatus("no adapter")
+            return
+        }
+        if (!ad.isEnabled) {
+            // A service cannot show the enable dialog; the Activity
+            // does, then calls retryBle().
+            log("bluetooth is off; waiting for enable")
+            updateStatus("bluetooth off")
+            uiListener?.onBluetoothOff()
+            return
+        }
+        multiAdvSupported = ad.isMultipleAdvertisementSupported
+        log("isMultipleAdvertisementSupported=$multiAdvSupported")
+        try {
+            if (ad.name != deviceName) {
+                val ok = ad.setName(deviceName)
+                log("adapter name set to $deviceName (ok=$ok, now=${ad.name})")
+            }
+        } catch (e: Exception) {
+            log("setName failed: ${e.message}")
+        }
+        openGattServer()
+        // Advertising is NOT started here (0.3.7): it begins when the
+        // sequential GATT service chain completes, so no central can
+        // connect to a half-built table. See addNextGattService().
+    }
+
+    private fun newCccd() = BluetoothGattDescriptor(
+        CCCD_UUID,
+        BluetoothGattDescriptor.PERMISSION_READ or BluetoothGattDescriptor.PERMISSION_WRITE
+    )
+
+    private fun openGattServer() {
+        val mgr = bluetoothManager ?: return
+        val server = mgr.openGattServer(appContext, gattCallback)
+        gattServer = server
+        if (server == null) {
+            log("ERROR: openGattServer returned null")
+            return
+        }
+        // Muse Link setup service (stays in the table after setup, so a
+        // set-up gadget can be set up again on any connection).
+        val rx = BluetoothGattCharacteristic(
+            RX_UUID,
+            BluetoothGattCharacteristic.PROPERTY_WRITE or BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE,
+            BluetoothGattCharacteristic.PERMISSION_WRITE
+        )
+        val tx = BluetoothGattCharacteristic(
+            TX_UUID,
+            BluetoothGattCharacteristic.PROPERTY_READ or BluetoothGattCharacteristic.PROPERTY_NOTIFY,
+            BluetoothGattCharacteristic.PERMISSION_READ
+        )
+        tx.addDescriptor(newCccd())
+        txChar = tx
+        val svc = BluetoothGattService(SVC_UUID, BluetoothGattService.SERVICE_TYPE_PRIMARY)
+        svc.addCharacteristic(rx)
+        svc.addCharacteristic(tx)
+        log("GATT server open; the 5 services are added sequentially (0.3.7)")
+
+        // musegadgets service: Control / Data (mgcommands.h GATT definition;
+        // the ESP32 table uses Write Without Response + Notify for both).
+        val control = BluetoothGattCharacteristic(
+            MG_CONTROL_UUID,
+            BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE or BluetoothGattCharacteristic.PROPERTY_NOTIFY,
+            BluetoothGattCharacteristic.PERMISSION_WRITE
+        )
+        control.addDescriptor(newCccd())
+        controlChar = control
+        val data = BluetoothGattCharacteristic(
+            MG_DATA_UUID,
+            BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE or BluetoothGattCharacteristic.PROPERTY_NOTIFY,
+            BluetoothGattCharacteristic.PERMISSION_WRITE
+        )
+        data.addDescriptor(newCccd())
+        dataChar = data
+        val mgSvc = BluetoothGattService(MG_SVC_UUID, BluetoothGattService.SERVICE_TYPE_PRIMARY)
+        mgSvc.addCharacteristic(control)
+        mgSvc.addCharacteristic(data)
+
+        // Battery Service (required): Battery Level, Read + Notify.
+        val battery = BluetoothGattCharacteristic(
+            BAS_LEVEL_UUID,
+            BluetoothGattCharacteristic.PROPERTY_READ or BluetoothGattCharacteristic.PROPERTY_NOTIFY,
+            BluetoothGattCharacteristic.PERMISSION_READ
+        )
+        battery.addDescriptor(newCccd())
+        battery.value = byteArrayOf(currentBatteryLevel().toByte())
+        batteryChar = battery
+        val basSvc = BluetoothGattService(BAS_UUID, BluetoothGattService.SERVICE_TYPE_PRIMARY)
+        basSvc.addCharacteristic(battery)
+
+        // Device Information Service (required): read-only strings.
+        val disSvc = BluetoothGattService(DIS_UUID, BluetoothGattService.SERVICE_TYPE_PRIMARY)
+        fun disChar(uuid: UUID, value: String): BluetoothGattCharacteristic {
+            val c = BluetoothGattCharacteristic(
+                uuid, BluetoothGattCharacteristic.PROPERTY_READ,
+                BluetoothGattCharacteristic.PERMISSION_READ
+            )
+            c.value = value.toByteArray(Charsets.UTF_8)
+            return c
+        }
+        disSvc.addCharacteristic(disChar(DIS_MANUFACTURER_UUID, "Unihertz"))
+        disSvc.addCharacteristic(disChar(DIS_MODEL_UUID, "Atom"))
+        disSvc.addCharacteristic(disChar(DIS_FIRMWARE_UUID, VERSION))
+        disSvc.addCharacteristic(disChar(DIS_SOFTWARE_UUID, "mg1"))
+
+        // Nordic UART Service (required): the debug console.
+        val nusRx = BluetoothGattCharacteristic(
+            NUS_RX_UUID,
+            BluetoothGattCharacteristic.PROPERTY_WRITE or BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE,
+            BluetoothGattCharacteristic.PERMISSION_WRITE
+        )
+        val nusTx = BluetoothGattCharacteristic(
+            NUS_TX_UUID,
+            BluetoothGattCharacteristic.PROPERTY_NOTIFY,
+            BluetoothGattCharacteristic.PERMISSION_READ
+        )
+        nusTx.addDescriptor(newCccd())
+        nusTxChar = nusTx
+        val nusSvc = BluetoothGattService(NUS_SVC_UUID, BluetoothGattService.SERVICE_TYPE_PRIMARY)
+        nusSvc.addCharacteristic(nusRx)
+        nusSvc.addCharacteristic(nusTx)
+
+        // Sequential add (0.3.7): queue the services in the same order
+        // they were added in one burst up to 0.3.6, then add them one at
+        // a time — each addService is issued only from the previous
+        // service's onServiceAdded. Firing all five at once is the prime
+        // suspect for the inconsistent handle table behind the dropped
+        // MG Control CCCD write ("no desc for handle 49"); see M2-GATT.md.
+        gattServiceQueue = listOf(
+            "link setup" to svc,
+            "musegadgets" to mgSvc,
+            "battery" to basSvc,
+            "device information" to disSvc,
+            "nordic uart" to nusSvc
+        )
+        gattServiceIndex = 0
+        gattTableReady = false
+        addNextGattService()
+    }
+
+    /**
+     * Adds the next queued GATT service, or — when the queue drains —
+     * marks the table final and starts advertising. Called once from
+     * openGattServer() and then chained from onServiceAdded, so exactly
+     * one addService is ever in flight. A synchronous refusal (addService
+     * returning false, in which case no callback follows) advances the
+     * chain here instead of stalling the table forever.
+     */
+    private fun addNextGattService() {
+        val server = gattServer ?: return
+        if (gattServiceIndex >= gattServiceQueue.size) {
+            gattTableReady = true
+            log("GATT table complete: all ${gattServiceQueue.size} services added sequentially; starting advertising")
+            startAdvertising()
+            return
+        }
+        val (label, svc) = gattServiceQueue[gattServiceIndex]
+        log("GATT addService ${gattServiceIndex + 1}/${gattServiceQueue.size} ($label) requested")
+        if (!server.addService(svc)) {
+            log("ERROR: addService($label) returned false; advancing chain without callback")
+            gattServiceIndex++
+            addNextGattService()
+        }
+    }
+
+    private fun currentBatteryLevel(): Int {
+        return try {
+            val intent = appContext.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            val level = intent?.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL, -1) ?: -1
+            val scale = intent?.getIntExtra(android.os.BatteryManager.EXTRA_SCALE, -1) ?: -1
+            if (level >= 0 && scale > 0) level * 100 / scale else 100
+        } catch (e: Exception) {
+            100
+        }
+    }
+
+    // One callback per payload, so the log says which turn is on air.
+    // The start status is always logged: on this BT 4.2 MediaTek stack,
+    // whether an advertising set can start at all in legacy mode (and
+    // with what result) is only visible here. The on-air address itself
+    // cannot be read back through any public API on API 28; it has to be
+    // observed externally (nRF Connect) — see M2-ADDR.md.
+    private fun makeAdvSetCallback(label: String, isLink: Boolean) =
+        object : AdvertisingSetCallback() {
+            override fun onAdvertisingSetStarted(
+                advertisingSet: AdvertisingSet?,
+                txPower: Int,
+                status: Int
+            ) {
+                if (status == AdvertisingSetCallback.ADVERTISE_SUCCESS) {
+                    if (isLink) linkSetRunning = true else mgSetRunning = true
+                    log("ADVSET started as $deviceName ($label) status=$status txPower=$txPower")
+                    updateStatus(
+                        if (advModeSetUp == true) "advertising (link/musegadgets, set up)"
+                        else "advertising"
+                    )
+                } else {
+                    log("ERROR: ADVSET start failed ($label) status=$status")
+                    updateStatus("advertising FAILED ($status)")
+                }
+            }
+
+            override fun onAdvertisingSetStopped(advertisingSet: AdvertisingSet?) {
+                if (isLink) linkSetRunning = false else mgSetRunning = false
+                log("ADVSET stopped ($label)")
+            }
+        }
+
+    private val advSetLinkCallback = makeAdvSetCallback("link turn", true)
+    private val advSetMgCallback = makeAdvSetCallback("musegadgets turn", false)
+
+    private fun advSetParams(): AdvertisingSetParameters =
+        AdvertisingSetParameters.Builder()
+            .setLegacyMode(true)
+            .setConnectable(true)
+            .setScannable(true)
+            // 100 ms, the AdvertisingSet equivalent of the legacy
+            // ADVERTISE_MODE_LOW_LATENCY used before this migration.
+            .setInterval(AdvertisingSetParameters.INTERVAL_LOW)
+            .setTxPowerLevel(AdvertisingSetParameters.TX_POWER_MEDIUM)
+            .build()
+
+    /** Link setup payload: flags (auto) + setup UUID + mfg FF FF <flags>. */
+    private fun linkAdvData(setUp: Boolean): AdvertiseData = AdvertiseData.Builder()
+        .setIncludeDeviceName(false)
+        .setIncludeTxPowerLevel(false)
+        .addServiceUuid(ParcelUuid(SVC_UUID))
+        // Gadget setup v2 flags byte: bit0 set up, bit1 BLE gadget.
+        .addManufacturerData(0xFFFF, byteArrayOf(if (setUp) 0x03 else 0x02))
+        .build()
+
+    /** musegadgets payload: the ESP32 companion turn — flags + MG UUID only. */
+    private fun mgAdvData(): AdvertiseData = AdvertiseData.Builder()
+        .setIncludeDeviceName(false)
+        .setIncludeTxPowerLevel(false)
+        .addServiceUuid(ParcelUuid(MG_SVC_UUID))
+        .build()
+
+    private fun scanResponseData(): AdvertiseData = AdvertiseData.Builder()
+        .setIncludeDeviceName(true)
+        .build()
+
+    // ---- on-air byte layout, for the log (AD structures, in order) ----
+
+    private fun hexBytes(b: ByteArray): String = b.joinToString(" ") { "%02X".format(it) }
+
+    private fun uuid128Ad(uuid: UUID): ByteArray {
+        val bb = java.nio.ByteBuffer.wrap(ByteArray(16))
+        bb.putLong(uuid.mostSignificantBits)
+        bb.putLong(uuid.leastSignificantBits)
+        return byteArrayOf(0x12, 0x07) + bb.array().reversedArray()
+    }
+
+    private fun nameAd(name: String): ByteArray {
+        val n = name.toByteArray(Charsets.UTF_8)
+        return byteArrayOf((n.size + 1).toByte(), 0x09) + n
+    }
+
+    private fun logAdvBytes(setUp: Boolean) {
+        val flagsAd = byteArrayOf(0x02, 0x01, 0x06)
+        val mfgByte: Byte = if (setUp) 0x03 else 0x02
+        val mfgAd = byteArrayOf(0x04, 0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(), mfgByte)
+        log(
+            "ADV link turn bytes: ${hexBytes(flagsAd)} | ${hexBytes(uuid128Ad(SVC_UUID))} | " +
+                "${hexBytes(mfgAd)} ; scanRsp: ${hexBytes(nameAd(deviceName))}"
+        )
+        if (setUp) {
+            log(
+                "ADV mg turn bytes: ${hexBytes(flagsAd)} | ${hexBytes(uuid128Ad(MG_SVC_UUID))} " +
+                    "; scanRsp: ${hexBytes(nameAd(deviceName))}"
+            )
+        }
+    }
+
+    private fun startAdvTurn(link: Boolean) {
+        val adv = advertiser ?: return
+        val setUp = advModeSetUp == true
+        log("ADV: start requested (${if (link) "link" else "musegadgets"} set)")
+        try {
+            if (link) {
+                adv.startAdvertisingSet(
+                    advSetParams(), linkAdvData(setUp), scanResponseData(),
+                    null, null, advSetLinkCallback
+                )
+            } else {
+                adv.startAdvertisingSet(
+                    advSetParams(), mgAdvData(), scanResponseData(),
+                    null, null, advSetMgCallback
+                )
+            }
+        } catch (e: Exception) {
+            log("startAdvertisingSet (${if (link) "link" else "mg"} turn) failed: ${e.message}")
+        }
+    }
+
+    private fun stopAllAdvertising() {
+        advGeneration++
+        log("ADV: stopAllAdvertising (linkRunning=$linkSetRunning mgRunning=$mgSetRunning)")
+        val adv = advertiser ?: adapter?.bluetoothLeAdvertiser ?: return
+        try { adv.stopAdvertisingSet(advSetLinkCallback) } catch (e: Exception) { /* ignore */ }
+        try { adv.stopAdvertisingSet(advSetMgCallback) } catch (e: Exception) { /* ignore */ }
+    }
+
+    /** One rotation step: end the current turn, start the other payload's. */
+    private fun flipAdvTurn(gen: Int) {
+        if (gen != advGeneration || advModeSetUp != true) return
+        val adv = advertiser ?: return
+        val nextLink = !advTurnLink
+        log("ADV: rotation flip (${if (advTurnLink) "link" else "musegadgets"} -> ${if (nextLink) "link" else "musegadgets"})")
+        try {
+            adv.stopAdvertisingSet(if (advTurnLink) advSetLinkCallback else advSetMgCallback)
+        } catch (e: Exception) { /* ignore */ }
+        advScheduler.schedule({
+            if (gen != advGeneration || advModeSetUp != true) return@schedule
+            advTurnLink = nextLink
+            startAdvTurn(nextLink)
+            advScheduler.schedule(
+                { flipAdvTurn(gen) },
+                ADV_TURN_MS, java.util.concurrent.TimeUnit.MILLISECONDS
+            )
+        }, 60, java.util.concurrent.TimeUnit.MILLISECONDS)
+    }
+
+    private fun startAdvertising() {
+        if (!gattTableReady) {
+            // 0.3.7: never advertise a half-built GATT table. The
+            // sequential-add chain calls startAdvertising() again when
+            // the last service lands, so a deferred start is not lost.
+            log("startAdvertising deferred: GATT table not complete yet")
+            return
+        }
+        val adv = adapter?.bluetoothLeAdvertiser
+        advertiser = adv
+        if (adv == null) {
+            log("ERROR: no BLE advertiser")
+            updateStatus("no advertiser")
+            return
+        }
+        stopAllAdvertising()
+        val setUp = isSetUp()
+        advModeSetUp = setUp
+        logAdvBytes(setUp)
+        if (!setUp) {
+            // Before setup: Link setup alone (0x02), as in the M1 build.
+            advTurnLink = true
+            startAdvTurn(true)
+            log("startAdvertising requested (setUp=false, link only, via AdvertisingSet)")
+            return
+        }
+        if (multiAdvSupported) {
+            startAdvTurn(true)
+            startAdvTurn(false)
+            log("startAdvertising requested (setUp=true, link 0x03 + musegadgets simultaneously, via AdvertisingSet)")
+        } else {
+            // ESP32 ADV_TURN_MS rotation on the single advertiser, starting
+            // with the Link turn (ble_server.c starts there too).
+            advTurnLink = true
+            startAdvTurn(true)
+            val gen = advGeneration
+            advScheduler.schedule(
+                { flipAdvTurn(gen) },
+                ADV_TURN_MS, java.util.concurrent.TimeUnit.MILLISECONDS
+            )
+            log("startAdvertising requested (setUp=true, rotating link 0x03 / musegadgets every ${ADV_TURN_MS}ms, via AdvertisingSet)")
+        }
+    }
+
+    /**
+     * Freeze rule (0.3.6, extends the 0.3.4 fast-run rule): setUp flipped
+     * false->true while a run is in progress. The phone recorded the Link
+     * set's on-air address during pairing and reconnects to that very
+     * address (CDM) to finish setup (token proof). 0.3.4/0.3.5 left the
+     * Link set itself untouched but still ADDED the musegadgets set at
+     * this instant — and the phone's CDM reconnect then timed out
+     * without ever reaching the Atom (20:31 run): on this MediaTek
+     * stack, ANY change to the advertising configuration appears to
+     * re-roll the RPAs of the sets already running. So now the flip
+     * changes NOTHING on air:
+     *  - the running Link set is left completely untouched — no stop,
+     *    no start, no data update; its payload keeps the 0x02 "not set
+     *    up" byte for the rest of this run,
+     *  - the musegadgets set is NOT started; it (and the 0x03 payload)
+     *    appear only at the next app start, whose startAdvertising()
+     *    re-reads isSetUp() and brings up the full set-up configuration
+     *    in one go, likewise frozen for that run's life.
+     * The advertising configuration is decided once at app start and
+     * never changes for the life of the run.
+     */
+    private fun onBecameSetUpDuringRun(source: String) {
+        advModeSetUp = true
+        log(
+            "ADV: setUp flipped false->true ($source); advertising frozen for this run " +
+                "- no set added, no data updated, nothing restarted " +
+                "(linkRunning=$linkSetRunning mgRunning=$mgSetRunning, payload stays 0x02; " +
+                "musegadgets set deferred to next app start)"
+        )
+    }
+
+    /**
+     * Re-syncs advertising with the setup state. A false->true flip is
+     * routed to the non-destructive path above (fast-run rule); only
+     * teardown flips (true->false: unpair / forget) and cold re-syncs
+     * take the full stop/start in startAdvertising() — no setup
+     * reconnect is pending in those flows.
+     */
+    private fun refreshAdvertising() {
+        if (advModeSetUp == false && isSetUp()) {
+            onBecameSetUpDuringRun("refreshAdvertising guard")
+            return
+        }
+        log("ADV: full advertising restart via refreshAdvertising (teardown or cold re-sync)")
+        startAdvertising()
+    }
+
+    // ------------------------------------------------------------------ GATT callbacks
+
+    private val gattCallback = object : BluetoothGattServerCallback() {
+        override fun onServiceAdded(status: Int, service: BluetoothGattService?) {
+            log("onServiceAdded status=$status uuid=${service?.uuid}")
+            // Sequential-add chain (0.3.7): the next service is added
+            // only now that this one is fully in the table. A failure
+            // status is logged loudly but does not stall the chain —
+            // the completion log line makes a short table visible.
+            if (status != BluetoothGatt.GATT_SUCCESS) {
+                log("ERROR: onServiceAdded failed status=$status uuid=${service?.uuid}; continuing chain")
+            }
+            gattServiceIndex++
+            addNextGattService()
+        }
+
+        override fun onConnectionStateChange(device: BluetoothDevice?, status: Int, newState: Int) {
+            log("connection state: device=${device?.address} status=$status newState=$newState")
+            if (device == null) return
+            if (newState == BluetoothProfile.STATE_CONNECTED) {
+                val conn = connFor(device)
+                activeConn = conn
+                // Create the mg session object now, as before, so its
+                // state is ready before the first write lands.
+                conn.mg
+                batteryChar?.value = byteArrayOf(currentBatteryLevel().toByte())
+                acquireWakeLock()
+                onConnectionChanged?.invoke(true)
+                updateStatus("connected: ${device.address}")
+            } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                // Only THIS connection's state goes (0.4.0). Up to
+                // 0.3.8 a disconnect wiped the single global state, so
+                // the setup connection's late disconnect killed the
+                // operational connection that had already replaced it.
+                val conn = synchronized(conns) { conns.remove(device.address) }
+                if (conn == null) {
+                    log("disconnect for untracked device ${device.address}; live state untouched")
+                    return
+                }
+                if (activeConn === conn) activeConn = null
+                if (pairingConn === conn) pairingConn = null
+                // A disconnect mid-turn ends capture at once (no flush:
+                // the peer is gone). Off the binder thread: stopCapture
+                // joins the audio threads.
+                if (capture?.conn === conn) {
+                    worker.execute { stopCapture(flush = false) }
+                }
+                // Like the reference: a disconnect clears the pairing
+                // session — when this connection carried it.
+                if (conn.hadLinkTraffic) {
+                    pairing.reset()
+                    plaintextBlocked = false
+                    refreshConfirmUi()
+                }
+                if (!isConnected()) {
+                    releaseWakeLock()
+                    onConnectionChanged?.invoke(false)
+                }
+                if (activeConn == null) updateStatus("advertising")
+                // If setup completed during the connection, bring the
+                // musegadgets payload up WITHOUT touching the Link set
+                // (fast-run rule). If it was cleared instead (unpair /
+                // forget), a full restart is safe: no setup reconnect is
+                // pending in that flow.
+                if (advModeSetUp != null && advModeSetUp != isSetUp()) {
+                    if (isSetUp()) {
+                        onBecameSetUpDuringRun("disconnect state check")
+                    } else {
+                        refreshAdvertising()
+                    }
+                }
+            }
+        }
+
+        override fun onMtuChanged(device: BluetoothDevice?, mtu: Int) {
+            log("MTU changed: $mtu (device=${device?.address})")
+            if (device != null) connFor(device).mtu = mtu
+        }
+
+        override fun onNotificationSent(device: BluetoothDevice?, status: Int) {
+            lastNotifyStatus = status
+            // Account the fired notification (0.5.2). The connection
+            // may already be gone (disconnect takes its counter with
+            // it); the floor at zero absorbs late/duplicate callbacks
+            // and the notifyOne latch-timeout self-heal.
+            val addr = device?.address
+            if (addr != null) {
+                synchronized(conns) { conns[addr] }
+                    ?.notifyOutstanding?.updateAndGet { maxOf(0, it - 1) }
+                // Only this connection's callback releases the latch.
+                if (addr == notifyLatchAddress) notifyLatch?.countDown()
+            }
+        }
+
+        override fun onCharacteristicReadRequest(
+            device: BluetoothDevice?, requestId: Int, offset: Int,
+            characteristic: BluetoothGattCharacteristic?
+        ) {
+            log("READ request uuid=${characteristic?.uuid} offset=$offset")
+            val value = characteristic?.value ?: ByteArray(0)
+            val part = if (offset < value.size) value.copyOfRange(offset, value.size) else ByteArray(0)
+            gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, part)
+        }
+
+        override fun onDescriptorReadRequest(
+            device: BluetoothDevice?, requestId: Int, offset: Int,
+            descriptor: BluetoothGattDescriptor?
+        ) {
+            log("DESCRIPTOR READ uuid=${descriptor?.uuid} offset=$offset")
+            val value = descriptor?.value ?: ByteArray(0)
+            val part = if (offset < value.size) value.copyOfRange(offset, value.size) else ByteArray(0)
+            gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, part)
+        }
+
+        override fun onDescriptorWriteRequest(
+            device: BluetoothDevice?, requestId: Int, descriptor: BluetoothGattDescriptor?,
+            preparedWrite: Boolean, responseNeeded: Boolean, offset: Int, value: ByteArray?
+        ) {
+            val v = value ?: ByteArray(0)
+            log("DESCRIPTOR WRITE uuid=${descriptor?.uuid} value=${toHex(v)}")
+            if (descriptor?.uuid == CCCD_UUID) {
+                val on = v.size >= 2 && v[0].toInt() != 0
+                descriptor.value = v
+                val conn = device?.let { connFor(it) }
+                when (descriptor.characteristic?.uuid) {
+                    TX_UUID -> {
+                        conn?.subscribed = on
+                        log("TX notifications subscribed=$on (device=${device?.address})")
+                    }
+                    MG_CONTROL_UUID -> {
+                        conn?.controlSubscribed = on
+                        log("Control notifications subscribed=$on (device=${device?.address})")
+                    }
+                    MG_DATA_UUID -> {
+                        conn?.dataSubscribed = on
+                        log("Data notifications subscribed=$on (device=${device?.address})")
+                    }
+                    NUS_TX_UUID -> {
+                        conn?.nusSubscribed = on
+                        log("NUS TX notifications subscribed=$on (device=${device?.address})")
+                    }
+                    else -> log("CCCD write for ${descriptor.characteristic?.uuid}")
+                }
+            }
+            if (responseNeeded) {
+                gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, null)
+            }
+        }
+
+        override fun onCharacteristicWriteRequest(
+            device: BluetoothDevice?, requestId: Int, characteristic: BluetoothGattCharacteristic?,
+            preparedWrite: Boolean, responseNeeded: Boolean, offset: Int, value: ByteArray?
+        ) {
+            val v = value ?: ByteArray(0)
+            if (responseNeeded) {
+                gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, null)
+            }
+            when (characteristic?.uuid) {
+                RX_UUID -> worker.execute {
+                    if (device != null) handleRxWrite(connFor(device), v)
+                }
+                MG_CONTROL_UUID -> worker.execute {
+                    // Full payload, always: the tunnel diagnosis lives or
+                    // dies by seeing exactly what the app writes here.
+                    log("MG Control write (${v.size} bytes) hex=${toHex(v)} ascii=${toAscii(v)}")
+                    if (device != null) handleMgControlWrite(connFor(device), v)
+                }
+                MG_DATA_UUID -> worker.execute {
+                    log("MG Data write (${v.size} bytes) hex=${toHex(v)} ascii=${toAscii(v)}")
+                    if (device != null) connFor(device).mg.handleDataWrite(v)
+                }
+                NUS_RX_UUID -> log("NUS RX (${v.size} bytes): ${String(v, Charsets.UTF_8).trim()}")
+                else -> log("WRITE to unexpected uuid=${characteristic?.uuid} (${v.size} bytes)")
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ RX path
+
+    /**
+     * [0xFE, index, total] chunk reassembly — the Link framing, shared by
+     * the Link service RX and by chunk-framed messages on the MG tunnel
+     * (each bearer gets its own instance; sequences never interleave).
+     */
+    private inner class ChunkReassembler(private val label: String) {
+        private val buf = mutableListOf<Byte>()
+        private var total = 0
+        private var nextIdx = 0
+
+        val inProgress: Boolean get() = total > 0
+
+        fun reset() {
+            buf.clear()
+            total = 0
+            nextIdx = 0
+        }
+
+        fun isChunkStart(data: ByteArray): Boolean =
+            data.size >= CHUNK_HEADER_BYTES && data[0].toInt() and 0xFF == CHUNK_MAGIC
+
+        /** Feed one framed write; returns the reassembled message, or null. */
+        fun feed(data: ByteArray): ByteArray? {
+            val idx = data[1].toInt() and 0xFF
+            val tot = data[2].toInt() and 0xFF
+            log("$label chunk ${idx + 1}/$tot")
+            if (tot == 0) {
+                reset()
+                return null
+            }
+            if (idx == 0 || total != tot) {
+                reset()
+                total = tot
+            }
+            if (idx != nextIdx || idx >= total) {
+                log("$label chunk sequence error: idx=$idx expected=$nextIdx; resetting")
+                reset()
+                return null
+            }
+            for (i in CHUNK_HEADER_BYTES until data.size) buf.add(data[i])
+            nextIdx = idx + 1
+            if (nextIdx < total) return null
+            val complete = ByteArray(buf.size) { buf[it] }
+            reset()
+            log("$label reassembled (${complete.size} bytes)")
+            return complete
+        }
+    }
+
+    private fun handleRxWrite(conn: ConnState, data: ByteArray) {
+        log("RX write (${data.size} bytes) hex=${toHex(data)} ascii=${toAscii(data)}")
+        if (conn.linkRx.isChunkStart(data)) {
+            conn.linkRx.feed(data)?.let { dispatchMessage(conn, it, LinkTransport.LINK) }
+            return
+        }
+        dispatchMessage(conn, data, LinkTransport.LINK)
+    }
+
+    /**
+     * One musegadgets Control write, sorted into its three possible kinds:
+     * a chunk-framed Link message (the Link framing, on the tunnel), a
+     * raw-JSON Link message (the tunnel proper — the first write starts
+     * with '{'; later writes of an over-MTU message are bare
+     * continuations and just accumulate), or a binary mg command
+     * (anything else; 0x7B is not a defined mg command, so the JSON test
+     * cannot shadow a real one).
+     */
+    private fun handleMgControlWrite(conn: ConnState, v: ByteArray) {
+        if (conn.mgRx.inProgress || (conn.mgJsonBuf.size() == 0 && conn.mgRx.isChunkStart(v))) {
+            conn.mgRx.feed(v)?.let { dispatchMessage(conn, it, LinkTransport.MG) }
+            return
+        }
+        if (conn.mgJsonBuf.size() > 0 || (v.isNotEmpty() && v[0].toInt() and 0xFF == 0x7B)) {
+            conn.mgJsonBuf.write(v)
+            drainMgJson(conn)
+            return
+        }
+        // Binary mg command. The connection's state comes from connFor,
+        // so this can no longer die with "no connection state" (0.4.0).
+        conn.mg.handleWrite(v)
+    }
+
+    /**
+     * Offset just past the end of the first complete JSON object in [b],
+     * or -1 when [b] holds only a prefix. Byte-level scan: the structural
+     * characters are ASCII, and UTF-8 continuation bytes (>= 0x80) can
+     * never alias them, so multi-byte string content cannot confuse it.
+     */
+    private fun jsonObjectEnd(b: ByteArray): Int {
+        var depth = 0
+        var inStr = false
+        var esc = false
+        var started = false
+        for (i in b.indices) {
+            val c = b[i].toInt() and 0xFF
+            if (inStr) {
+                when {
+                    esc -> esc = false
+                    c == 0x5C -> esc = true
+                    c == 0x22 -> inStr = false
+                }
+                continue
+            }
+            when (c) {
+                0x22 -> inStr = true
+                0x7B, 0x5B -> {
+                    depth++
+                    started = true
+                }
+                0x7D, 0x5D -> {
+                    depth--
+                    if (started && depth == 0) return i + 1
+                }
+            }
+        }
+        return -1
+    }
+
+    /** Dispatch every complete JSON object buffered from the tunnel. */
+    private fun drainMgJson(conn: ConnState) {
+        while (true) {
+            val buf = conn.mgJsonBuf.toByteArray()
+            if (buf.isEmpty()) return
+            val end = jsonObjectEnd(buf)
+            if (end < 0) {
+                log("mg tunnel: JSON incomplete (${buf.size} bytes buffered; waiting for more writes)")
+                return
+            }
+            val msg = buf.copyOfRange(0, end)
+            val rest = buf.copyOfRange(end, buf.size)
+            conn.mgJsonBuf.reset()
+            if (rest.isNotEmpty()) conn.mgJsonBuf.write(rest)
+            log("mg tunnel: JSON message complete (${msg.size} bytes)")
+            dispatchMessage(conn, msg, LinkTransport.MG)
+            if (rest.isEmpty()) return
+        }
+    }
+
+    private fun dispatchMessage(conn: ConnState, data: ByteArray, transport: LinkTransport) {
+        // This connection carries the Link pairing conversation now.
+        conn.hadLinkTraffic = true
+        pairingConn = conn
+        // Latch the conversation's transport for this connection: the
+        // first Link message decides, and replies never switch bearers
+        // mid-connection (a message on the other bearer is still served —
+        // the state machine is one — but answered on the latched one).
+        val latched = conn.linkTransport
+        if (latched == null) {
+            conn.linkTransport = transport
+            log("link transport latched for this connection: $transport")
+        } else if (latched != transport) {
+            log("link message arrived on $transport; replies stay on latched $latched (no mixing)")
+        }
+        val text = try {
+            String(data, Charsets.UTF_8)
+        } catch (e: Exception) {
+            ""
+        }
+        log("RX message (${data.size} bytes): $text")
+        val action = try {
+            JSONObject(text).optString("action", "")
+        } catch (e: Exception) {
+            ""
+        }
+        when {
+            // Public metadata, answered in plaintext at any time (the app
+            // re-reads it when it restarts a handshake on the same connection).
+            action == "get_device_info" -> {
+                val info = buildDeviceInfo()
+                log("TX device_info: $info")
+                sendChunked(conn, info.toByteArray(Charsets.UTF_8))
+            }
+            action == "get_version" && !plaintextBlocked -> {
+                val s = "version:$VERSION"
+                log("TX status: $s")
+                sendRawStatus(conn, s)
+            }
+            action == "pairing_client_hello" -> handleClientHello(conn, text)
+            action == "pairing_encrypted" -> handleEncrypted(conn, text)
+            plaintextBlocked -> log("plaintext action=$action ignored after pairing started")
+            action in SENSITIVE_ACTIONS -> {
+                log("plaintext sensitive action=$action refused: encryption required")
+                sendStatus(conn, "error_encryption_required")
+            }
+            action == "" -> log("message has no action / not JSON; logged only")
+            else -> log("OBSERVED action=$action (no response)")
+        }
+    }
+
+    private fun handleClientHello(conn: ConnState, text: String) {
+        try {
+            val ready = pairing.handleClientHello(text)
+            plaintextBlocked = true
+            log("TX pairing_ready: $ready")
+            sendChunked(conn, ready.toByteArray(Charsets.UTF_8))
+            updateStatus("pairing: hello accepted; waiting for client_finished")
+        } catch (e: PairingException) {
+            log("pairing: client_hello refused: ${e.status}")
+            sendStatus(conn, e.status)
+        }
+    }
+
+    private fun handleEncrypted(conn: ConnState, text: String) {
+        val plain = try {
+            pairing.decrypt(text)
+        } catch (e: PairingException) {
+            log("pairing: decrypt failed: ${e.status}")
+            sendStatus(conn, e.status)
+            delayedDisconnect(conn)
+            return
+        }
+        dispatchDecrypted(conn, plain)
+    }
+
+    private fun dispatchDecrypted(conn: ConnState, plain: String) {
+        val obj = try {
+            MiniJson.parseObject(plain)
+        } catch (e: Exception) {
+            null
+        }
+        val action = obj?.get("action") as? String ?: ""
+        // Never log decrypted contents: actions and field names only.
+        log("RX decrypted action=$action fields=${obj?.keys}")
+        when {
+            action == "pairing_client_finished" -> {
+                if (pairing.handleClientFinished(plain)) {
+                    // Emit the prompt before arming the button, as app.c does:
+                    // an early press must not overtake the confirm_required record.
+                    sendStatus(conn, "confirm_required")
+                    pairing.armConfirmation()
+                    updateStatus("pairing: press the Atom PTT key to confirm")
+                    refreshConfirmUi()
+                    log("pairing: confirm_required sent; PTT armed")
+                } else {
+                    log("pairing: client_finished rejected")
+                    sendStatus(conn, "error_pairing_decrypt")
+                    delayedDisconnect(conn)
+                }
+            }
+            // The confirmation gate precedes every sensitive action
+            // (ble_setup.py's dispatch order): an unconfirmed client
+            // hears error_pairing_confirm_required and nothing else —
+            // an unpair must not wipe the stored credentials first, and
+            // a provision_v2 must not reach payload validation first.
+            action in SENSITIVE_ACTIONS && !pairing.confirmed ->
+                sendStatus(conn, "error_pairing_confirm_required")
+            action == "provision_v2" && obj != null -> handleProvision(conn, obj)
+            action == "unpair" -> {
+                log("pairing: unpair received; clearing stored credentials")
+                clearStoredCredentials()
+                invalidateProofsOnAllConns("unpair")
+                pairing.reset()
+                plaintextBlocked = false
+                refreshConfirmUi()
+                updateStatus("unpaired")
+                refreshAdvertising()
+            }
+            else -> sendStatus(conn, "error_unknown_action")
+        }
+    }
+
+    private fun handleProvision(conn: ConnState, obj: Map<String, Any?>) {
+        val ssid = obj["ssid"] as? String
+        val password = obj["password"] as? String
+        val accessToken = obj["access_token"] as? String
+        val refreshToken = obj["refresh_token"] as? String
+        val tokenType = obj["token_type"] as? String
+        val tokensOk = !accessToken.isNullOrEmpty() && !refreshToken.isNullOrEmpty() &&
+            tokenType == "device"
+        // wifi is "none" for this gadget: provisioning must be token-only
+        // (ssid and password both absent or empty), per protocols/README.md.
+        val tokenOnly = (ssid == null || ssid.isEmpty()) && (password == null || password.isEmpty())
+        when {
+            tokensOk && !tokenOnly -> {
+                log("provision_v2 refused: Wi-Fi credentials sent to a wifi=none gadget")
+                sendStatus(conn, "error_wifi_unsupported")
+            }
+            !tokensOk -> {
+                log(
+                    "provision_v2 refused: credentials missing/invalid " +
+                        "(token_type=$tokenType, access present=${!accessToken.isNullOrEmpty()}, " +
+                        "refresh present=${!refreshToken.isNullOrEmpty()})"
+                )
+                sendStatus(conn, "error_missing_credentials")
+            }
+            !pairing.markProvisioning() -> {
+                log("provision_v2 refused: session not confirmed (state=${pairing.state})")
+                sendStatus(conn, "error_pairing_confirm_required")
+            }
+            else -> {
+                storeCredentials(obj)
+                // The commit replaced the token pair and K: proofs made
+                // with the old K on live connections stop counting
+                // (protocols/README), so every live connection forgets
+                // its matched proof and sealed session now.
+                invalidateProofsOnAllConns("provision_v2 committed")
+                // Not part of the reference flow (the sdk_token normally rides
+                // device -> app on pairing_confirmed), but if the app sends
+                // one, keep it like any other credential: value never logged.
+                (obj["sdk_token"] as? String)?.takeIf { it.isNotEmpty() }
+                    ?.let { storeSdkToken(it, "provision_v2") }
+                log(
+                    "provision_v2 accepted: credentials stored " +
+                        "(access_token len=${accessToken!!.length}, " +
+                        "refresh_token len=${refreshToken!!.length}, " +
+                        "device_key fields present=${obj.containsKey("device_key")})"
+                )
+                sendStatus(conn, "auth_ok")
+                updateStatus("setup complete (provisioned)")
+                // Set up now. Freeze rule (0.3.6): do NOT touch
+                // advertising here at all — no restart, no added set,
+                // no data update. The phone is about to reconnect (CDM)
+                // to the address it recorded during this very pairing,
+                // and any advertising change can re-roll that address.
+                onBecameSetUpDuringRun("provision_v2 accepted")
+            }
+        }
+    }
+
+    private fun storeCredentials(obj: Map<String, Any?>) {
+        val edit = pairingPrefs().edit()
+        edit.putString("access_token", obj["access_token"] as? String)
+        edit.putString("refresh_token", obj["refresh_token"] as? String)
+        edit.putString("username", obj["username"] as? String ?: "")
+        edit.putString("api_url", obj["api_url"] as? String ?: "")
+        edit.putString("api_url_v2", obj["api_url_v2"] as? String ?: "")
+        edit.putString("noise_host", obj["noise_host"] as? String ?: "")
+        edit.putString("preferred_vm_id", obj["preferred_vm_id"] as? String ?: "")
+        edit.remove("access_expires_at")
+        // A setup commit derives the token proof key K from the access
+        // token it provisioned and freezes it (mgcommands.h, Token proof);
+        // credentials_update refreshes never re-derive it.
+        (obj["access_token"] as? String)?.takeIf { it.isNotEmpty() }?.let { token ->
+            val k = MgCrypto.proofKey(token, nodeId)
+            edit.putString(
+                "proof_key_b64",
+                android.util.Base64.encodeToString(k, android.util.Base64.NO_WRAP)
+            )
+        }
+        edit.putBoolean("paired", true)
+        edit.putLong("paired_at_ms", System.currentTimeMillis())
+        edit.apply()
+    }
+
+    /**
+     * protocols/README: once a provision_v2 commits — and likewise when
+     * an unpair wipes the pair — "a token proof made with the old K on a
+     * live musegadgets connection no longer counts". Rewriting the
+     * stored K in prefs is not enough: each live connection's
+     * MgConnection keeps its own matched proof and the sealed session
+     * built on it, so reset them all. (A session credentials_update is
+     * NOT a commit and never triggers this: K is frozen at setup.)
+     */
+    private fun invalidateProofsOnAllConns(why: String) {
+        val live = synchronized(conns) { conns.values.toList() }
+        for (c in live) c.mg.resetProofAndSession()
+        if (live.isNotEmpty()) {
+            log("mg: proof/session invalidated on ${live.size} live connection(s) ($why)")
+        }
+    }
+
+    private fun clearStoredCredentials() {
+        val edit = pairingPrefs().edit()
+        // The sdk_token is the device's own setup credential and survives an
+        // unpair (as on the Linux client); the issued token pair and the
+        // proof key K do not.
+        for (key in listOf(
+            "access_token", "refresh_token", "username", "api_url",
+            "api_url_v2", "noise_host", "preferred_vm_id", "paired", "paired_at_ms",
+            "access_expires_at", "proof_key_b64"
+        )) {
+            edit.remove(key)
+        }
+        edit.apply()
+    }
+
+    /**
+     * Send a protocol status the way the reference does: sealed as an
+     * encrypted record while a session lives; as a raw plaintext string only
+     * for the small plaintext set while no session has started; otherwise
+     * suppressed (the phone then learns from the disconnect that follows).
+     */
+    private fun sendStatus(conn: ConnState, status: String) {
+        val envelope = pairing.encryptStatus(status)
+        if (envelope != null) {
+            log("TX encrypted status: $status")
+            sendChunked(conn, envelope.toByteArray(Charsets.UTF_8))
+            return
+        }
+        if (plaintextBlocked || status !in PLAINTEXT_STATUSES) {
+            log("TX status suppressed: $status")
+            return
+        }
+        log("TX plaintext status: $status")
+        sendRawStatus(conn, status)
+    }
+
+    private fun delayedDisconnect(conn: ConnState) {
+        worker.execute {
+            try {
+                Thread.sleep(300)
+            } catch (e: InterruptedException) {
+                return@execute
+            }
+            try {
+                gattServer?.cancelConnection(conn.device)
+                log("disconnected the pairing session after an error")
+            } catch (e: Exception) {
+                log("cancelConnection failed: ${e.message}")
+            }
+        }
+    }
+
+    private fun buildDeviceInfo(): String {
+        // Shape mirrors the ESP32 reference implementation exactly
+        // (esp32/main/app.c on_get_device_info + link_pairing.c
+        // link_pairing_add_device_info), which protocols/README.md names as
+        // the reference for Gadget setup over Muse Link. The Linux client
+        // (ble_setup.py device_info + pairing.py device_info) agrees on the
+        // shared fields. Field order follows the ESP32 construction.
+        //
+        // M0's first build sent "pairing_version" / "pairing_model" /
+        // "pairing_suite" and omitted device_id, mac, pairing_auth_epoch and
+        // firmware_version; the Muse app then never advanced past
+        // get_device_info (see M1-DEBUG.md). The correct pairing-version
+        // field is "pairing_protocol".
+        val obj = JSONObject()
+        obj.put("type", "device_info")
+        obj.put("node_id", nodeId)
+        obj.put("version", VERSION)
+        obj.put("device_id", deviceId)
+        obj.put("mac", macAddress)
+        obj.put("model", "hatch_link")
+        obj.put("pairing_protocol", 5)
+        obj.put("pairing_auth", "none")
+        obj.put("pairing_auth_epoch", 0)
+        obj.put("pairing_policy", "confirm_press")
+        obj.put("firmware_version", VERSION)
+        obj.put("wifi", "none")
+        obj.put("mgcommands", 1)
+        obj.put("build_sha", "")
+        return obj.toString()
+    }
+
+    // ------------------------------------------------------------------ TX path
+
+    private fun sendRawStatus(conn: ConnState, text: String) {
+        if (conn.linkTransport == LinkTransport.MG) {
+            // Tunneled conversation: the raw status rides Data instead.
+            val ch = dataChar ?: return
+            if (!conn.dataSubscribed) { log("mg tunnel TX status skipped: Data not subscribed"); return }
+            val (ok, _) = notifyOne(conn, ch, text.toByteArray(Charsets.UTF_8))
+            log("mg tunnel TX raw status sent ok=$ok")
+            return
+        }
+        val tx = txChar ?: return
+        if (!conn.subscribed) { log("TX status skipped: not subscribed"); return }
+        // Raw (unpaced) as before, but through fireNotify so it is
+        // counted in the outstanding total a paced send drains on.
+        val ok = fireNotify(conn, tx, text.toByteArray(Charsets.UTF_8))
+        log("TX raw status sent ok=$ok")
+    }
+
+    /**
+     * A Link-protocol payload out. On the Link bearer this is the framed
+     * send it always was; on the MG tunnel the payload goes to Data
+     * notifications as raw JSON in ONE notification when it fits the
+     * link maximum, with the [0xFE] chunk framing only as the fallback
+     * for oversize payloads (pairing records are small; the fallback is
+     * expected to stay unused, and logs loudly when it is not).
+     */
+    private fun sendChunked(conn: ConnState, data: ByteArray) {
+        if (conn.linkTransport == LinkTransport.MG) {
+            val ch = dataChar ?: return
+            if (!conn.dataSubscribed) { log("mg tunnel TX skipped: Data not subscribed"); return }
+            val maxSingle = minOf(conn.mtu - 3, 512)
+            if (data.size <= maxSingle) {
+                val (ok, _) = notifyOne(conn, ch, data)
+                log("mg tunnel TX raw (${data.size} bytes) ok=$ok")
+                return
+            }
+            log(
+                "mg tunnel TX: ${data.size} bytes over one notification " +
+                    "($maxSingle); falling back to [0xFE] chunk framing on Data"
+            )
+            sendFramedPackets(conn, data, ch, "mg tunnel TX")
+            return
+        }
+        val tx = txChar ?: return
+        if (!conn.subscribed) { log("TX chunked skipped: not subscribed"); return }
+        sendFramedPackets(conn, data, tx, "TX")
+    }
+
+    /** The [0xFE, idx, total] packetization onto one notify characteristic. */
+    private fun sendFramedPackets(
+        conn: ConnState, data: ByteArray, ch: BluetoothGattCharacteristic, label: String
+    ) {
+        var usable = minOf(conn.mtu - 3, MAX_NOTIFY_CHUNK) - CHUNK_HEADER_BYTES
+        if (usable <= 0) usable = 17
+        val total = if (data.isEmpty()) 1 else (data.size + usable - 1) / usable
+        log("$label chunked ${data.size} bytes -> $total chunks (mtu=${conn.mtu}, $usable/chunk)")
+        for (i in 0 until total) {
+            val off = i * usable
+            val flen = minOf(usable, data.size - off).coerceAtLeast(0)
+            val packet = ByteArray(CHUNK_HEADER_BYTES + flen)
+            packet[0] = CHUNK_MAGIC.toByte()
+            packet[1] = i.toByte()
+            packet[2] = total.toByte()
+            System.arraycopy(data, off, packet, CHUNK_HEADER_BYTES, flen)
+            val (ok, cbStatus) = notifyOne(conn, ch, packet)
+            if (!ok) { log("$label chunk $i/$total notify failed"); return }
+            log(
+                "$label chunk $i/$total (${packet.size}B) ok=true " +
+                    "cb=${if (cbStatus >= 0) "status=$cbStatus" else "TIMEOUT"}"
+            )
+            if (i + 1 < total) {
+                try { Thread.sleep(50) } catch (e: InterruptedException) { return }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ helpers
+
+    private fun toHex(data: ByteArray): String {
+        val sb = StringBuilder()
+        for (b in data) sb.append("%02x".format(b))
+        return sb.toString()
+    }
+
+    private fun toAscii(data: ByteArray): String {
+        val sb = StringBuilder()
+        for (b in data) {
+            val c = b.toInt() and 0xFF
+            sb.append(if (c in 0x20..0x7E) c.toChar() else '.')
+        }
+        return sb.toString()
+    }
+}

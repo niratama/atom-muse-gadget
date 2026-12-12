@@ -12,10 +12,14 @@
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <!-- PTT voice capture (0.5.0): runtime permission at targetSdk 28 -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- M4 residency (0.6.0): foreground service + wake lock + Doze exemption request -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
     <application
         android:allowBackup="false"
-        android:label="Atom Gadget M2"
+        android:label="Atom Gadget"
         android:supportsRtl="true"
         android:theme="@android:style/Theme.Material.Light.NoActionBar">
 
@@ -28,5 +32,9 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <service
+            android:name=".GadgetService"
+            android:exported="false" />
     </application>
 </manifest>
