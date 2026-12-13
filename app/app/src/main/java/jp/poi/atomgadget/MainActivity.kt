@@ -11,8 +11,10 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
 import android.os.IBinder
+import android.os.BatteryManager
 import android.os.PowerManager
 import android.provider.Settings
+import android.view.View
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.EditText
@@ -34,6 +36,8 @@ class MainActivity : Activity() {
     private lateinit var tokenStateView: TextView
     private lateinit var micStateView: TextView
     private lateinit var batteryStateView: TextView
+    private lateinit var wifiStateView: TextView
+    private lateinit var replyView: TextView
     private lateinit var tokenInput: EditText
 
     private var runtime: GadgetRuntime? = null
@@ -51,7 +55,9 @@ class MainActivity : Activity() {
             logView.text = rt.logText()
             tokenStateView.text = rt.tokenStateText
             micStateView.text = rt.micStateText
-            confirmButton.isEnabled = rt.confirmEnabled
+            wifiStateView.text = rt.wifiStateText
+            replyView.text = rt.lastReplyText
+            setConfirmEnabled(rt.confirmEnabled)
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
@@ -67,10 +73,12 @@ class MainActivity : Activity() {
         override fun onTokenState(text: String) = runOnUiThread { tokenStateView.text = text }
         override fun onMicState(text: String) = runOnUiThread { micStateView.text = text }
         override fun onConfirmEnabled(enabled: Boolean) =
-            runOnUiThread { confirmButton.isEnabled = enabled }
+            runOnUiThread { setConfirmEnabled(enabled) }
         override fun onBluetoothOff() = runOnUiThread {
             startActivityForResult(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE), REQ_ENABLE_BT)
         }
+        override fun onWifiState(text: String) = runOnUiThread { wifiStateView.text = text }
+        override fun onReply(text: String) = runOnUiThread { replyView.text = text }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -150,29 +158,56 @@ class MainActivity : Activity() {
         statusView.text = "service stopped"
     }
 
+    /** Confirm button only occupies the main view while armed. */
+    private fun setConfirmEnabled(enabled: Boolean) {
+        confirmButton.isEnabled = enabled
+        confirmButton.visibility = if (enabled) View.VISIBLE else View.GONE
+    }
+
+    /**
+     * 240x432 layout (0.9.1): main view is name, compact connection
+     * state, battery, and a large always-visible reply area. Log,
+     * token entry and secondary buttons live behind the 詳細 toggle.
+     */
     private fun buildUi() {
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val title = TextView(this).apply {
             text = "Atom Gadget ${GadgetRuntime.VERSION}"
-            textSize = 20f
+            textSize = 18f
         }
-        statusView = TextView(this).apply { textSize = 15f }
-        logView = TextView(this).apply { textSize = 12f }
-        root.addView(title)
-        root.addView(statusView)
+        statusView = TextView(this).apply { textSize = 13f }
+        wifiStateView = TextView(this).apply {
+            textSize = 13f
+            maxLines = 1
+        }
+        batteryStateView = TextView(this).apply {
+            textSize = 13f
+            maxLines = 1
+        }
         confirmButton = Button(this).apply {
             text = "ペアリングを承認（PTTの代替）"
             isEnabled = false
+            visibility = View.GONE
             setOnClickListener { runtime?.confirmFromUi() }
         }
-        root.addView(confirmButton)
+        val replyLabel = TextView(this).apply {
+            text = "返信"
+            textSize = 13f
+        }
+        replyView = TextView(this).apply { textSize = 16f }
+        val replyScroll = ScrollView(this)
+        replyScroll.addView(replyView)
+
+        // Detail view: everything not needed at a glance.
+        val detail = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+        }
         tokenStateView = TextView(this).apply { textSize = 13f }
-        root.addView(tokenStateView)
         micStateView = TextView(this).apply { textSize = 13f }
-        root.addView(micStateView)
-        batteryStateView = TextView(this).apply { textSize = 13f }
-        root.addView(batteryStateView)
-        val batteryButton = Button(this).apply {
+        detail.addView(tokenStateView)
+        detail.addView(micStateView)
+        detail.addView(Button(this).apply {
             text = "電池最適化の除外をリクエスト"
             setOnClickListener {
                 // Doze/app-standby exemption: without it the system may
@@ -188,8 +223,7 @@ class MainActivity : Activity() {
                     startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
                 }
             }
-        }
-        root.addView(batteryButton)
+        })
         val serviceRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
         }
@@ -201,15 +235,19 @@ class MainActivity : Activity() {
             text = "サービス停止"
             setOnClickListener { stopGadgetService() }
         })
-        root.addView(serviceRow)
+        detail.addView(serviceRow)
+        detail.addView(Button(this).apply {
+            text = "Wi-Fiセッション開始（Noise）"
+            setOnClickListener { runtime?.startWifiSession("manual button") }
+        })
         tokenInput = EditText(this).apply {
             hint = "SDK token (mgst_...)"
             textSize = 13f
             inputType = android.text.InputType.TYPE_CLASS_TEXT or
                 android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
         }
-        root.addView(tokenInput)
-        val saveToken = Button(this).apply {
+        detail.addView(tokenInput)
+        detail.addView(Button(this).apply {
             text = "SDKトークンを保存"
             setOnClickListener {
                 val value = tokenInput.text.toString().trim()
@@ -218,16 +256,51 @@ class MainActivity : Activity() {
                     tokenInput.text.clear()
                 }
             }
-        }
-        root.addView(saveToken)
-        val scroll = ScrollView(this)
-        scroll.addView(logView)
-        root.addView(
-            scroll,
+        })
+        logView = TextView(this).apply { textSize = 12f }
+        val logScroll = ScrollView(this)
+        logScroll.addView(logView)
+        detail.addView(
+            logScroll,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
             )
         )
+
+        val main = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        main.addView(title)
+        main.addView(statusView)
+        main.addView(wifiStateView)
+        main.addView(batteryStateView)
+        main.addView(confirmButton)
+        main.addView(replyLabel)
+        main.addView(
+            replyScroll,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
+            )
+        )
+        root.addView(
+            main,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
+            )
+        )
+        root.addView(
+            detail,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
+            )
+        )
+        root.addView(Button(this).apply {
+            text = "詳細"
+            setOnClickListener {
+                val showDetail = detail.visibility != View.VISIBLE
+                detail.visibility = if (showDetail) View.VISIBLE else View.GONE
+                main.visibility = if (showDetail) View.GONE else View.VISIBLE
+                text = if (showDetail) "戻る" else "詳細"
+            }
+        })
         setContentView(root)
         statusView.text = "starting"
         refreshBatteryState()
@@ -236,11 +309,15 @@ class MainActivity : Activity() {
     private fun refreshBatteryState() {
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         val exempt = pm.isIgnoringBatteryOptimizations(packageName)
-        batteryStateView.text = if (exempt) {
-            "電池最適化: 除外済み"
-        } else {
-            "電池最適化: 未除外（画面オフで止まる可能性）"
-        }
+        val sticky = registerReceiver(
+            null, android.content.IntentFilter(Intent.ACTION_BATTERY_CHANGED)
+        )
+        val level = sticky?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+        val scale = sticky?.getIntExtra(BatteryManager.EXTRA_SCALE, -1) ?: -1
+        val pct = if (level >= 0 && scale > 0) level * 100 / scale else -1
+        batteryStateView.text =
+            "電池: ${if (pct >= 0) "$pct%" else "?"} / " +
+                if (exempt) "最適化除外済み" else "最適化未除外"
     }
 
     companion object {

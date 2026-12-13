@@ -1,0 +1,372 @@
+package jp.poi.atomgadget
+
+import java.util.Base64
+import kotlin.system.exitProcess
+
+/**
+ * W3 JVM tests: WAV wrapping, voice-memo payload shape
+ * (link_client.py send_voice), and ChatTurnTracker reply routing
+ * (muse_turn.py / service.py _ReplyReader, simplified).
+ */
+private var checks = 0
+private var failures = 0
+
+private fun check(name: String, cond: Boolean) {
+    checks++
+    if (!cond) {
+        failures++
+        println("FAIL: $name")
+    }
+}
+
+private fun wavTests() {
+    val pcm = ByteArray(32000) { (it % 251).toByte() } // 1 s
+    val wav = VoiceMemo.wrapWav(pcm)
+    check("wav size", wav.size == 44 + 32000)
+    check("wav RIFF", String(wav, 0, 4, Charsets.US_ASCII) == "RIFF")
+    check("wav WAVE", String(wav, 8, 4, Charsets.US_ASCII) == "WAVE")
+    fun u32(off: Int) = (wav[off].toInt() and 0xff) or
+        ((wav[off + 1].toInt() and 0xff) shl 8) or
+        ((wav[off + 2].toInt() and 0xff) shl 16) or
+        ((wav[off + 3].toInt() and 0xff) shl 24)
+    fun u16(off: Int) = (wav[off].toInt() and 0xff) or ((wav[off + 1].toInt() and 0xff) shl 8)
+    check("wav riff size", u32(4) == 36 + 32000)
+    check("wav fmt pcm mono", u16(20) == 1 && u16(22) == 1)
+    check("wav rate", u32(24) == 16000 && u32(28) == 32000)
+    check("wav block/bits", u16(32) == 2 && u16(34) == 16)
+    check("wav data tag/size",
+        String(wav, 36, 4, Charsets.US_ASCII) == "data" && u32(40) == 32000)
+    check("wav payload", wav.copyOfRange(44, wav.size).contentEquals(pcm))
+    // Odd trailing byte dropped; 60 s cap stays under 2 MiB.
+    check("wav odd byte", VoiceMemo.wrapWav(ByteArray(101)).size == 44 + 100)
+    val maxPcm = (VoiceMemo.MAX_RECORD_MS / 1000).toInt() * 16000 * 2
+    check("wav cap under limit", 44 + maxPcm <= VoiceMemo.MAX_WAV_BYTES)
+}
+
+private fun payloadTests() {
+    val wav = VoiceMemo.wrapWav(ByteArray(3200))
+    val json = VoiceMemo.payloadJson("gadget-6a7e12", wav)
+    val body = MiniJson.parseObject(json)
+    check("payload message empty", body["message"] == "")
+    check("payload device_id", body["device_id"] == "gadget-6a7e12")
+    check("payload modality text", body["output_modality"] == "text")
+    check("payload device wearable", body["device"] == "mcu-wearable")
+    check("payload no session_id", !body.containsKey("session_id"))
+    val items = body["items"] as List<*>
+    check("payload one item", items.size == 1)
+    val item = items[0] as Map<*, *>
+    check("payload item shape",
+        item["type"] == "file" && item["mime_type"] == "audio/wav" &&
+            item["filename"] == "voice_note.wav")
+    val decoded = Base64.getDecoder().decode(item["data_base64"] as String)
+    check("payload base64 roundtrip", decoded.contentEquals(wav))
+    var refused = false
+    try {
+        VoiceMemo.payloadJson("gadget-x", ByteArray(VoiceMemo.MAX_WAV_BYTES + 1))
+    } catch (e: IllegalArgumentException) {
+        refused = true
+    }
+    check("payload oversize refused", refused)
+}
+
+private fun event(
+    name: String, payload: Map<String, Any?>, seq: Long? = null
+): Map<String, Any?> {
+    val e = linkedMapOf<String, Any?>(
+        "type" to "event", "event" to name, "payload" to payload
+    )
+    if (seq != null) e["seq"] = seq.toDouble()
+    return e
+}
+
+private fun trackerTests() {
+    var now = 1_000_000L
+    val t = ChatTurnTracker { now }
+
+    // Out of turn: unmarked ignored, [to_atom] presented once.
+    val unmarked = event(
+        "message.assistant",
+        mapOf("message_id" to "a1", "display_text" to "hello"), seq = 1
+    )
+    check("idle unmarked ignored", t.feed(unmarked) == null)
+    val marked = event(
+        "message.assistant",
+        mapOf("message_id" to "a2", "display_text" to "[to_atom] wake up"), seq = 2
+    )
+    check("idle marked presented", t.feed(marked) == "wake up")
+    check("idle marked dedup by seq", t.feed(marked) == null)
+
+    // Turn: events held before ack, routed after.
+    t.beginTurn()
+    t.feed(event("message.user", mapOf("message_id" to "u1"), seq = 3))
+    t.feed(event(
+        "delta.text_append",
+        mapOf("message_id" to "r1", "parent_message_id" to "u1", "text" to "こん"),
+        seq = 4
+    ))
+    check("pre-ack not complete", !t.complete())
+    val ack = mapOf<String, Any?>(
+        "result" to mapOf(
+            "message_id" to "u1", "session_id" to "chat-1"
+        )
+    )
+    check("ack binds", t.acknowledge(ack))
+    t.feed(event(
+        "delta.text_append",
+        mapOf("message_id" to "r1", "parent_message_id" to "u1", "text" to "にちは"),
+        seq = 5
+    ))
+    check("streaming not complete", !t.complete())
+    t.feed(event(
+        "delta.message_done",
+        mapOf("message_id" to "r1", "parent_message_id" to "u1",
+            "display_text" to "こんにちは！"),
+        seq = 6
+    ))
+    check("done but not quiet yet", !t.complete())
+    now += 3_000
+    check("quiet completes", t.complete())
+    check("reply text final", t.replyText() == "こんにちは！")
+    t.endTurn()
+
+    // Foreign parent before our note / other chat never join.
+    // (Inside the open window the window itself binds the reply;
+    // see the 0.9.1 device-sequence test below.)
+    t.beginTurn()
+    t.acknowledge(mapOf("result" to mapOf(
+        "message_id" to "u2", "session_id" to "chat-1")))
+    t.feed(event(
+        "message.assistant",
+        mapOf("message_id" to "x1", "parent_message_id" to "someone-else",
+            "display_text" to "foreign"),
+        seq = 7
+    ))
+    check("foreign before note dropped",
+        t.lastDecision == "dropped:window-closed(foreign-parent)" &&
+            t.replyText() == "")
+    t.feed(event("message.user", mapOf("message_id" to "u2"), seq = 8))
+    t.feed(event(
+        "message.assistant",
+        mapOf("message_id" to "x2", "session_id" to "other-chat",
+            "display_text" to "elsewhere"),
+        seq = 9
+    ))
+    t.feed(event(
+        "task.status",
+        mapOf("status" to "completed", "parent_message_id" to "u2"),
+        seq = 10
+    ))
+    check("foreign excluded, task completes", t.complete() && t.replyText() == "")
+    t.endTurn()
+
+    // message.user of another message closes the answer window;
+    // parent-linked replies still count (service.py _route).
+    t.beginTurn()
+    t.acknowledge(mapOf("message_id" to "u3"))
+    t.feed(event("message.user", mapOf("message_id" to "u3"), seq = 11))
+    t.feed(event("message.user", mapOf("message_id" to "u-other"), seq = 12))
+    t.feed(event(
+        "message.assistant",
+        mapOf("message_id" to "r3", "display_text" to "parentless late"),
+        seq = 13
+    ))
+    t.feed(event(
+        "message.assistant",
+        mapOf("message_id" to "r4", "reply_to_message_id" to "u3",
+            "display_text" to "linked reply"),
+        seq = 14
+    ))
+    now += 3_000
+    check("window routing", t.complete() && t.replyText() == "linked reply")
+    t.endTurn()
+
+    // Busy blocks completion until idle.
+    t.beginTurn()
+    t.acknowledge(mapOf("result" to mapOf("message_id" to "u4")))
+    t.feed(event("message.user", mapOf("message_id" to "u4"), seq = 15))
+    t.feed(event(
+        "agent.status",
+        mapOf("activity_code" to "thinking", "parent_message_id" to "u4"),
+        seq = 16
+    ))
+    t.feed(event(
+        "message.assistant",
+        mapOf("message_id" to "r5", "parent_message_id" to "u4",
+            "display_text" to "answer"),
+        seq = 17
+    ))
+    now += 10_000
+    check("busy blocks complete", !t.complete())
+    t.feed(event(
+        "agent.status",
+        mapOf("activity_code" to "idle", "parent_message_id" to "u4"),
+        seq = 18
+    ))
+    now += 3_000 // quiet after the idle status (complete() rule)
+    check("idle completes", t.complete() && t.replyText() == "answer")
+    t.endTurn()
+
+    // Control characters stripped from reply text.
+    check("strip controls", stripControls("a\u0007b\tc\nd") == "ab\tc\nd")
+
+    // 0.9.0 regression: empty turn must not end on quiet alone;
+    // a late reply (generated after >3 s) is still captured.
+    t.beginTurn()
+    t.acknowledge(mapOf("result" to mapOf(
+        "message_id" to "u5", "session_id" to "chat-1")))
+    t.feed(event("message.user", mapOf("message_id" to "u5"), seq = 19))
+    check("window open decision",
+        t.lastDecision == "message.user:match(window-open)")
+    now += 10_000
+    check("empty quiet completes (reference)", t.complete())
+    check("empty turn not presentation-ready", !t.presentationReady())
+    check("empty turn not settled", !t.settled())
+    check("empty turn not timed out", !t.timedOut())
+    t.feed(event(
+        "message.assistant",
+        mapOf("message_id" to "r6", "display_text" to "late answer"),
+        seq = 20
+    ))
+    check("late parentless reply routed",
+        t.lastDecision == "routed:message.assistant(after-note)")
+    now += 3_000
+    check("late reply presentation-ready",
+        t.presentationReady() && t.replyText() == "late answer")
+    t.endTurn()
+
+    // Blank answer ends only on settled(): terminal task + quiet.
+    t.beginTurn()
+    t.acknowledge(mapOf("result" to mapOf("message_id" to "u6")))
+    t.feed(event("message.user", mapOf("message_id" to "u6"), seq = 21))
+    t.feed(event(
+        "task.status",
+        mapOf("status" to "completed", "parent_message_id" to "u6"),
+        seq = 22
+    ))
+    check("settled needs grace", !t.settled() && !t.presentationReady())
+    now += 3_000
+    check("blank settled presents", t.settled() && t.presentationReady() &&
+        t.replyText() == "")
+    t.endTurn()
+
+    // Bounded wait: no events at all -> timeout, not quiet-discard.
+    t.beginTurn()
+    t.acknowledge(mapOf("result" to mapOf("message_id" to "u7")))
+    now += 119_000
+    check("before deadline held", !t.timedOut() && !t.presentationReady())
+    now += 1_000
+    check("deadline times out", t.timedOut())
+    t.endTurn()
+
+    // Diagnostics: dropped events name their reason.
+    t.beginTurn()
+    t.acknowledge(mapOf("result" to mapOf(
+        "message_id" to "u8", "session_id" to "chat-1")))
+    t.feed(event(
+        "message.assistant",
+        mapOf("message_id" to "r7", "session_id" to "other",
+            "display_text" to "elsewhere"),
+        seq = 23
+    ))
+    check("decision other-session", t.lastDecision == "dropped:other-session")
+    t.feed(event(
+        "message.assistant",
+        mapOf("message_id" to "r8", "display_text" to "parentless"),
+        seq = 24
+    ))
+    check("decision window-closed parentless",
+        t.lastDecision == "dropped:window-closed(parentless)")
+    check("debug state shape", t.debugState().contains("afterNote=false"))
+    t.endTurn()
+
+    // 0.9.1 device sequence (2026-12-13 18:48): message_start
+    // carries reply_to_message_id="" (parentLen=0) plus
+    // parent_agent_id, no parent_message_id; appends name the
+    // reply itself in parent_message_id; message_done carries a
+    // transcript. Empty parent must register, not foreign-drop.
+    t.beginTurn()
+    t.acknowledge(mapOf("result" to mapOf(
+        "message_id" to "u9", "reply_to_message_id" to "u9",
+        "session_id" to "chat-1")))
+    t.feed(event("message.user",
+        mapOf("message_id" to "u9", "session_id" to "chat-1"), seq = 25))
+    t.feed(event("agent.status",
+        mapOf("activity_code" to "thinking", "session_id" to "chat-1"),
+        seq = 26))
+    t.feed(event("delta.message_start", mapOf(
+        "message_id" to "r9", "reply_to_message_id" to "",
+        "parent_agent_id" to "agent-1", "agent_id" to "agent-1",
+        "session_id" to "chat-1", "is_thread" to false), seq = 27))
+    check("empty-parent message_start registers",
+        t.lastDecision == "routed:delta.message_start(after-note)" &&
+            t.debugState().contains("replies=1"))
+    t.feed(event("delta.text_append", mapOf(
+        "message_id" to "r9", "parent_message_id" to "r9",
+        "reply_to_message_id" to "", "session_id" to "chat-1",
+        "text" to "答え"), seq = 28))
+    t.feed(event("delta.text_append", mapOf(
+        "message_id" to "r9", "parent_message_id" to "r9",
+        "reply_to_message_id" to "", "session_id" to "chat-1",
+        "text" to "です"), seq = 29))
+    check("appends accumulate", t.replyText() == "答えです")
+    t.feed(event("delta.message_done", mapOf(
+        "message_id" to "r9", "status" to "completed",
+        "session_id" to "chat-1",
+        "transcript" to mapOf("messages" to listOf(mapOf(
+            "id" to "r9", "role" to "assistant",
+            "content" to listOf(mapOf(
+                "type" to "text", "text" to "答えです。")))))), seq = 30))
+    t.feed(event("task.status",
+        mapOf("status" to "completed", "session_id" to "chat-1"), seq = 31))
+    t.feed(event("agent.status",
+        mapOf("activity_code" to "idle", "session_id" to "chat-1"), seq = 32))
+    now += 3_000
+    check("device sequence presentation-ready",
+        t.presentationReady() && t.replyText() == "答えです。")
+    t.endTurn()
+
+    // Belt and braces: no message_start at all — appends and a
+    // transcript-only message_done auto-register inside the window.
+    t.beginTurn()
+    t.acknowledge(mapOf("result" to mapOf(
+        "message_id" to "u10", "session_id" to "chat-1")))
+    t.feed(event("message.user",
+        mapOf("message_id" to "u10", "session_id" to "chat-1"), seq = 33))
+    t.feed(event("delta.text_append", mapOf(
+        "message_id" to "r10", "parent_message_id" to "r10",
+        "reply_to_message_id" to "", "session_id" to "chat-1",
+        "text" to "途中"), seq = 34))
+    check("append auto-registers",
+        t.lastDecision.endsWith("+auto-register") && t.replyText() == "途中")
+    t.feed(event("delta.message_done", mapOf(
+        "message_id" to "r11", "status" to "completed",
+        "session_id" to "chat-1",
+        "transcript" to mapOf("messages" to listOf(mapOf(
+            "id" to "other-id", "role" to "assistant",
+            "content" to listOf(mapOf(
+                "type" to "text", "text" to "最終テキスト")))))), seq = 35))
+    check("message_done auto-registers with transcript",
+        t.lastDecision.endsWith("+auto-register") &&
+            t.replyText().contains("最終テキスト"))
+    t.feed(event("delta.message_done", mapOf(
+        "message_id" to "r10", "status" to "completed",
+        "session_id" to "chat-1", "display_text" to "途中です"), seq = 36))
+    t.feed(event("task.status",
+        mapOf("status" to "completed", "session_id" to "chat-1"), seq = 37))
+    now += 3_000
+    check("auto-registered turn presentation-ready", t.presentationReady())
+    t.endTurn()
+
+    // Ack without ids refuses to bind.
+    t.beginTurn()
+    check("ack without id refused", !t.acknowledge(mapOf("result" to emptyMap<String, Any?>())))
+    t.endTurn()
+}
+
+fun main() {
+    wavTests()
+    payloadTests()
+    trackerTests()
+    println("checks=$checks failures=$failures")
+    if (failures > 0) exitProcess(1)
+}

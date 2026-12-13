@@ -1,0 +1,499 @@
+package jp.poi.atomgadget
+
+import java.io.ByteArrayOutputStream
+import java.util.Base64
+
+/**
+ * Phase 2 W3 voice-memo chat, pure-JVM parts: WAV wrapping, the
+ * /chat/stream voice-note payload, and reply-turn tracking over the
+ * /chat/subscribe event stream. No Android imports, so
+ * test-voice.sh covers this on the JVM.
+ *
+ * Shapes follow the SDK Linux reference (link_client.py send_voice /
+ * subscribe_chat, muse_turn.py MuseTurn + service.py _ReplyReader),
+ * simplified for a gadget that posts to the main chat and presents
+ * one reply per PTT turn:
+ *  - the subscription opens before the message goes;
+ *  - events before the send acknowledgement are held, then routed;
+ *  - a reply counts when it follows our message's own message.user
+ *    event or names our message (or a taken reply) as its parent;
+ *    parent fields follow the reference's Python `or` semantics —
+ *    an empty reply_to_message_id is no parent, not a foreign one
+ *    (0.9.1 device log: message_start carried reply_to_message_id=""
+ *    and the reply was ignored as foreign-parent; text deltas name
+ *    the reply itself in parent_message_id). Inside the open window
+ *    an unregistered reply auto-registers on message_start /
+ *    text_append / message_done;
+ *  - the turn is complete when every taken reply is done and Muse
+ *    is idle/finished or quiet for REPLY_QUIET_MS (muse_turn.py
+ *    complete()), but a turn with no reply text yet is NOT discarded
+ *    on complete() alone: service.py send_and_wait returns blank
+ *    only on settled() (terminal task + grace) or its deadline.
+ *    0.9.0 discarded empty turns after 3 s quiet, before the reply
+ *    was generated; presentationReady()/timedOut() mirror the
+ *    reference wait.
+ * Outside a turn, nothing is presented unless the text carries the
+ * [to_atom] marker (the StopWatch fork's [to_stopwatch] rule,
+ * 24-REF-MUSESTOPWATCH.md).
+ */
+object VoiceMemo {
+    /** link_client.py MAX_VOICE_BYTES. */
+    const val MAX_WAV_BYTES = 2 * 1024 * 1024
+
+    /** 16 kHz mono PCM16: 60 s is 1.92 MB, inside the 2 MiB cap. */
+    const val MAX_RECORD_MS = 60_000L
+
+    /**
+     * Canonical 44-byte RIFF/WAVE header + PCM16 LE samples, as the
+     * ESP32 voice note (16 kHz mono; esp32/main/voice.h). [pcm] is
+     * little-endian PCM16; an odd trailing byte is dropped.
+     */
+    fun wrapWav(pcm: ByteArray, sampleRateHz: Int = 16000): ByteArray {
+        val dataSize = pcm.size - (pcm.size % 2)
+        val out = ByteArrayOutputStream(44 + dataSize)
+        fun ascii(s: String) = out.write(s.toByteArray(Charsets.US_ASCII))
+        fun u32(v: Int) {
+            out.write(v and 0xff); out.write((v ushr 8) and 0xff)
+            out.write((v ushr 16) and 0xff); out.write((v ushr 24) and 0xff)
+        }
+        fun u16(v: Int) {
+            out.write(v and 0xff); out.write((v ushr 8) and 0xff)
+        }
+        ascii("RIFF"); u32(36 + dataSize); ascii("WAVE")
+        ascii("fmt "); u32(16); u16(1) // PCM
+        u16(1) // mono
+        u32(sampleRateHz)
+        u32(sampleRateHz * 2) // byte rate
+        u16(2) // block align
+        u16(16) // bits per sample
+        ascii("data"); u32(dataSize)
+        out.write(pcm, 0, dataSize)
+        return out.toByteArray()
+    }
+
+    /**
+     * POST /chat/stream body for a voice note (link_client.py
+     * send_voice): items carry the file; no session_id, so the memo
+     * lands in the main chat like the BLE PTT transcription did.
+     * output_modality "text" is explicit (iOS finding: accepted,
+     * text reply returns; server TTS is not relied on — the Atom
+     * speaks with Android TTS). device "mcu-wearable" asks for short
+     * plain sentences (link_client.py send_chat docstring).
+     */
+    fun payloadJson(nodeId: String, wav: ByteArray): String {
+        require(wav.isNotEmpty() && wav.size <= MAX_WAV_BYTES) {
+            "voice note must contain at most 2 MiB of WAV audio"
+        }
+        val body = linkedMapOf<String, Any?>(
+            "message" to "",
+            "device_id" to nodeId,
+            "output_modality" to "text",
+            "device" to "mcu-wearable",
+            "items" to listOf(
+                linkedMapOf<String, Any?>(
+                    "type" to "file",
+                    "mime_type" to "audio/wav",
+                    "filename" to "voice_note.wav",
+                    "data_base64" to Base64.getEncoder().encodeToString(wav)
+                )
+            )
+        )
+        return MiniJson.stringify(body)
+    }
+}
+
+/** muse_turn.py _strip_controls: C0/C1 except tab/newline, lone surrogates. */
+internal fun stripControls(text: String): String {
+    val sb = StringBuilder(text.length)
+    for (c in text) {
+        val code = c.code
+        val drop = (code < 0x20 && c != '\t' && c != '\n') ||
+            code in 0x7f..0x9f || code in 0xd800..0xdfff
+        if (!drop) sb.append(c)
+    }
+    return sb.toString()
+}
+
+/**
+ * One PTT turn's reply tracking. Feed every /chat/subscribe event;
+ * call [acknowledge] with the /chat/stream response once it lands.
+ * [complete] + [replyText] decide presentation. Thread-confined by
+ * the caller (WifiSession synchronizes).
+ */
+class ChatTurnTracker(private val nowMs: () -> Long = { System.currentTimeMillis() }) {
+
+    private class Reply(var text: String = "", var done: Boolean = false)
+
+    private var active = false
+    private var acknowledged = false
+    private var userIds: Set<String> = emptySet()
+    private var sessionId: String? = null
+    private var afterNote = false
+    private var busy = false
+    private var taskFinished = false
+    private var lastActivityMs = 0L
+    private val replies = LinkedHashMap<String, Reply>()
+    private val ignored = LinkedHashSet<String>()
+    private val held = mutableListOf<Map<String, Any?>>()
+    private var lastSeq = 0L
+    private var lastRowSeq = 0L
+    private var turnStartMs = 0L
+
+    /** Why the last fed event was routed/dropped (diagnostics). */
+    var lastDecision: String = "none"
+        private set
+
+    /** Message ids presented via the [to_atom] rule, for dedup. */
+    private val presentedMarked = LinkedHashSet<String>()
+
+    val isActive: Boolean get() = active
+
+    fun beginTurn() {
+        active = true
+        acknowledged = false
+        userIds = emptySet()
+        sessionId = null
+        afterNote = false
+        busy = false
+        taskFinished = false
+        lastActivityMs = nowMs()
+        turnStartMs = lastActivityMs
+        lastDecision = "begin"
+        replies.clear()
+        ignored.clear()
+        held.clear()
+        // The reference builds a fresh reader per request
+        // (service.py send_and_wait), so seq dedup restarts per turn.
+        lastSeq = 0
+        lastRowSeq = 0
+    }
+
+    fun endTurn() {
+        active = false
+        held.clear()
+    }
+
+    /**
+     * Bind the turn to the acknowledged user message
+     * (muse_turn.py _acknowledged_message_ids: result.message_id /
+     * reply_to_message_id). Returns false when the ack carries no
+     * usable id — the caller then presents nothing for this turn.
+     */
+    fun acknowledge(response: Map<String, Any?>): Boolean {
+        @Suppress("UNCHECKED_CAST")
+        val result = (response["result"] as? Map<String, Any?>) ?: response
+        val ids = listOf("message_id", "reply_to_message_id")
+            .mapNotNull { result[it] as? String }
+            .filter { it.isNotEmpty() }
+            .toSet()
+        if (ids.isEmpty()) return false
+        userIds = ids
+        (result["session_id"] as? String)?.takeIf { it.isNotEmpty() }
+            ?.let { sessionId = it }
+        acknowledged = true
+        lastActivityMs = nowMs()
+        val pending = held.toList()
+        held.clear()
+        for (event in pending) route(event)
+        return true
+    }
+
+    /**
+     * Feed one subscribe event. Returns text to present immediately
+     * only for the out-of-turn [to_atom] rule; in-turn replies are
+     * presented by the caller once [complete] holds.
+     */
+    fun feed(event: Map<String, Any?>): String? {
+        if (event["type"] != "event") {
+            lastDecision = "dropped:not-event"
+            return null
+        }
+        // Seq dedup (service.py _ReplyReader.take): message rows are
+        // numbered apart from live status/delta events.
+        val seq = (event["seq"] as? Number)?.toLong()
+        if (seq != null) {
+            val name = event["event"] as? String
+            if (name == "message.user" || name == "message.assistant") {
+                if (seq <= lastRowSeq) {
+                    lastDecision = "dropped:seq-dup-row"
+                    return null
+                }
+                lastRowSeq = seq
+            } else {
+                if (seq <= lastSeq) {
+                    lastDecision = "dropped:seq-dup"
+                    return null
+                }
+                lastSeq = seq
+            }
+        }
+        if (!active) {
+            val marked = markedText(event)
+            lastDecision = if (marked != null) "idle:marked" else "idle:ignored"
+            return marked
+        }
+        if (!acknowledged) {
+            if (held.size < MAX_HELD_EVENTS) held.add(event)
+            lastDecision = "held:pre-ack"
+            return null
+        }
+        route(event)
+        return null
+    }
+
+    private fun route(event: Map<String, Any?>) {
+        @Suppress("UNCHECKED_CAST")
+        val payload = event["payload"] as? Map<String, Any?> ?: run {
+            lastDecision = "dropped:no-payload"
+            return
+        }
+        val chat = ((payload["session_id"] as? String)
+            ?: (event["session_id"] as? String))?.takeIf { it.isNotEmpty() }
+        if (chat != null && sessionId != null && chat != sessionId) {
+            lastDecision = "dropped:other-session"
+            return
+        }
+        val name = event["event"] as? String ?: run {
+            lastDecision = "dropped:no-event-name"
+            return
+        }
+        val messageId = listOf(
+            payload["message_id"], event["message_id"], payload["id"]
+        ).firstNotNullOfOrNull { (it as? String)?.takeIf { s -> s.isNotEmpty() } }
+        if (name == "message.user") {
+            afterNote = messageId != null && messageId in userIds
+            lastDecision = if (afterNote) {
+                "message.user:match(window-open)"
+            } else {
+                "message.user:mismatch(window-closed)"
+            }
+            return
+        }
+        // Reference: payload.get("reply_to_message_id") or
+        // payload.get("parent_message_id") — empty string is falsy
+        // there, so it must not mask parent_message_id or count as
+        // a foreign parent here. parent_agent_id is agent lineage,
+        // not a message parent; neither side reads it.
+        val parent = listOf("reply_to_message_id", "parent_message_id")
+            .firstNotNullOfOrNull {
+                (payload[it] as? String)?.takeIf { s -> s.isNotEmpty() }
+            }
+        if (!(afterNote || parent in userIds ||
+                (messageId != null && messageId in replies) ||
+                (parent != null && parent in replies))
+        ) {
+            lastDecision = "dropped:window-closed" +
+                if (parent == null) "(parentless)" else "(foreign-parent)"
+            return
+        }
+        lastDecision = "routed:$name" + when {
+            afterNote -> "(after-note)"
+            parent in userIds -> "(parent=user)"
+            parent != null && parent in replies -> "(parent=reply)"
+            else -> "(known-reply)"
+        }
+        when (name) {
+            "agent.status", "task.status" -> onStatus(name, payload, parent)
+            "delta.message_start", "delta.text_append",
+            "delta.message_done", "message.assistant" ->
+                if (messageId != null) onMessage(name, payload, messageId, parent)
+                else lastDecision = "dropped:no-message-id"
+            else -> lastDecision = "routed:unhandled:$name"
+        }
+    }
+
+    private fun onStatus(name: String, payload: Map<String, Any?>, parent: String?) {
+        val activity = payload["activity_code"] as? String
+        val status = payload["status"] as? String
+        val messageId = payload["message_id"] as? String
+        val parentLinked = parent in userIds || (parent != null && parent in replies)
+        // Shared-chat guard (muse_turn.py _status): an explicit
+        // foreign parent must not move completion.
+        if (parent != null && !parentLinked &&
+            !(messageId != null && messageId in replies)
+        ) {
+            lastDecision = "dropped:status-foreign-parent"
+            return
+        }
+        val terminal = status != null && status in TERMINAL_TASK_STATUSES
+        if (name == "task.status" && status != null) taskFinished = terminal
+        if (activity != null) {
+            busy = activity !in setOf("", "online", "idle") &&
+                activity !in TERMINAL_TASK_STATUSES
+        } else if (status != null) {
+            busy = status !in setOf("", "idle") && !terminal
+        }
+        lastActivityMs = nowMs()
+    }
+
+    private fun onMessage(
+        name: String, payload: Map<String, Any?>, messageId: String, parent: String?
+    ) {
+        if (payload["role"] == "user") return
+        val existing = replies[messageId]
+        if (existing == null) {
+            // Registration: linked parent (ours, a taken reply, or
+            // the reply itself — main-chat text deltas name
+            // themselves), no parent, or simply inside the open
+            // window after our note. The window is the binding;
+            // foreign exclusion is events before the note and
+            // other sessions, both filtered in route(). An id
+            // ignored earlier in the turn auto-registers here too,
+            // so a missed/ignored message_start cannot lose the
+            // appends or the message_done transcript.
+            val linked = parent == null || parent == messageId ||
+                parent in userIds || parent in replies
+            if (!linked && !afterNote) {
+                ignore(messageId)
+                lastDecision = "dropped:message-foreign-parent"
+                return
+            }
+            if (messageId in ignored && !afterNote) return
+            if (replies.size >= MAX_MESSAGES) return
+            ignored.remove(messageId)
+            if (name == "delta.text_append" || name == "delta.message_done") {
+                lastDecision += "+auto-register"
+            }
+        }
+        val reply = existing ?: Reply().also { replies[messageId] = it }
+        when (name) {
+            "delta.text_append" -> {
+                val delta = payload["text"] as? String
+                if (!delta.isNullOrEmpty() && !reply.done) {
+                    reply.text = stripControls(reply.text + delta)
+                }
+            }
+            "delta.message_done", "message.assistant" -> {
+                val completed = completedText(payload, messageId)
+                if (completed != null) reply.text = stripControls(completed)
+                if (name == "delta.message_done" ||
+                    payload["display_text_ready"] != false
+                ) reply.done = true
+            }
+        }
+        if (reply.text.length > MAX_TEXT_CHARS) {
+            reply.text = reply.text.substring(0, MAX_TEXT_CHARS)
+        }
+        lastActivityMs = nowMs()
+    }
+
+    /** muse_turn.py _update_reply completion-text precedence. */
+    private fun completedText(payload: Map<String, Any?>, messageId: String): String? {
+        (payload["display_text"] as? String)?.let { return it }
+        val transcript = payload["transcript"]
+        if (transcript is String) return transcript
+        val fromTranscript = transcriptText(transcript, messageId)
+        if (fromTranscript.isNotEmpty()) return fromTranscript
+        return payload["content"] as? String
+    }
+
+    /** muse_turn.py transcript_text: assistant text items only. */
+    private fun transcriptText(value: Any?, messageId: String): String {
+        val map = value as? Map<*, *> ?: return ""
+        val messages = map["messages"] as? List<*> ?: return ""
+        val allAssistants = messages.filterIsInstance<Map<*, *>>()
+            .filter { it["role"] == "assistant" }
+        // Id match preferred (reference); a message_done routed
+        // into this turn whose transcript ids differ still carries
+        // the final text, so fall back to its last assistant entry
+        // rather than presenting nothing.
+        val assistants = allAssistants.filter { it["id"] == messageId }
+            .ifEmpty { allAssistants }
+        if (assistants.isEmpty()) return ""
+        val content = assistants.last()["content"] as? List<*> ?: return ""
+        return content.filterIsInstance<Map<*, *>>()
+            .filter { it["type"] == "text" }
+            .mapNotNull { it["text"] as? String }
+            .joinToString("\n")
+    }
+
+    private fun ignore(messageId: String) {
+        ignored.remove(messageId)
+        ignored.add(messageId)
+        while (ignored.size > MAX_IGNORED) ignored.remove(ignored.first())
+    }
+
+    /** muse_turn.py complete(): done replies + idle/finished/quiet. */
+    fun complete(): Boolean {
+        if (!active || !acknowledged || busy) return false
+        if (!replies.values.all { it.done }) return false
+        return taskFinished || nowMs() - lastActivityMs >= REPLY_QUIET_MS
+    }
+
+    /**
+     * muse_turn.py settled(): terminal task, every reply done, and
+     * the grace period passed (EMPTY_REPLY_GRACE_S with replies,
+     * REPLY_QUIET_MS without). Only then may a blank turn end.
+     */
+    fun settled(): Boolean {
+        if (!active || !acknowledged || taskFinished.not() || busy) return false
+        if (!replies.values.all { it.done }) return false
+        val grace = if (replies.isEmpty()) REPLY_QUIET_MS else EMPTY_GRACE_MS
+        return nowMs() - lastActivityMs >= grace
+    }
+
+    /**
+     * service.py send_and_wait's return condition: settled(), or
+     * complete() with reply text in hand. An empty turn stays open
+     * for a late reply instead of being discarded on quiet alone.
+     */
+    fun presentationReady(): Boolean =
+        settled() || (replyText().isNotEmpty() && complete())
+
+    /** Bounded wait (send_and_wait deadline): present partial/none. */
+    fun timedOut(): Boolean =
+        active && acknowledged && nowMs() - turnStartMs >= TURN_TIMEOUT_MS
+
+    /** Compact state for diagnostic logs (no ids, no content). */
+    fun debugState(): String =
+        "active=$active ack=$acknowledged afterNote=$afterNote " +
+            "busy=$busy taskFinished=$taskFinished " +
+            "replies=${replies.size} " +
+            "done=${replies.values.count { it.done }} " +
+            "textLen=${replyText().length} held=${held.size}"
+
+    /** Joined reply text (service.py _reply_text), "" when none. */
+    fun replyText(): String =
+        replies.values.map { it.text.trim() }.filter { it.isNotEmpty() }
+            .joinToString("\n\n")
+
+    /**
+     * Out-of-turn presentation: only [to_atom]-marked assistant text
+     * (StopWatch rule). Returns the text with the marker removed,
+     * once per message id.
+     */
+    private fun markedText(event: Map<String, Any?>): String? {
+        val name = event["event"] as? String ?: return null
+        if (name != "message.assistant" && name != "delta.message_done") return null
+        @Suppress("UNCHECKED_CAST")
+        val payload = event["payload"] as? Map<String, Any?> ?: return null
+        if (payload["role"] == "user") return null
+        val messageId = (payload["message_id"] as? String)
+            ?: (event["message_id"] as? String)
+            ?: (payload["id"] as? String)
+            ?: return null
+        if (messageId in presentedMarked) return null
+        val text = completedText(payload, messageId) ?: return null
+        if (!text.contains(TO_ATOM_MARKER)) return null
+        presentedMarked.add(messageId)
+        while (presentedMarked.size > MAX_IGNORED) {
+            presentedMarked.remove(presentedMarked.first())
+        }
+        return stripControls(text.replace(TO_ATOM_MARKER, "")).trim()
+            .takeIf { it.isNotEmpty() }
+    }
+
+    companion object {
+        const val TO_ATOM_MARKER = "[to_atom]"
+        private const val REPLY_QUIET_MS = 3_000L
+        private const val EMPTY_GRACE_MS = 1_000L
+        private const val TURN_TIMEOUT_MS = 120_000L
+        private const val MAX_HELD_EVENTS = 64
+        private const val MAX_MESSAGES = 32
+        private const val MAX_IGNORED = 256
+        private const val MAX_TEXT_CHARS = 64 * 1024
+        private val TERMINAL_TASK_STATUSES = setOf(
+            "completed", "failed", "errored", "cancelled", "canceled"
+        )
+    }
+}

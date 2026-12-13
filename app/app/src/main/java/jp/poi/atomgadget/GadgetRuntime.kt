@@ -27,6 +27,7 @@ import android.media.MediaRecorder
 import android.net.wifi.WifiManager
 import android.os.ParcelUuid
 import android.os.PowerManager
+import android.speech.tts.TextToSpeech
 import android.util.Log
 import com.musegadgets.lc3.Lc3
 import com.musegadgets.lc3.Lc3Encoder
@@ -206,7 +207,7 @@ class GadgetRuntime(private val appContext: Context) {
         private const val CHUNK_MAGIC = 0xFE
         private const val CHUNK_HEADER_BYTES = 3
         private const val MAX_NOTIFY_CHUNK = 160
-        const val VERSION = "0.7.0-w0"
+        const val VERSION = "0.9.2-w3"
         // Linux network.py CURRENT_CONNECTION_LABEL: the dummy
         // wifi_scan entry offered when already online.
         private const val WIFI_CURRENT_CONNECTION_LABEL = "Use current connection"
@@ -310,6 +311,8 @@ class GadgetRuntime(private val appContext: Context) {
         fun onMicState(text: String)
         fun onConfirmEnabled(enabled: Boolean)
         fun onBluetoothOff()
+        fun onWifiState(text: String)
+        fun onReply(text: String)
     }
 
     @Volatile var uiListener: UiListener? = null
@@ -322,6 +325,10 @@ class GadgetRuntime(private val appContext: Context) {
     @Volatile var micStateText: String = ""
         private set
     @Volatile var confirmEnabled: Boolean = false
+        private set
+    @Volatile var wifiStateText: String = "Wi-Fiセッション: 未開始"
+        private set
+    @Volatile var lastReplyText: String = ""
         private set
 
     fun logText(): String = synchronized(logLines) { logLines.joinToString("\n") }
@@ -550,6 +557,13 @@ class GadgetRuntime(private val appContext: Context) {
                 log("lc3 warmUp failed: ${e.message}")
             }
         }
+        // W3 residency: bring the Wi-Fi session up with the service
+        // when already provisioned and on a network; the supervisor
+        // keeps it up from there. Provisioning later also starts it
+        // (handleProvision), as does the manual button.
+        if (isSetUp() && currentWifiSsid() != null) {
+            wifiSession.start("service start")
+        }
         // Permission gating lives in the Activity (it owns the dialogs);
         // by the time the service starts they are granted, and on a
         // START_STICKY restart they persist. Advertising needs no
@@ -564,6 +578,10 @@ class GadgetRuntime(private val appContext: Context) {
             started = false
         }
         stopCapture(flush = false)
+        stopMemoCapture(send = false)
+        wifiSession.stop()
+        try { tts?.shutdown() } catch (e: Exception) { /* ignore */ }
+        tts = null
         try { appContext.unregisterReceiver(pttReceiver) } catch (e: Exception) { /* ignore */ }
         stopAllAdvertising()
         advScheduler.shutdownNow()
@@ -771,6 +789,10 @@ class GadgetRuntime(private val appContext: Context) {
                     log("PTT down broadcast received")
                     if (pairing.awaitingConfirmation) {
                         worker.execute { doConfirm("PTT key") }
+                    } else if (isSetUp() && wifiSession.isUp() && hasMicPermission()) {
+                        // W3 routing: Wi-Fi session up -> voice memo;
+                        // otherwise the BLE LC3 path below, unchanged.
+                        worker.execute { startMemoCapture() }
                     } else if (isSetUp()) {
                         worker.execute {
                             val conn = activeConn
@@ -784,7 +806,9 @@ class GadgetRuntime(private val appContext: Context) {
                 }
                 "android.intent.action.PTT.up" -> {
                     log("PTT up broadcast received")
-                    if (!pairing.awaitingConfirmation && isSetUp()) {
+                    if (memoCapture != null) {
+                        worker.execute { stopMemoCapture(send = true) }
+                    } else if (!pairing.awaitingConfirmation && isSetUp()) {
                         worker.execute { activeConn?.mg?.pttUp() }
                     }
                 }
@@ -928,10 +952,14 @@ class GadgetRuntime(private val appContext: Context) {
             .putInt("audio_codec", value).apply()
     }
 
-    /** The link.register document this Atom sends when a VM session opens. */
-    private fun mgRegisterMessage(): Map<String, Any?> = linkedMapOf(
+    /**
+     * The link.register document this Atom sends when a VM session
+     * opens (BLE session and Wi-Fi Noise session share the vocabulary;
+     * the Wi-Fi side passes a UUID id, as the Linux client does).
+     */
+    private fun mgRegisterMessage(id: String = "reg-1"): Map<String, Any?> = linkedMapOf(
         "type" to "req",
-        "id" to "reg-1",
+        "id" to id,
         "method" to "link.register",
         "params" to linkedMapOf(
             "node_id" to nodeId,
@@ -940,6 +968,7 @@ class GadgetRuntime(private val appContext: Context) {
             "version" to VERSION,
             "device_family" to "gadget",
             "model_id" to "atom",
+            "metadata" to linkedMapOf("model_name" to "Atom"),
             "is_wakeup_supported" to true,
             "commands_v2" to linkedMapOf(
                 "display.card" to linkedMapOf(
@@ -982,6 +1011,254 @@ class GadgetRuntime(private val appContext: Context) {
             "battery" to currentBatteryLevel(), "overall" to "ok"
         )
         else -> null
+    }
+
+    // ------------------------------------------------------------------ Wi-Fi session (W1 0.8.0, W3 0.9.0)
+    //
+    // Noise session to the VM over Wi-Fi: link.register, link.invoke
+    // answers, chat subscribe, and voice-memo turns. The supervisor
+    // keeps it resident with backoff; PTT routes to the voice memo
+    // while it is up and to BLE LC3 otherwise. Tokens refreshed on
+    // this path land in wifi_* prefs keys only — BLE-provisioned
+    // credentials are never overwritten here (reconciliation is W2).
+
+    private val wifiSession = WifiSession(
+        config = {
+            val prefs = pairingPrefs()
+            val access = prefs.getString("wifi_access_token", null)?.takeIf { it.isNotEmpty() }
+                ?: prefs.getString("access_token", null)?.takeIf { it.isNotEmpty() }
+            val refresh = prefs.getString("wifi_refresh_token", null)?.takeIf { it.isNotEmpty() }
+                ?: prefs.getString("refresh_token", null)?.takeIf { it.isNotEmpty() }
+            if (access == null || refresh == null) {
+                null
+            } else {
+                WifiSession.Config(
+                    nodeId = nodeId,
+                    accessToken = access,
+                    refreshToken = refresh,
+                    sdkToken = prefs.getString("sdk_token", null)?.takeIf { it.isNotEmpty() },
+                    apiUrlV2 = prefs.getString("api_url_v2", "") ?: "",
+                    noiseHost = prefs.getString("noise_host", "") ?: "",
+                    preferredVmId = prefs.getString("preferred_vm_id", "") ?: ""
+                )
+            }
+        },
+        registerMessage = { id -> mgRegisterMessage(id) },
+        invokeHandler = { name -> mgInvoke(name) },
+        storeWifiTokens = { access, refresh ->
+            pairingPrefs().edit()
+                .putString("wifi_access_token", access)
+                .putString("wifi_refresh_token", refresh)
+                .apply()
+        },
+        onState = { up, _ ->
+            wifiStateText = if (up) {
+                "Wi-Fiセッション: 接続中（PTTはボイスメモ）"
+            } else {
+                "Wi-Fiセッション: 切断中（PTTはBLE）"
+            }
+            uiListener?.onWifiState(wifiStateText)
+        },
+        onReply = { text -> presentReply(text) },
+        log = { msg -> log(msg) }
+    )
+
+    /** Manual/UI trigger for the Wi-Fi Noise session. */
+    fun startWifiSession(reason: String) {
+        if (currentWifiSsid() == null) {
+            log("wifi-session: not on a Wi-Fi network; start skipped ($reason)")
+            return
+        }
+        wifiSession.start(reason)
+    }
+
+    // ------------------------------------------------- voice memo (W3, 0.9.0)
+    //
+    // PTT while the Wi-Fi session is up records 16 kHz mono PCM16
+    // (the same AudioRecord shape as the BLE LC3 capture), wraps it
+    // as WAV on release, and posts it as a voice note over the Noise
+    // session. The reply comes back on /chat/subscribe and is shown
+    // + spoken (Android TTS; server TTS is not relied on,
+    // 25-REF-IOS-LINUX.md). Recording caps at VoiceMemo.MAX_RECORD_MS
+    // so the WAV stays inside the 2 MiB voice-note limit.
+
+    private inner class MemoSession {
+        val pcm = ByteArrayOutputStream()
+        @Volatile var stopRequested = false
+        var recorder: AudioRecord? = null
+        var thread: Thread? = null
+        val startedMs = System.currentTimeMillis()
+    }
+
+    @Volatile private var memoCapture: MemoSession? = null
+    private var tts: TextToSpeech? = null
+    @Volatile private var ttsReady = false
+
+    private fun startMemoCapture() {
+        if (memoCapture != null) {
+            log("memo: capture already running; ignoring PTT down")
+            return
+        }
+        val session = MemoSession()
+        memoCapture = session
+        fun fail(reason: String) {
+            log("memo: capture not started: $reason")
+            if (memoCapture === session) memoCapture = null
+            try { session.recorder?.release() } catch (e: Exception) { /* ignore */ }
+            session.recorder = null
+        }
+        val minBuf = AudioRecord.getMinBufferSize(
+            CAPTURE_RATE_HZ, AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT
+        )
+        val bufBytes = maxOf(minBuf, CAPTURE_RATE_HZ * 2 / 5) // 200 ms
+        val recorder = try {
+            AudioRecord(
+                MediaRecorder.AudioSource.MIC, CAPTURE_RATE_HZ,
+                AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
+                bufBytes
+            )
+        } catch (e: Exception) {
+            fail("AudioRecord constructor threw: ${e.message}")
+            return
+        }
+        session.recorder = recorder
+        if (recorder.state != AudioRecord.STATE_INITIALIZED) {
+            fail("AudioRecord not initialized (state=${recorder.state})")
+            return
+        }
+        try {
+            recorder.startRecording()
+        } catch (e: Exception) {
+            fail("startRecording threw: ${e.message}")
+            return
+        }
+        if (recorder.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+            fail("not recording after startRecording (state=${recorder.recordingState})")
+            return
+        }
+        acquireWakeLock()
+        session.thread = Thread({ memoCaptureLoop(session) }, "memo-capture")
+            .apply { isDaemon = true; start() }
+        log("memo: recording started (16 kHz mono PCM16, cap ${VoiceMemo.MAX_RECORD_MS / 1000}s)")
+        updateStatus("録音中（Wi-Fiボイスメモ）")
+    }
+
+    private fun memoCaptureLoop(session: MemoSession) {
+        val recorder = session.recorder ?: return
+        val samples = ShortArray(CAPTURE_RATE_HZ / 10) // 100 ms
+        val maxBytes = (VoiceMemo.MAX_RECORD_MS / 1000).toInt() * CAPTURE_RATE_HZ * 2
+        while (!session.stopRequested) {
+            val n = try {
+                recorder.read(samples, 0, samples.size)
+            } catch (e: Exception) {
+                if (!session.stopRequested) log("memo: capture read threw: ${e.message}")
+                break
+            }
+            if (n <= 0) {
+                if (!session.stopRequested) log("memo: capture read error $n; stopping")
+                break
+            }
+            synchronized(session.pcm) {
+                if (session.pcm.size() < maxBytes) {
+                    val le = ByteArray(n * 2)
+                    for (i in 0 until n) {
+                        le[i * 2] = (samples[i].toInt() and 0xff).toByte()
+                        le[i * 2 + 1] = ((samples[i].toInt() ushr 8) and 0xff).toByte()
+                    }
+                    session.pcm.write(le, 0, minOf(le.size, maxBytes - session.pcm.size()))
+                }
+            }
+        }
+    }
+
+    /** PTT up for the memo path: stop, wrap WAV, post. Worker thread. */
+    private fun stopMemoCapture(send: Boolean) {
+        val session = memoCapture ?: return
+        memoCapture = null
+        session.stopRequested = true
+        try { session.recorder?.stop() } catch (e: Exception) { /* ignore */ }
+        session.thread?.join(1000)
+        try { session.recorder?.release() } catch (e: Exception) { /* ignore */ }
+        session.recorder = null
+        val pcm = synchronized(session.pcm) { session.pcm.toByteArray() }
+        val seconds = pcm.size / 2.0 / CAPTURE_RATE_HZ
+        if (!send) {
+            log("memo: recording discarded (${pcm.size}B PCM)")
+            return
+        }
+        if (pcm.size < CAPTURE_RATE_HZ / 2) { // under ~0.25 s: a tap, not speech
+            log("memo: recording too short (${pcm.size}B PCM); not posting")
+            updateStatus("録音が短すぎます")
+            return
+        }
+        val wav = VoiceMemo.wrapWav(pcm, CAPTURE_RATE_HZ)
+        val posted = wifiSession.postVoiceMemo(wav)
+        log(
+            "memo: recorded ${"%.1f".format(seconds)}s, wav=${wav.size}B, " +
+                "posted=$posted (held ${System.currentTimeMillis() - session.startedMs}ms)"
+        )
+        updateStatus(if (posted) "ボイスメモ送信中…" else "Wi-Fiセッション切断で送信不可")
+        if (!posted && !isConnected()) releaseWakeLock()
+    }
+
+    /** Reply presentation: bounded screen text + Android TTS. */
+    private fun presentReply(text: String) {
+        lastReplyText = text
+        uiListener?.onReply(text)
+        updateStatus("返信受信")
+        wakeScreenBriefly()
+        speakReply(text)
+        if (!isConnected()) {
+            // The memo wake lock's job ends with the reply; a live
+            // BLE connection keeps its own hold.
+            advScheduler.schedule({ releaseWakeLock() }, 30, TimeUnit.SECONDS)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun wakeScreenBriefly() {
+        try {
+            val pm = appContext.getSystemService(Context.POWER_SERVICE) as PowerManager
+            pm.newWakeLock(
+                PowerManager.SCREEN_BRIGHT_WAKE_LOCK or
+                    PowerManager.ACQUIRE_CAUSES_WAKEUP,
+                "AtomGadget:reply"
+            ).acquire(10_000)
+        } catch (e: Exception) {
+            log("memo: screen wake failed: ${e.message}")
+        }
+    }
+
+    private fun speakReply(text: String) {
+        val spoken = text.take(500)
+        val engine = tts
+        if (engine != null && ttsReady) {
+            val r = engine.speak(spoken, TextToSpeech.QUEUE_FLUSH, null, "atom-reply")
+            log("memo: TTS speak queued (len=${spoken.length}, result=$r)")
+            return
+        }
+        if (engine != null) {
+            log("memo: TTS still initializing; reply shown only (len=${text.length})")
+            return
+        }
+        // First reply creates the engine; speak from onInit so the
+        // first turn is not silent. Japanese preferred, default kept
+        // (and logged) when unavailable.
+        tts = TextToSpeech(appContext) { status ->
+            if (status != TextToSpeech.SUCCESS) {
+                log("memo: TTS init failed (status=$status); replies shown only")
+                return@TextToSpeech
+            }
+            val lang = tts?.setLanguage(Locale.JAPANESE)
+            ttsReady = true
+            log(
+                "memo: TTS ready (engine=${tts?.defaultEngine}, " +
+                    "ja setLanguage=$lang)"
+            )
+            val r = tts?.speak(spoken, TextToSpeech.QUEUE_FLUSH, null, "atom-reply")
+            log("memo: TTS speak queued (len=${spoken.length}, result=$r)")
+        }
     }
 
     private fun newMgConnection(conn: ConnState): MgConnection = MgConnection(
@@ -2703,6 +2980,12 @@ class GadgetRuntime(private val appContext: Context) {
                 )
                 sendStatus(conn, "auth_ok")
                 updateStatus("setup complete (provisioned)")
+                // W1: with Wi-Fi provisioned and Android online, bring
+                // the Noise session up right away (own thread; BLE
+                // setup continues unaffected).
+                if (!ssid.isNullOrEmpty()) {
+                    startWifiSession("provision_v2 committed")
+                }
                 // Set up now. Freeze rule (0.3.6): do NOT touch
                 // advertising here at all — no restart, no added set,
                 // no data update. The phone is about to reconnect (CDM)

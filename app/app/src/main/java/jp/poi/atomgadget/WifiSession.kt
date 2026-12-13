@@ -1,0 +1,1002 @@
+package jp.poi.atomgadget
+
+import java.io.ByteArrayOutputStream
+import java.net.URL
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import javax.net.ssl.HttpsURLConnection
+
+/**
+ * Phase 2 Wi-Fi Noise session. W1: fetch_vms -> WSS -> Noise XX ->
+ * link.register -> read loop answering link.invoke. W3 adds:
+ *  - residency: a supervisor thread keeps the session up with
+ *    capped exponential backoff (W2-lite; token reconciliation with
+ *    BLE write-back is still W2 proper);
+ *  - POST /chat/subscribe (NDJSON) opened before any chat send, as
+ *    the reference does (service.py send_and_wait); a 404 reopens
+ *    after the first acknowledged send (the iOS ordering pitfall,
+ *    25-REF-IOS-LINUX.md — expected only for unknown side chats,
+ *    we post to the main chat);
+ *  - voice-memo POST /chat/stream (link_client.py send_voice shape,
+ *    chunked upload over 64 KiB) with reply tracking in
+ *    [ChatTurnTracker]; the finished reply goes to [onReply].
+ *
+ * Token rules unchanged from W1: BLE-provisioned credentials are
+ * read-only here; a refresh writes only the wifi_* prefs keys via
+ * [storeWifiTokens]. Token values and reply contents are never
+ * logged (lengths/status/keys only).
+ *
+ * Threading: the supervisor thread owns connect + read loop. Voice
+ * sends run on their own thread; every encrypt+send pair is
+ * serialized under sendLock so Noise nonce order matches wire
+ * order. Decryption happens only in the read loop.
+ */
+class WifiSession(
+    private val config: () -> Config?,
+    private val registerMessage: (String) -> Map<String, Any?>,
+    private val invokeHandler: (String) -> Any?,
+    private val storeWifiTokens: (access: String, refresh: String) -> Unit,
+    private val onState: (up: Boolean, detail: String) -> Unit,
+    private val onReply: (String) -> Unit,
+    private val log: (String) -> Unit
+) {
+    data class Config(
+        val nodeId: String,
+        val accessToken: String,
+        val refreshToken: String,
+        val sdkToken: String?,
+        val apiUrlV2: String,
+        val noiseHost: String,
+        val preferredVmId: String
+    )
+
+    private enum class AttemptResult { DROPPED, FAILED, AUTH_FAILED, NO_CREDENTIALS }
+
+    @Volatile private var supervisorRunning = false
+    @Volatile private var stopRequested = false
+    @Volatile private var up = false
+    @Volatile private var ws: WebSocketClient? = null
+    @Volatile private var transport: NoiseTransport? = null
+    @Volatile private var controlStreamId = -1L
+    @Volatile private var subscribeStreamId = -1L
+    @Volatile private var subscribeOpen = false
+    @Volatile private var registerOk = false
+
+    private val sendLock = Any()
+    private val wakeLock = Object()
+    private val handlers = ConcurrentHashMap<Long, (NoiseEnvelope.Frame) -> Unit>()
+    private val tracker = ChatTurnTracker()
+    private val trackerLock = Any()
+    @Volatile private var turnPresented = true
+
+    fun isUp(): Boolean = up
+    fun isRunning(): Boolean = supervisorRunning
+
+    /**
+     * Start the supervisor if needed. A manual start while backing
+     * off wakes it immediately with a fresh failure budget.
+     */
+    @Synchronized
+    fun start(reason: String): Boolean {
+        if (supervisorRunning) {
+            log("wifi-session: reconnect requested ($reason); waking supervisor")
+            synchronized(wakeLock) { wakeLock.notifyAll() }
+            return false
+        }
+        stopRequested = false
+        supervisorRunning = true
+        Thread({ supervise(reason) }, "wifi-session").also {
+            it.isDaemon = true
+            it.start()
+        }
+        return true
+    }
+
+    fun stop() {
+        stopRequested = true
+        synchronized(wakeLock) { wakeLock.notifyAll() }
+        try { ws?.close() } catch (_: Exception) {}
+    }
+
+    private fun supervise(reason: String) {
+        var failures = 0
+        var backoffMs = INITIAL_BACKOFF_MS
+        try {
+            log("wifi-session: supervisor starting ($reason)")
+            while (!stopRequested) {
+                val upSince = System.currentTimeMillis()
+                val result = try {
+                    runSession()
+                } catch (e: Exception) {
+                    log("wifi-session: attempt ended with ${e.javaClass.simpleName}: ${e.message}")
+                    AttemptResult.FAILED
+                }
+                setUp(false, "down")
+                if (stopRequested) break
+                when (result) {
+                    AttemptResult.NO_CREDENTIALS -> {
+                        log("wifi-session: no credentials; supervisor stopping")
+                        return
+                    }
+                    AttemptResult.AUTH_FAILED -> {
+                        log("wifi-session: auth failed; supervisor stopping (re-pairing may be required)")
+                        return
+                    }
+                    else -> Unit
+                }
+                if (registerOk && System.currentTimeMillis() - upSince >= STABLE_UP_MS) {
+                    failures = 0
+                    backoffMs = INITIAL_BACKOFF_MS
+                }
+                failures++
+                if (failures > MAX_CONSECUTIVE_FAILURES) {
+                    log(
+                        "wifi-session: $failures consecutive failures; " +
+                            "supervisor stopping (manual start retries)"
+                    )
+                    return
+                }
+                log(
+                    "wifi-session: reconnect in ${backoffMs / 1000}s " +
+                        "(failure $failures/$MAX_CONSECUTIVE_FAILURES)"
+                )
+                synchronized(wakeLock) {
+                    try { wakeLock.wait(backoffMs) } catch (_: InterruptedException) {}
+                }
+                backoffMs = minOf(backoffMs * 2, MAX_BACKOFF_MS)
+            }
+        } finally {
+            supervisorRunning = false
+            setUp(false, "stopped")
+            log("wifi-session: supervisor stopped")
+        }
+    }
+
+    private fun setUp(value: Boolean, detail: String) {
+        if (up != value) {
+            up = value
+            onState(value, detail)
+        } else if (!value) {
+            onState(false, detail)
+        }
+    }
+
+    /** One connect + read-loop attempt. Returns why it ended. */
+    private fun runSession(): AttemptResult {
+        registerOk = false
+        subscribeOpen = false
+        handlers.clear()
+        val cfg = config() ?: run {
+            log("wifi-session: no provisioned credentials; not starting")
+            return AttemptResult.NO_CREDENTIALS
+        }
+        val apiRoot = apiRoot(cfg.apiUrlV2)
+        val noiseHost = noiseHost(cfg.noiseHost)
+        log("wifi-session: api=$apiRoot noise_host=$noiseHost node=${cfg.nodeId}")
+
+        var access = cfg.accessToken
+        var refresh = cfg.refreshToken
+        var (vms, status) = fetchVms(apiRoot, access)
+        if (status == 401) {
+            log("wifi-session: fetch_vms 401; refreshing device token")
+            val tokens = refreshTokens(apiRoot, refresh, cfg)
+                ?: return AttemptResult.AUTH_FAILED
+            access = tokens.first
+            refresh = tokens.second
+            storeWifiTokens(access, refresh)
+            val retry = fetchVms(apiRoot, access)
+            vms = retry.first
+            status = retry.second
+            if (status == 401) return AttemptResult.AUTH_FAILED
+        }
+        if (vms.isEmpty()) {
+            log("wifi-session: fetch_vms gave no VMs (status=$status)")
+            return AttemptResult.FAILED
+        }
+        val vm = selectVm(vms, cfg.preferredVmId)
+        log(
+            "wifi-session: fetch_vms OK (${vms.size} VMs), selected " +
+                "vm_id=${vm.vmId} default=${vm.isDefault}"
+        )
+
+        val client = try {
+            openNoiseSocket(noiseHost, vm)
+        } catch (e: WebSocketException) {
+            if (e.httpStatus == 401 || e.httpStatus == 403) {
+                log("wifi-session: upgrade HTTP ${e.httpStatus}; re-fetching VMs once")
+                val (vms2, _) = fetchVms(apiRoot, access)
+                val vm2 = selectVm(vms2.ifEmpty { vms }, cfg.preferredVmId)
+                openNoiseSocket(noiseHost, vm2)
+            } else throw e
+        }
+        ws = client
+        try {
+            log("wifi-session: websocket upgraded")
+            val initiator = NoiseXxInitiator()
+            initiator.initialize()
+            client.sendBinary(initiator.writeMessage1())
+            val msg2 = client.receiveBinary()
+            initiator.readMessage2(msg2)
+            client.sendBinary(initiator.writeMessage3())
+            val (send, recv) = initiator.split()
+            val tp = NoiseTransport(send, recv)
+            transport = tp
+            log("wifi-session: Noise handshake OK")
+
+            val control = synchronized(sendLock) {
+                tp.startStreamRequest(
+                    "POST", CONTROL_PATH, service = NoiseEnvelope.SERVICE_GADGET
+                ).also { enc -> enc.frames.forEach { client.sendBinary(it) } }
+            }
+            controlStreamId = control.streamId
+            val registerId = UUID.randomUUID().toString()
+            val decoder = ControlMessageDecoder()
+            handlers[control.streamId] = { frame ->
+                onControlFrame(client, tp, control.streamId, registerId, decoder, frame)
+            }
+            val registerJson = MiniJson.stringify(registerMessage(registerId))
+            sendControlMessage(client, tp, control.streamId, registerJson)
+            log("wifi-session: link.register sent (id=$registerId, ${registerJson.length} chars)")
+
+            // Subscription before any chat send (service.py).
+            openSubscribe(client, tp)
+
+            val ticker = Thread({ turnTicker() }, "wifi-turn-ticker").also {
+                it.isDaemon = true
+                it.start()
+            }
+            try {
+                readLoop(client, tp)
+            } finally {
+                ticker.interrupt()
+            }
+            return AttemptResult.DROPPED
+        } finally {
+            transport = null
+            controlStreamId = -1
+            subscribeStreamId = -1
+            subscribeOpen = false
+            handlers.clear()
+            synchronized(trackerLock) { tracker.endTurn() }
+            try { client.close() } catch (_: Exception) {}
+            if (ws === client) ws = null
+        }
+    }
+
+    private fun openNoiseSocket(noiseHost: String, vm: Vm): WebSocketClient {
+        // vm_id verbatim: hyphens must not be %2D-encoded (iOS finding).
+        val path = "/v1/noise?vm_id=" + encodeQueryComponent(vm.vmId)
+        return WebSocketClient.connect(
+            host = noiseHost,
+            path = path,
+            headers = mapOf(
+                "Authorization" to "Bearer ${vm.authToken}",
+                "User-Agent" to USER_AGENT
+            )
+        )
+    }
+
+    /** encodeURIComponent-style, matching link_client.py _URI_COMPONENT_SAFE. */
+    private fun encodeQueryComponent(value: String): String {
+        val safe = "-_.!~*'()"
+        val sb = StringBuilder()
+        for (b in value.toByteArray(Charsets.UTF_8)) {
+            val c = b.toInt() and 0xff
+            val ch = c.toChar()
+            if (ch in 'A'..'Z' || ch in 'a'..'z' || ch in '0'..'9' || ch in safe) {
+                sb.append(ch)
+            } else {
+                sb.append('%').append(String.format("%02X", c))
+            }
+        }
+        return sb.toString()
+    }
+
+    private fun httpHeaders(extra: List<NoiseEnvelope.Header>): List<NoiseEnvelope.Header> =
+        extra + listOf(
+            NoiseEnvelope.Header("x-request-id", UUID.randomUUID().toString()),
+            NoiseEnvelope.Header("x-app-id", "musegadget")
+        )
+
+    /** Encrypt + send atomically: nonce order must match wire order. */
+    private fun sendEncrypted(client: WebSocketClient, frames: () -> List<ByteArray>) {
+        synchronized(sendLock) {
+            for (frame in frames()) client.sendBinary(frame)
+        }
+    }
+
+    private fun sendControlMessage(
+        client: WebSocketClient, tp: NoiseTransport, streamId: Long, json: String
+    ) {
+        val data = json.toByteArray(Charsets.UTF_8)
+        require(data.size + 4 <= MAX_CONTROL_MESSAGE_BYTES) { "control message too large" }
+        val framed = ByteArray(4 + data.size)
+        framed[0] = data.size.toByte()
+        framed[1] = (data.size ushr 8).toByte()
+        framed[2] = (data.size ushr 16).toByte()
+        framed[3] = (data.size ushr 24).toByte()
+        data.copyInto(framed, 4)
+        synchronized(sendLock) {
+            val frames = tp.encryptBodyChunk(
+                streamId, framed, service = NoiseEnvelope.SERVICE_GADGET
+            )
+            for (frame in frames) client.sendBinary(frame)
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Chat subscribe + voice memo (W3)
+    // -----------------------------------------------------------------------
+
+    private fun openSubscribe(client: WebSocketClient, tp: NoiseTransport) {
+        val body = "{}".toByteArray(Charsets.UTF_8)
+        val enc = synchronized(sendLock) {
+            tp.encryptHttpRequest(
+                "POST", SUBSCRIBE_PATH, body,
+                headers = httpHeaders(
+                    listOf(
+                        NoiseEnvelope.Header("Content-Type", "application/json"),
+                        NoiseEnvelope.Header("Accept", "application/x-ndjson")
+                    )
+                )
+            ).also { e -> e.frames.forEach { client.sendBinary(it) } }
+        }
+        subscribeStreamId = enc.streamId
+        val ndjson = NdjsonDecoder()
+        handlers[enc.streamId] = { frame ->
+            when (frame) {
+                is NoiseEnvelope.Response -> {
+                    if (frame.status in 200..299) {
+                        subscribeOpen = true
+                        log("wifi-session: chat subscribe open (status=${frame.status})")
+                    } else {
+                        subscribeOpen = false
+                        log(
+                            "wifi-session: chat subscribe HTTP ${frame.status}" +
+                                if (frame.status == 404) {
+                                    " (will reopen after first send)"
+                                } else ""
+                        )
+                    }
+                    if (frame.body.isNotEmpty()) onChatBytes(ndjson, frame.body)
+                }
+                is NoiseEnvelope.BodyChunk -> onChatBytes(ndjson, frame.data)
+                is NoiseEnvelope.Reset -> {
+                    subscribeOpen = false
+                    log(
+                        "wifi-session: chat subscribe reset code=${frame.code} " +
+                            "reason=${frame.reason}"
+                    )
+                }
+            }
+        }
+        log("wifi-session: chat subscribe requested (stream=${enc.streamId})")
+    }
+
+    /** NDJSON lines (link_client.py subscribe_chat), bounded per line. */
+    private class NdjsonDecoder {
+        private var buf = ByteArray(0)
+
+        fun feed(data: ByteArray): List<String> {
+            buf += data
+            val out = mutableListOf<String>()
+            while (true) {
+                val nl = buf.indexOf('\n'.code.toByte())
+                if (nl < 0) {
+                    if (buf.size > MAX_CHAT_EVENT_BYTES) {
+                        buf = ByteArray(0)
+                        throw NoiseException("chat event exceeds 256 KiB")
+                    }
+                    break
+                }
+                val line = buf.copyOfRange(0, nl)
+                buf = buf.copyOfRange(nl + 1, buf.size)
+                if (line.isNotEmpty()) out.add(String(line, Charsets.UTF_8))
+            }
+            return out
+        }
+    }
+
+    private fun onChatBytes(ndjson: NdjsonDecoder, data: ByteArray) {
+        val lines = try {
+            ndjson.feed(data)
+        } catch (e: Exception) {
+            log("wifi-session: chat stream dropped (${e.message})")
+            return
+        }
+        for (line in lines) {
+            val event = try {
+                MiniJson.parseObject(line)
+            } catch (e: Exception) {
+                log("wifi-session: dropping malformed chat event (${line.length} chars)")
+                continue
+            }
+            if (event["type"] != "event") {
+                if (synchronized(trackerLock) { tracker.isActive }) {
+                    log(
+                        "wifi-session: chat non-event type=${event["type"]} " +
+                            "keys=${event.keys}"
+                    )
+                }
+                continue
+            }
+            val marked: String?
+            val decision: String
+            val state: String
+            val wasActive: Boolean
+            synchronized(trackerLock) {
+                wasActive = tracker.isActive
+                marked = tracker.feed(event)
+                decision = tracker.lastDecision
+                state = tracker.debugState()
+            }
+            if (wasActive) {
+                // Diagnostic shape log: names/keys/id lengths only,
+                // never content or id values.
+                @Suppress("UNCHECKED_CAST")
+                val payload = event["payload"] as? Map<String, Any?>
+                fun idLen(vararg keys: String): Int =
+                    keys.firstNotNullOfOrNull { k ->
+                        (payload?.get(k) as? String)?.length
+                            ?: (event[k] as? String)?.length
+                    } ?: -1
+                log(
+                    "wifi-session: chat event name=${event["event"]} " +
+                        "seq=${event["seq"]} keys=${event.keys} " +
+                        "payloadKeys=${payload?.keys} " +
+                        "msgIdLen=${idLen("message_id", "id")} " +
+                        "parentLen=${idLen("reply_to_message_id", "parent_message_id")} " +
+                        "sessionLen=${idLen("session_id")} " +
+                        "role=${payload?.get("role")} " +
+                        "status=${payload?.get("status")} " +
+                        "activity=${payload?.get("activity_code")} " +
+                        "textLen=${(payload?.get("text") as? String)?.length ?: -1} " +
+                        "displayLen=${(payload?.get("display_text") as? String)?.length ?: -1} " +
+                        "decision=$decision $state"
+                )
+            }
+            if (marked != null) {
+                log("wifi-session: [to_atom] reply presented (len=${marked.length})")
+                onReply(marked)
+            }
+        }
+        checkTurnComplete()
+    }
+
+    /**
+     * Present the turn's reply (ticker + event driven).
+     * service.py send_and_wait returns on settled(), or complete()
+     * with text; an empty turn is held for a late reply until the
+     * bounded wait expires. 0.9.0 discarded empty turns on
+     * complete() alone (~3 s quiet), before replies arrived.
+     */
+    private fun checkTurnComplete() {
+        val text: String?
+        val reason: String
+        synchronized(trackerLock) {
+            if (turnPresented) return
+            reason = when {
+                tracker.settled() -> "settled"
+                tracker.presentationReady() -> "complete-with-text"
+                tracker.timedOut() -> "timeout"
+                else -> return
+            }
+            turnPresented = true
+            text = tracker.replyText()
+            log(
+                "wifi-session: voice turn ending reason=$reason " +
+                    tracker.debugState()
+            )
+            tracker.endTurn()
+        }
+        if (text.isNullOrEmpty()) {
+            log("wifi-session: voice turn complete, no reply text ($reason)")
+        } else {
+            log("wifi-session: voice reply presented (len=${text.length}, $reason)")
+            onReply(text)
+        }
+    }
+
+    private fun turnTicker() {
+        while (!Thread.currentThread().isInterrupted && !stopRequested) {
+            try {
+                Thread.sleep(500)
+            } catch (_: InterruptedException) {
+                return
+            }
+            checkTurnComplete()
+        }
+    }
+
+    /**
+     * Post one voice memo. Returns false when the session is down or
+     * a turn is already in flight; the caller then keeps the BLE
+     * path. Sending/ack run on a worker thread; the reply arrives
+     * via [onReply] when the turn completes.
+     */
+    fun postVoiceMemo(wav: ByteArray): Boolean {
+        val tp = transport
+        val client = ws
+        if (!up || tp == null || client == null) return false
+        synchronized(trackerLock) {
+            if (tracker.isActive) {
+                log("wifi-session: voice turn already in flight; memo refused")
+                return false
+            }
+            tracker.beginTurn()
+            turnPresented = false
+        }
+        Thread({ sendVoiceMemo(client, tp, wav) }, "wifi-voice-send").also {
+            it.isDaemon = true
+            it.start()
+        }
+        return true
+    }
+
+    private fun sendVoiceMemo(client: WebSocketClient, tp: NoiseTransport, wav: ByteArray) {
+        val startedMs = System.currentTimeMillis()
+        try {
+            val cfg = config() ?: throw IllegalStateException("credentials gone")
+            val body = VoiceMemo.payloadJson(cfg.nodeId, wav)
+                .toByteArray(Charsets.UTF_8)
+            log(
+                "wifi-session: voice memo posting (wav=${wav.size}B, " +
+                    "body=${body.size}B, subscribeOpen=$subscribeOpen)"
+            )
+            val pending = PendingRequest()
+            val streamId: Long
+            if (body.size > MAX_INLINE_REQUEST_BYTES) {
+                // Chunked upload (link_client.py _request): stream
+                // request, then 16 KiB body chunks, end on the last.
+                val enc = synchronized(sendLock) {
+                    tp.startStreamRequest(
+                        "POST", CHAT_PATH,
+                        headers = httpHeaders(
+                            listOf(NoiseEnvelope.Header("Content-Type", "application/json"))
+                        )
+                    ).also { e -> e.frames.forEach { client.sendBinary(it) } }
+                }
+                streamId = enc.streamId
+                handlers[streamId] = pending::onFrame
+                var offset = 0
+                while (offset < body.size) {
+                    val end = minOf(offset + REQUEST_CHUNK_BYTES, body.size)
+                    val part = body.copyOfRange(offset, end)
+                    sendEncrypted(client) {
+                        tp.encryptBodyChunk(streamId, part, endBody = end == body.size)
+                    }
+                    offset = end
+                }
+            } else {
+                val enc = synchronized(sendLock) {
+                    tp.encryptHttpRequest(
+                        "POST", CHAT_PATH, body,
+                        headers = httpHeaders(
+                            listOf(NoiseEnvelope.Header("Content-Type", "application/json"))
+                        )
+                    ).also { e -> e.frames.forEach { client.sendBinary(it) } }
+                }
+                streamId = enc.streamId
+                handlers[streamId] = pending::onFrame
+            }
+            val acked = pending.await(REQUEST_TIMEOUT_MS)
+            handlers.remove(streamId)
+            if (!acked) {
+                log("wifi-session: voice memo ack timeout (${REQUEST_TIMEOUT_MS}ms)")
+                synchronized(trackerLock) { tracker.endTurn() }
+                turnPresented = true
+                return
+            }
+            val status = pending.status
+            val responseText = pending.bodyText()
+            log(
+                "wifi-session: voice memo ack status=$status " +
+                    "body=${responseText.length} chars " +
+                    "in ${System.currentTimeMillis() - startedMs}ms"
+            )
+            if (status !in 200..299) {
+                synchronized(trackerLock) { tracker.endTurn() }
+                turnPresented = true
+                return
+            }
+            val response = try {
+                MiniJson.parseObject(responseText)
+            } catch (e: Exception) {
+                log("wifi-session: voice memo ack unparseable")
+                synchronized(trackerLock) { tracker.endTurn() }
+                turnPresented = true
+                return
+            }
+            val bound = synchronized(trackerLock) { tracker.acknowledge(response) }
+            @Suppress("UNCHECKED_CAST")
+            val ackResult = (response["result"] as? Map<String, Any?>) ?: response
+            fun ackIdLen(key: String) =
+                (ackResult[key] as? String)?.length ?: -1
+            log(
+                "wifi-session: voice turn acknowledged=$bound " +
+                    "(keys=${response.keys} " +
+                    "msgIdLen=${ackIdLen("message_id")} " +
+                    "replyToLen=${ackIdLen("reply_to_message_id")} " +
+                    "sessionLen=${ackIdLen("session_id")})"
+            )
+            if (!bound) {
+                synchronized(trackerLock) { tracker.endTurn() }
+                turnPresented = true
+                return
+            }
+            // 404-ordering recovery: subscription refused before the
+            // chat existed; the send created it, subscribe again.
+            if (!subscribeOpen && up) {
+                log("wifi-session: reopening chat subscribe after send")
+                openSubscribe(client, tp)
+            }
+            checkTurnComplete()
+        } catch (e: Exception) {
+            log(
+                "wifi-session: voice memo failed " +
+                    "(${e.javaClass.simpleName}: ${e.message})"
+            )
+            synchronized(trackerLock) { tracker.endTurn() }
+            turnPresented = true
+        }
+    }
+
+    /** Collects one request's response until endBody (or reset). */
+    private class PendingRequest {
+        private val latch = CountDownLatch(1)
+        @Volatile var status: Int = -1
+            private set
+        private val body = ByteArrayOutputStream()
+
+        fun onFrame(frame: NoiseEnvelope.Frame) {
+            when (frame) {
+                is NoiseEnvelope.Response -> {
+                    status = frame.status
+                    synchronized(body) { body.write(frame.body) }
+                    if (frame.endBody) latch.countDown()
+                }
+                is NoiseEnvelope.BodyChunk -> {
+                    synchronized(body) { body.write(frame.data) }
+                    if (frame.endBody) latch.countDown()
+                }
+                is NoiseEnvelope.Reset -> latch.countDown()
+            }
+        }
+
+        fun await(timeoutMs: Long): Boolean =
+            latch.await(timeoutMs, TimeUnit.MILLISECONDS)
+
+        fun bodyText(): String =
+            synchronized(body) { body.toByteArray().toString(Charsets.UTF_8) }
+    }
+
+    // -----------------------------------------------------------------------
+    // Read loop + control stream
+    // -----------------------------------------------------------------------
+
+    private fun readLoop(client: WebSocketClient, tp: NoiseTransport) {
+        var lastPing = System.currentTimeMillis()
+        while (!stopRequested) {
+            val message = try {
+                client.receiveBinary()
+            } catch (e: java.net.SocketTimeoutException) {
+                if (System.currentTimeMillis() - lastPing >= PING_INTERVAL_MS) {
+                    client.sendPing()
+                    lastPing = System.currentTimeMillis()
+                }
+                continue
+            }
+            val frame = tp.decryptFrame(message) ?: continue
+            val handler = handlers[frame.streamId]
+            if (handler != null) {
+                handler(frame)
+            } else {
+                log(
+                    "wifi-session: unhandled frame stream=${frame.streamId} " +
+                        "type=${frame.javaClass.simpleName}"
+                )
+            }
+        }
+    }
+
+    private fun onControlFrame(
+        client: WebSocketClient, tp: NoiseTransport,
+        controlStreamId: Long, registerId: String,
+        decoder: ControlMessageDecoder, frame: NoiseEnvelope.Frame
+    ) {
+        when (frame) {
+            is NoiseEnvelope.Response ->
+                log(
+                    "wifi-session: control response status=${frame.status} " +
+                        "body=${frame.body.size}B end=${frame.endBody}"
+                )
+            is NoiseEnvelope.BodyChunk -> {
+                for (msg in decoder.feed(frame.data)) {
+                    onControlMessage(client, tp, controlStreamId, registerId, msg)
+                }
+            }
+            is NoiseEnvelope.Reset ->
+                log(
+                    "wifi-session: control reset code=${frame.code} " +
+                        "reason=${frame.reason}"
+                )
+        }
+    }
+
+    private fun onControlMessage(
+        client: WebSocketClient, tp: NoiseTransport,
+        controlStreamId: Long, registerId: String, msg: Map<String, Any?>
+    ) {
+        val method = msg["method"] as? String
+        val id = msg["id"] as? String
+        when {
+            id == registerId -> {
+                registerOk = true
+                log("wifi-session: link.register reply received (keys=${msg.keys})")
+                setUp(true, "up")
+            }
+            method == "link.invoke" -> {
+                val name = msg["command"] as? String ?: ""
+                val payload = invokeHandler(name)
+                val result: Map<String, Any?> = if (payload != null) {
+                    linkedMapOf(
+                        "method" to "link.result", "id" to msg["id"],
+                        "ok" to true, "payload" to payload
+                    )
+                } else {
+                    linkedMapOf(
+                        "method" to "link.result", "id" to msg["id"], "ok" to false,
+                        "error" to "no command named $name"
+                    )
+                }
+                log("wifi-session: link.invoke command=$name -> link.result ok=${payload != null}")
+                sendControlMessage(
+                    client, tp, controlStreamId, MiniJson.stringify(result)
+                )
+            }
+            else -> log("wifi-session: control message method=$method id=$id (no answer)")
+        }
+    }
+
+    /** u32-LE length-prefixed JSON, spanning body chunks (link_client.MessageDecoder). */
+    private class ControlMessageDecoder {
+        private var buf = ByteArray(0)
+
+        fun feed(data: ByteArray): List<Map<String, Any?>> {
+            buf += data
+            val out = mutableListOf<Map<String, Any?>>()
+            while (buf.size >= 4) {
+                val length = (buf[0].toInt() and 0xff) or
+                    ((buf[1].toInt() and 0xff) shl 8) or
+                    ((buf[2].toInt() and 0xff) shl 16) or
+                    ((buf[3].toInt() and 0xff) shl 24)
+                if (length < 0 || length > MAX_INBOUND_MESSAGE) {
+                    throw NoiseException("inbound control message too large: $length")
+                }
+                if (buf.size < 4 + length) break
+                val raw = buf.copyOfRange(4, 4 + length)
+                buf = buf.copyOfRange(4 + length, buf.size)
+                if (raw.isEmpty()) continue // keepalive
+                try {
+                    out.add(MiniJson.parseObject(String(raw, Charsets.UTF_8)))
+                } catch (e: Exception) {
+                    // Malformed control message: drop it, keep the stream.
+                }
+            }
+            return out
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // HTTPS API (muse_api.py): fetch_vms, refresh, host allowlist
+    // -----------------------------------------------------------------------
+
+    data class Vm(
+        val vmId: String,
+        val authToken: String,
+        val isDefault: Boolean
+    )
+
+    private fun apiRoot(apiUrlV2: String): String {
+        val allowed = listOf("https://api.muse.ai", "https://hatch-api.meta.ai")
+        return if (apiUrlV2.isNotEmpty() && apiUrlV2 in allowed) {
+            apiUrlV2.trimEnd('/')
+        } else {
+            if (apiUrlV2.isNotEmpty()) {
+                log("wifi-session: saved api_url_v2 not allowed; using default")
+            }
+            "https://api.muse.ai"
+        }
+    }
+
+    private fun noiseHost(saved: String): String =
+        if (saved == "hatch.metaaivm.com") saved else {
+            if (saved.isNotEmpty()) log("wifi-session: saved noise_host not allowed; using default")
+            "hatch.metaaivm.com"
+        }
+
+    private fun selectVm(vms: List<Vm>, preferredVmId: String): Vm {
+        if (preferredVmId.isNotEmpty()) {
+            vms.firstOrNull { it.vmId == preferredVmId }?.let { return it }
+        }
+        return vms.firstOrNull { it.isDefault } ?: vms.first()
+    }
+
+    /** Returns (vms, httpStatus); status null on transport failure. */
+    private fun fetchVms(root: String, accessToken: String): Pair<List<Vm>, Int?> {
+        val (status, body) = try {
+            httpRequest(
+                "GET", root + "/fetch_vms",
+                headers = mapOf(
+                    "Authorization" to "Bearer $accessToken",
+                    "X-API-Version" to "1.0.0",
+                    "User-Agent" to USER_AGENT
+                ),
+                body = null
+            )
+        } catch (e: Exception) {
+            log("wifi-session: fetch_vms transport failure: ${e.message}")
+            return emptyList<Vm>() to null
+        }
+        if (status != 200) {
+            log("wifi-session: fetch_vms HTTP $status")
+            return emptyList<Vm>() to status
+        }
+        val data = try {
+            MiniJson.parseObject(body)
+        } catch (e: Exception) {
+            log("wifi-session: fetch_vms unparseable response (${body.length} chars)")
+            return emptyList<Vm>() to status
+        }
+        if (data["error_title"] != null || data["backend_error_code"] != null) {
+            log("wifi-session: fetch_vms error response (keys=${data.keys})")
+            return emptyList<Vm>() to status
+        }
+        val list = data["vm_list"] as? List<*> ?: run {
+            log("wifi-session: fetch_vms missing vm_list")
+            return emptyList<Vm>() to status
+        }
+        val vms = mutableListOf<Vm>()
+        for (entry in list) {
+            val e = entry as? Map<*, *> ?: continue
+            val token = e["vm_auth_token"] as? String ?: continue
+            val url = (e["vm_ws_url"] as? String) ?: (e["vm_url"] as? String) ?: continue
+            if (url.isEmpty() || token.isEmpty()) continue
+            vms.add(
+                Vm(
+                    vmId = (e["vm_id"] as? String) ?: (e["vm_name"] as? String) ?: "",
+                    authToken = token,
+                    isDefault = e["default"] == true
+                )
+            )
+        }
+        return vms to status
+    }
+
+    /** Rotate via refresh token; returns (access, refresh) or null. */
+    private fun refreshTokens(root: String, refreshToken: String, cfg: Config): Pair<String, String>? {
+        // Apps may hand over refresh tokens already carrying the
+        // hatch_refresh: prefix; doubling it is rejected (muse_api.py).
+        val raw = refreshToken.substringAfterLast(':')
+        val bodyMap = linkedMapOf<String, Any?>("device_id" to cfg.nodeId)
+        if (!cfg.sdkToken.isNullOrEmpty()) bodyMap["sdk_token"] = cfg.sdkToken
+        val (status, body) = try {
+            httpRequest(
+                "POST", root + "/device_token/refresh",
+                headers = mapOf(
+                    "Authorization" to "Bearer hatch_refresh:$raw",
+                    "Content-Type" to "application/json",
+                    "User-Agent" to USER_AGENT
+                ),
+                body = MiniJson.stringify(bodyMap).toByteArray(Charsets.UTF_8)
+            )
+        } catch (e: Exception) {
+            log("wifi-session: token refresh transport failure: ${e.message}")
+            return null
+        }
+        if (status != 200) {
+            log("wifi-session: token refresh HTTP $status")
+            return null
+        }
+        val data = try {
+            MiniJson.parseObject(body)
+        } catch (e: Exception) {
+            log("wifi-session: token refresh unparseable response")
+            return null
+        }
+        @Suppress("UNCHECKED_CAST")
+        val payload = (data["payload"] as? Map<String, Any?>) ?: data
+        val access = payload["access_token"] as? String
+        val refresh = payload["refresh_token"] as? String
+        if (access.isNullOrEmpty() || refresh.isNullOrEmpty()) {
+            log("wifi-session: token refresh response missing tokens")
+            return null
+        }
+        log(
+            "wifi-session: token refresh OK (access len=${access.length}, " +
+                "refresh len=${refresh.length}; stored to wifi_* keys only)"
+        )
+        return access to refresh
+    }
+
+    /**
+     * One HTTPS request, redirects followed only within the origin
+     * (max 5; POST only 307/308), as muse_api.py. Returns
+     * (status, bodyText).
+     */
+    private fun httpRequest(
+        method: String, url: String, headers: Map<String, String>, body: ByteArray?
+    ): Pair<Int, String> {
+        var currentUrl = url
+        var redirects = 0
+        while (true) {
+            val conn = URL(currentUrl).openConnection() as HttpsURLConnection
+            conn.instanceFollowRedirects = false
+            conn.connectTimeout = 15_000
+            conn.readTimeout = 15_000
+            conn.requestMethod = method
+            for ((k, v) in headers) conn.setRequestProperty(k, v)
+            if (body != null) {
+                conn.doOutput = true
+                conn.outputStream.use { it.write(body) }
+            }
+            val status = conn.responseCode
+            if (status in 301..308 && status != 304) {
+                val location = conn.getHeaderField("Location")
+                conn.disconnect()
+                val followable = location != null &&
+                    (method == "GET" || status == 307 || status == 308) &&
+                    redirects < MAX_REDIRECTS &&
+                    sameOrigin(currentUrl, location)
+                if (!followable) {
+                    log("wifi-session: HTTP $status redirect not followed")
+                    return status to ""
+                }
+                currentUrl = URL(URL(currentUrl), location).toString()
+                redirects++
+                continue
+            }
+            val stream = if (status in 200..299) conn.inputStream else conn.errorStream
+            val text = stream?.readBytes()?.toString(Charsets.UTF_8) ?: ""
+            conn.disconnect()
+            return status to text
+        }
+    }
+
+    private fun sameOrigin(a: String, b: String): Boolean {
+        return try {
+            val ua = URL(a)
+            val ub = URL(ua, b)
+            ua.protocol == ub.protocol && ua.host.equals(ub.host, ignoreCase = true) &&
+                effectivePort(ua) == effectivePort(ub)
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    private fun effectivePort(u: URL): Int =
+        if (u.port != -1) u.port else u.defaultPort
+
+    companion object {
+        private const val CONTROL_PATH = "/api/gadget/control"
+        private const val CHAT_PATH = "/chat/stream"
+        private const val SUBSCRIBE_PATH = "/chat/subscribe"
+        private const val USER_AGENT = "atomgadget/0.9.0-w3 (Unihertz Atom; Android 9)"
+        private const val PING_INTERVAL_MS = 20_000L
+        private const val MAX_REDIRECTS = 5
+        private const val MAX_CONTROL_MESSAGE_BYTES = 256 * 1024
+        private const val MAX_INBOUND_MESSAGE = 4 * 1024 * 1024
+        private const val MAX_CHAT_EVENT_BYTES = 256 * 1024
+        private const val MAX_INLINE_REQUEST_BYTES = 64 * 1024
+        private const val REQUEST_CHUNK_BYTES = 16 * 1024
+        private const val REQUEST_TIMEOUT_MS = 60_000L
+        // Supervisor backoff (W2-lite): 5 s doubling to 60 s, give
+        // up after 20 consecutive failures without a stable session.
+        private const val INITIAL_BACKOFF_MS = 5_000L
+        private const val MAX_BACKOFF_MS = 60_000L
+        private const val MAX_CONSECUTIVE_FAILURES = 20
+        private const val STABLE_UP_MS = 60_000L
+    }
+}
