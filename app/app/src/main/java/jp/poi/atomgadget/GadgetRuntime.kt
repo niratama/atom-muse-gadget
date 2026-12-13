@@ -41,6 +41,7 @@ import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.Settings
 import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import android.util.Log
 import android.view.KeyEvent
 import com.musegadgets.lc3.Lc3
@@ -231,7 +232,7 @@ class GadgetRuntime(private val appContext: Context) {
         private const val CHUNK_MAGIC = 0xFE
         private const val CHUNK_HEADER_BYTES = 3
         private const val MAX_NOTIFY_CHUNK = 160
-        const val VERSION = "0.13.6"
+        const val VERSION = "0.13.7"
         // Linux network.py CURRENT_CONNECTION_LABEL: the dummy
         // wifi_scan entry offered when already online.
         private const val WIFI_CURRENT_CONNECTION_LABEL = "Use current connection"
@@ -389,7 +390,6 @@ class GadgetRuntime(private val appContext: Context) {
     @Volatile private var avatarRecording = false
     @Volatile private var avatarSpeaking = false
     private val avatarHandler = android.os.Handler(android.os.Looper.getMainLooper())
-    private var avatarSpeakingReset: Runnable? = null
 
     /** Recompute + publish the avatar face; logs transitions. */
     private fun refreshAvatar() {
@@ -407,19 +407,18 @@ class GadgetRuntime(private val appContext: Context) {
         }
     }
 
-    /** Speaking face for an estimated TTS duration, then revert. */
-    private fun avatarSpeakingFor(textLen: Int) {
-        avatarSpeaking = true
-        refreshAvatar()
-        avatarSpeakingReset?.let { avatarHandler.removeCallbacks(it) }
-        // ~7 chars/sec Japanese TTS, clamped 2..60 s.
-        val ms = (textLen * 1000L / 7).coerceIn(2_000L, 60_000L)
-        val r = Runnable {
-            avatarSpeaking = false
+    /**
+     * Speaking face follows the TTS queue (0.13.7): on while an
+     * utterance is active, off when the queue drains or is
+     * flushed. The old estimated-duration timer under-counted
+     * queued replies and cut the face mid-speech.
+     */
+    private fun updateSpeakingFace() {
+        val speaking = speechQueue.activeId() != null
+        if (speaking != avatarSpeaking) {
+            avatarSpeaking = speaking
             refreshAvatar()
         }
-        avatarSpeakingReset = r
-        avatarHandler.postDelayed(r, ms)
     }
 
     fun logText(): String = synchronized(logLines) { logLines.joinToString("\n") }
@@ -695,6 +694,8 @@ class GadgetRuntime(private val appContext: Context) {
         stopCapture(flush = false)
         stopMemoCapture(send = false)
         wifiSession.stop()
+        speechQueue.clear()
+        speechWatchdog?.let { avatarHandler.removeCallbacks(it) }
         try { tts?.shutdown() } catch (e: Exception) { /* ignore */ }
         tts = null
         try { appContext.unregisterReceiver(pttReceiver) } catch (e: Exception) { /* ignore */ }
@@ -1214,6 +1215,10 @@ class GadgetRuntime(private val appContext: Context) {
      * is the callers' business, checked before this.
      */
     private fun startTurn(source: String): Boolean {
+        // Pressing PTT interrupts queued speech (0.13.7): the
+        // user is talking now, stale replies must not talk over
+        // the recording or pile up behind it.
+        flushSpeechQueue("PTT press")
         if (isSetUp() && wifiSession.isUp() && hasMicPermission()) {
             // W3 routing: Wi-Fi session up -> voice memo;
             // otherwise the BLE LC3 path below, unchanged.
@@ -2151,6 +2156,10 @@ class GadgetRuntime(private val appContext: Context) {
     @Volatile private var memoTurnInFlight = false
     @Volatile private var tts: TextToSpeech? = null
     @Volatile private var ttsReady = false
+    /** Sequential reply speech (0.13.7); see SpeechQueue. */
+    private val speechQueue = SpeechQueue()
+    private val speechSeq = java.util.concurrent.atomic.AtomicLong(0)
+    private var speechWatchdog: Runnable? = null
 
     private fun startMemoCapture() {
         if (memoCapture != null) {
@@ -2398,12 +2407,9 @@ class GadgetRuntime(private val appContext: Context) {
         uiPrefs().edit().putBoolean("tts_enabled", enabled).apply()
         log("memo: TTS ${if (enabled) "enabled" else "disabled"} (ui toggle)")
         if (!enabled) {
-            // Stop any speech in flight and drop the speaking
-            // face; the reply text stays on screen.
-            try { tts?.stop() } catch (e: Exception) { /* ignore */ }
-            avatarSpeakingReset?.let { avatarHandler.removeCallbacks(it) }
-            avatarSpeaking = false
-            refreshAvatar()
+            // Stop speech in flight + queued and drop the
+            // speaking face; reply text stays on screen.
+            flushSpeechQueue("TTS off")
         }
     }
 
@@ -2439,9 +2445,6 @@ class GadgetRuntime(private val appContext: Context) {
         uiListener?.onReply(display)
         updateStatus("返信受信")
         wakeScreenBriefly()
-        if (isTtsEnabled()) {
-            avatarSpeakingFor(SpokenText.format(display).length)
-        }
         speakReply(display)
         // Wake lock release is owned by WifiSession.onTurnEnded
         // (fires right after this on the turn path, re-checked
@@ -2463,6 +2466,15 @@ class GadgetRuntime(private val appContext: Context) {
         }
     }
 
+    /**
+     * Queue a reply for sequential TTS (0.13.7). QUEUE_FLUSH
+     * used to skip the reply being spoken when the next one
+     * arrived; now waiting replies sit in [speechQueue] (cap
+     * [SpeechQueue.MAX_WAITING], oldest dropped beyond it) and
+     * are submitted one at a time with QUEUE_ADD as each
+     * utterance finishes. PTT/recording start flushes the
+     * queue (user interrupt).
+     */
     private fun speakReply(text: String) {
         if (!isTtsEnabled()) {
             log("memo: TTS off; reply shown only (len=${text.length})")
@@ -2475,46 +2487,142 @@ class GadgetRuntime(private val appContext: Context) {
             log("memo: nothing speakable after shaping (len=${text.length})")
             return
         }
-        val engine = tts
-        if (engine != null && ttsReady) {
-            val r = engine.speak(spoken, TextToSpeech.QUEUE_FLUSH, null, "atom-reply")
-            log("memo: TTS speak queued (len=${spoken.length}, result=$r)")
+        val id = "atom-reply-${speechSeq.incrementAndGet()}"
+        val dropped = speechQueue.enqueue(SpeechQueue.Item(id, spoken))
+        if (dropped != null) {
+            log(
+                "memo: TTS queue full; dropped oldest waiting " +
+                    "(len=${dropped.text.length})"
+            )
+        }
+        log(
+            "memo: TTS queued (len=${spoken.length}, " +
+                "waiting=${speechQueue.waitingCount()})"
+        )
+        if (tts != null) {
+            // Ready: pump now. Still initializing: onInit pumps,
+            // so early replies are no longer shown-only.
+            pumpSpeechQueue()
             return
         }
-        if (engine != null) {
-            log("memo: TTS still initializing; reply shown only (len=${text.length})")
-            return
-        }
-        // First reply creates the engine; speak from onInit so the
-        // first turn is not silent. Japanese preferred, default kept
-        // (and logged) when unavailable. A failed init clears the
-        // reference so the next reply retries instead of skipping
-        // forever (review, low).
+        // First reply creates the engine; pump from onInit so
+        // the first turn is not silent. Japanese preferred,
+        // default kept (and logged) when unavailable. A failed
+        // init clears the reference and the queue (stale speech
+        // must not surface turns later) so the next reply
+        // retries instead of skipping forever (review, low).
         lateinit var created: TextToSpeech
         created = TextToSpeech(appContext) { status ->
             if (status != TextToSpeech.SUCCESS) {
-                log("memo: TTS init failed (status=$status); will retry on next reply")
+                val n = speechQueue.clear()
+                log(
+                    "memo: TTS init failed (status=$status); " +
+                        "dropped $n queued, will retry on next reply"
+                )
                 try { created.shutdown() } catch (e: Exception) { /* ignore */ }
                 if (tts === created) {
                     tts = null
                     ttsReady = false
                 }
+                updateSpeakingFace()
                 return@TextToSpeech
             }
             val lang = created.setLanguage(Locale.JAPANESE)
             ttsReady = true
-            if (!isTtsEnabled()) {
-                log("memo: TTS turned off during init; not speaking")
-                return@TextToSpeech
-            }
             log(
                 "memo: TTS ready (engine=${created.defaultEngine}, " +
                     "ja setLanguage=$lang)"
             )
-            val r = created.speak(spoken, TextToSpeech.QUEUE_FLUSH, null, "atom-reply")
-            log("memo: TTS speak queued (len=${spoken.length}, result=$r)")
+            if (!isTtsEnabled()) {
+                flushSpeechQueue("TTS off during init")
+                return@TextToSpeech
+            }
+            pumpSpeechQueue()
         }
         tts = created
+    }
+
+    /** Submit the next queued utterance if the engine is idle. */
+    private fun pumpSpeechQueue() {
+        val engine = tts
+        if (engine == null || !ttsReady) return
+        engine.setOnUtteranceProgressListener(speechListener)
+        while (true) {
+            val item = speechQueue.next() ?: break
+            val r = engine.speak(
+                item.text, TextToSpeech.QUEUE_ADD, null, item.id
+            )
+            log(
+                "memo: TTS speak submitted (len=${item.text.length}, " +
+                    "waiting=${speechQueue.waitingCount()}, result=$r)"
+            )
+            if (r == TextToSpeech.SUCCESS) {
+                armSpeechWatchdog(item)
+                break
+            }
+            // Submission refused: drop it and try the next one
+            // instead of stalling the queue behind it.
+            speechQueue.finish(item.id)
+        }
+        updateSpeakingFace()
+    }
+
+    private val speechListener = object : UtteranceProgressListener() {
+        override fun onStart(utteranceId: String?) { /* face via pump */ }
+        override fun onDone(utteranceId: String?) {
+            finishSpeech(utteranceId)
+        }
+        @Deprecated("deprecated in API 21")
+        override fun onError(utteranceId: String?) {
+            finishSpeech(utteranceId)
+        }
+        override fun onError(utteranceId: String?, errorCode: Int) {
+            finishSpeech(utteranceId)
+        }
+    }
+
+    /** Utterance finished/failed: advance the queue. */
+    private fun finishSpeech(utteranceId: String?) {
+        if (utteranceId == null) return
+        // Stale completion (flushed utterance reporting late):
+        // the queue has moved on, do not pump over the new one.
+        if (!speechQueue.finish(utteranceId)) return
+        speechWatchdog?.let { avatarHandler.removeCallbacks(it) }
+        speechWatchdog = null
+        pumpSpeechQueue()
+    }
+
+    /**
+     * If onDone never arrives (engine quirk), do not stall the
+     * queue forever: after the estimated duration + buffer,
+     * stop the engine and advance.
+     */
+    private fun armSpeechWatchdog(item: SpeechQueue.Item) {
+        speechWatchdog?.let { avatarHandler.removeCallbacks(it) }
+        // ~7 chars/sec Japanese TTS + 10 s buffer, clamped.
+        val ms = (item.text.length * 1000L / 7 + 10_000L)
+            .coerceIn(15_000L, 90_000L)
+        val r = Runnable {
+            if (speechQueue.activeId() == item.id) {
+                log("memo: TTS utterance watchdog fired; advancing queue")
+                try { tts?.stop() } catch (e: Exception) { /* ignore */ }
+                finishSpeech(item.id)
+            }
+        }
+        speechWatchdog = r
+        avatarHandler.postDelayed(r, ms)
+    }
+
+    /** User interrupt: drop active + queued speech at once. */
+    private fun flushSpeechQueue(reason: String) {
+        val dropped = speechQueue.clear()
+        speechWatchdog?.let { avatarHandler.removeCallbacks(it) }
+        speechWatchdog = null
+        if (dropped > 0) {
+            try { tts?.stop() } catch (e: Exception) { /* ignore */ }
+            log("memo: TTS queue flushed ($reason, dropped=$dropped)")
+        }
+        updateSpeakingFace()
     }
 
     /**
@@ -2913,6 +3021,7 @@ class GadgetRuntime(private val appContext: Context) {
             }
             CaptureSession(conn).also { capture = it }
         }
+        flushSpeechQueue("recording start")
         fun fail(reason: String) {
             log("mg: capture not started: $reason (signalling only)")
             synchronized(captureLock) { if (capture === session) capture = null }

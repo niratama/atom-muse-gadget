@@ -749,6 +749,37 @@ private fun spokenTextTests() {
         SpokenText.format("短い返信。") == "短い返信。")
 }
 
+private fun speechQueueTests() {
+    fun item(id: String) = SpeechQueue.Item(id, "text-$id")
+    val q = SpeechQueue(maxWaiting = 3)
+    check("queue idle at start", q.isIdle() && q.next() == null)
+    check("queue enqueue no drop", q.enqueue(item("a")) == null)
+    q.enqueue(item("b")); q.enqueue(item("c"))
+    check("queue waiting counts", q.waitingCount() == 3)
+    val dropped = q.enqueue(item("d"))
+    check("queue drops oldest beyond cap", dropped?.id == "a")
+    check("queue cap holds", q.waitingCount() == 3)
+    check("queue next takes head", q.next()?.id == "b")
+    check("queue busy blocks next", q.next() == null)
+    check("queue active id", q.activeId() == "b" && !q.isIdle())
+    check("queue stale finish ignored", !q.finish("a"))
+    check("queue finish active", q.finish("b"))
+    check("queue advances in order", q.next()?.id == "c")
+    q.finish("c")
+    check("queue last in order", q.next()?.id == "d")
+    q.finish("d")
+    check("queue drains to idle", q.isIdle())
+    // Interrupt: clear drops active + waiting, count reported.
+    q.enqueue(item("e")); q.enqueue(item("f")); q.next()
+    check("queue clear count", q.clear() == 2)
+    check("queue clear idle", q.isIdle() && q.next() == null)
+    check("queue clear empty", q.clear() == 0)
+    // Default cap is the production 5 waiting.
+    val prod = SpeechQueue()
+    repeat(5) { prod.enqueue(item("p$it")) }
+    check("queue default cap 5", prod.enqueue(item("p5"))?.id == "p0")
+}
+
 fun main() {
     wavTests()
     levelTests()
@@ -758,6 +789,7 @@ fun main() {
     trackerTests()
     speakAllTests()
     spokenTextTests()
+    speechQueueTests()
     userUtteranceTests()
     historyFetchTests()
     println("checks=$checks failures=$failures")

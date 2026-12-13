@@ -397,6 +397,67 @@ object SpokenText {
 }
 
 /**
+ * Sequential TTS queue (0.13.7). QUEUE_FLUSH dropped the reply
+ * being spoken whenever a new one arrived before it finished
+ * (visible with speak-all on), and Android's own queue cannot
+ * drop individual waiting utterances, so waiting items live
+ * here and only one utterance is submitted at a time
+ * (QUEUE_ADD). At most [MAX_WAITING] wait behind the active
+ * one; beyond that the oldest waiting item is dropped so a
+ * burst cannot build up minutes of stale speech. Pure JVM,
+ * thread-safe; covered by test-voice.sh.
+ */
+class SpeechQueue(private val maxWaiting: Int = MAX_WAITING) {
+    data class Item(val id: String, val text: String)
+
+    private val waiting = ArrayDeque<Item>()
+    private var active: Item? = null
+
+    /** Enqueue; returns the dropped oldest waiting item, if any. */
+    @Synchronized
+    fun enqueue(item: Item): Item? {
+        var dropped: Item? = null
+        while (waiting.size >= maxWaiting) {
+            dropped = waiting.removeFirst()
+        }
+        waiting.addLast(item)
+        return dropped
+    }
+
+    /** Move the head to active if idle; null when busy/empty. */
+    @Synchronized
+    fun next(): Item? {
+        if (active != null) return null
+        val item = waiting.removeFirstOrNull() ?: return null
+        active = item
+        return item
+    }
+
+    /** Clear the active item when it finishes; false if stale. */
+    @Synchronized
+    fun finish(id: String): Boolean {
+        if (active?.id != id) return false
+        active = null
+        return true
+    }
+
+    /** Drop active + waiting (user interrupt); returns count. */
+    @Synchronized
+    fun clear(): Int {
+        val n = waiting.size + if (active != null) 1 else 0
+        waiting.clear()
+        active = null
+        return n
+    }
+
+    @Synchronized fun waitingCount(): Int = waiting.size
+    @Synchronized fun activeId(): String? = active?.id
+    @Synchronized fun isIdle(): Boolean = active == null && waiting.isEmpty()
+
+    companion object { const val MAX_WAITING = 5 }
+}
+
+/**
  * One PTT turn's reply tracking. Feed every /chat/subscribe event;
  * call [acknowledge] with the /chat/stream response once it lands.
  * [complete] + [replyText] decide presentation. Thread-confined by
