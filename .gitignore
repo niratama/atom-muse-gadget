@@ -10,3 +10,6 @@ app/local.properties
 # raw logs and screenshots (summaries live in the M*.md records)
 *.log
 *.png
+
+# avatar assets are source, not screenshots
+!app/app/src/main/assets/*.png

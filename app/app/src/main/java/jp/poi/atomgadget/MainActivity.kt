@@ -12,11 +12,22 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.IBinder
 import android.os.BatteryManager
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import android.provider.Settings
 import android.view.View
 import android.view.WindowManager
+import android.view.animation.DecelerateInterpolator
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
+import android.util.Log
+import android.widget.FrameLayout
 import android.widget.Button
+import android.widget.ImageView
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ProgressBar
@@ -48,6 +59,19 @@ class MainActivity : Activity() {
     private lateinit var recordingView: TextView
     private lateinit var levelBar: ProgressBar
     private lateinit var tokenInput: EditText
+    private lateinit var avatarView: ImageView
+    private lateinit var avatarBorderView: View
+    private val avatarBitmaps = mutableMapOf<String, Bitmap?>()
+    private var avatarState: AvatarState = AvatarState.DARK
+    // Avatar motion (0.12.3): ticker runs only while resumed.
+    private val motionHandler = Handler(Looper.getMainLooper())
+    private var motionRunning = false
+    private var lastLevelFraction = 0f
+    private var smoothedNodDeg = 0f
+    private var idleVariantAsset: String? = null
+    private var idleVariantUntilMs = 0L
+    private var nextIdleSwapMs = 0L
+    private var lastVariantIndex = -1
 
     private var runtime: GadgetRuntime? = null
     private var bound = false
@@ -73,6 +97,7 @@ class MainActivity : Activity() {
             setA11yPrompt(rt.headsetA11yPrompt)
             updateHeadsetClaimButton()
             replyView.text = rt.lastReplyText
+            setAvatar(rt.avatarState)
             setConfirmEnabled(rt.confirmEnabled)
         }
 
@@ -102,6 +127,8 @@ class MainActivity : Activity() {
             runOnUiThread { accessibilityStateView.text = text }
         override fun onHeadsetA11yPrompt(show: Boolean) =
             runOnUiThread { setA11yPrompt(show) }
+        override fun onAvatarState(state: AvatarState) =
+            runOnUiThread { setAvatar(state) }
         override fun onRecordingLevel(
             active: Boolean, fraction: Float, elapsedMs: Long
         ) = runOnUiThread {
@@ -112,6 +139,23 @@ class MainActivity : Activity() {
                 recordingView.text =
                     "● 録音中 ${elapsedMs / 1000}.${(elapsedMs % 1000) / 100}s"
                 levelBar.progress = (fraction * 100).toInt()
+                // Level pulse (0.12.2): subtle extra lean-in with
+                // voice level, smoothed over the meter interval.
+                // Nod target + border glow follow the level too
+                // (0.12.3); the motion ticker smooths the nod.
+                lastLevelFraction = fraction
+                if (::avatarBorderView.isInitialized) {
+                    avatarBorderView.alpha =
+                        0.55f + 0.45f * fraction.coerceIn(0f, 1f)
+                }
+                if (::avatarView.isInitialized &&
+                    avatarState == AvatarState.RECORDING
+                ) {
+                    animateAvatarScale(
+                        AvatarZoom.scaleForLevel(fraction),
+                        AvatarZoom.PULSE_DURATION_MS
+                    )
+                }
             }
         }
     }
@@ -147,6 +191,7 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        startAvatarMotion()
         refreshBatteryState()
         runtime?.refreshMicState()
         runtime?.refreshPttState()
@@ -154,6 +199,13 @@ class MainActivity : Activity() {
         // toggled either in Settings) and the wake lock.
         runtime?.refreshHeadsetState()
         refreshAccessibilityState()
+    }
+
+    override fun onPause() {
+        // Pause avatar animation (0.12.3): screen off / covered
+        // costs no ticker wakeups.
+        stopAvatarMotion()
+        super.onPause()
     }
 
     override fun onDestroy() {
@@ -206,6 +258,139 @@ class MainActivity : Activity() {
         a11yPromptButton.visibility = vis
     }
 
+    /** Avatar display (0.12.0): bitmaps from assets, cached. */
+    private fun setAvatarAsset(asset: String) {
+        val bmp = avatarBitmaps.getOrPut(asset) {
+            try {
+                assets.open(asset).use { BitmapFactory.decodeStream(it) }
+            } catch (e: Exception) { null }
+        }
+        if (bmp != null) avatarView.setImageBitmap(bmp)
+    }
+
+    private fun setAvatar(state: AvatarState) {
+        if (!::avatarView.isInitialized) return
+        // Any state change ends an idle variant swap; entering
+        // idle schedules the next casual swap (0.12.3).
+        idleVariantAsset = null
+        if (state == AvatarState.IDLE) {
+            nextIdleSwapMs = SystemClock.uptimeMillis() +
+                AvatarMotion.swapDelayMs(kotlin.random.Random.nextFloat())
+        }
+        setAvatarAsset(state.asset)
+        avatarView.contentDescription = "ごま（${state.label}）"
+        // Framing (0.12.3): recording = upper-body zoom with
+        // upper pivot; idle/waiting/speaking/dark = full-body.
+        avatarState = state
+        if (::avatarBorderView.isInitialized) {
+            avatarBorderView.visibility =
+                if (state == AvatarState.RECORDING) View.VISIBLE
+                else View.GONE
+        }
+        if (state == AvatarState.DARK) {
+            avatarView.translationY = 0f
+            avatarView.rotation = 0f
+        }
+        animateAvatarScale(
+            AvatarZoom.targetScale(state), AvatarZoom.ZOOM_DURATION_MS
+        )
+    }
+
+    // --- Avatar motion ticker (0.12.3) ---
+    // Idle: full-body bob + tilt sway + occasional variant swap.
+    // Recording: level-driven nod (zoom/pulse/border elsewhere).
+    // Waiting/speaking: mild bob. Dark: static. Runs only while
+    // the Activity is resumed (battery).
+    private val motionTick = object : Runnable {
+        override fun run() {
+            if (!motionRunning) return
+            if (::avatarView.isInitialized) {
+                val now = SystemClock.uptimeMillis()
+                val density = resources.displayMetrics.density
+                when (avatarState) {
+                    AvatarState.IDLE -> {
+                        avatarView.translationY =
+                            AvatarMotion.bobDp(avatarState, now) * density
+                        avatarView.rotation =
+                            AvatarMotion.swayDeg(avatarState, now)
+                        updateIdleVariant(now)
+                    }
+                    AvatarState.WAITING, AvatarState.SPEAKING -> {
+                        avatarView.translationY =
+                            AvatarMotion.bobDp(avatarState, now) * density
+                        avatarView.rotation = 0f
+                    }
+                    AvatarState.RECORDING -> {
+                        avatarView.translationY = 0f
+                        val target = AvatarMotion.nodDeg(lastLevelFraction)
+                        smoothedNodDeg += (target - smoothedNodDeg) * 0.35f
+                        avatarView.rotation = smoothedNodDeg
+                    }
+                    AvatarState.DARK -> {
+                        avatarView.translationY = 0f
+                        avatarView.rotation = 0f
+                    }
+                }
+            }
+            motionHandler.postDelayed(this, AvatarMotion.TICK_MS)
+        }
+    }
+
+    private fun updateIdleVariant(nowMs: Long) {
+        val current = idleVariantAsset
+        if (current != null) {
+            if (nowMs >= idleVariantUntilMs) {
+                idleVariantAsset = null
+                setAvatarAsset(AvatarState.IDLE.asset)
+                nextIdleSwapMs = nowMs +
+                    AvatarMotion.swapDelayMs(
+                        kotlin.random.Random.nextFloat()
+                    )
+            }
+        } else if (nextIdleSwapMs in 1..nowMs) {
+            val idx = AvatarMotion.variantIndex(
+                kotlin.random.Random.nextFloat(), lastVariantIndex
+            )
+            lastVariantIndex = idx
+            val asset = AvatarMotion.IDLE_VARIANT_ASSETS[idx]
+            idleVariantAsset = asset
+            idleVariantUntilMs = nowMs + AvatarMotion.SWAP_DURATION_MS
+            setAvatarAsset(asset)
+            Log.i("AtomGadget", "avatar: idle variant=$asset")
+        }
+    }
+
+    private fun startAvatarMotion() {
+        if (motionRunning) return
+        motionRunning = true
+        // Fresh swap schedule on resume: no swap debt accrues
+        // while paused/screen-off.
+        if (avatarState == AvatarState.IDLE && idleVariantAsset == null) {
+            nextIdleSwapMs = SystemClock.uptimeMillis() +
+                AvatarMotion.swapDelayMs(kotlin.random.Random.nextFloat())
+        }
+        motionHandler.post(motionTick)
+    }
+
+    private fun stopAvatarMotion() {
+        motionRunning = false
+        motionHandler.removeCallbacks(motionTick)
+    }
+
+    private fun animateAvatarScale(scale: Float, durationMs: Long) {
+        if (avatarView.width > 0) {
+            avatarView.pivotX = avatarView.width / 2f
+            avatarView.pivotY = avatarView.height *
+                AvatarZoom.pivotYFraction(avatarState)
+        }
+        avatarView.animate()
+            .scaleX(scale)
+            .scaleY(scale)
+            .setDuration(durationMs)
+            .setInterpolator(DecelerateInterpolator())
+            .start()
+    }
+
     /** Confirm button only occupies the main view while armed. */
     private fun setConfirmEnabled(enabled: Boolean) {
         confirmButton.isEnabled = enabled
@@ -221,29 +406,34 @@ class MainActivity : Activity() {
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val title = TextView(this).apply {
             text = "Atom Gadget ${GadgetRuntime.VERSION}"
-            textSize = 18f
-        }
-        statusView = TextView(this).apply { textSize = 13f }
-        wifiStateView = TextView(this).apply {
             textSize = 13f
             maxLines = 1
+        }
+        statusView = TextView(this).apply { textSize = 11f; maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END }
+        wifiStateView = TextView(this).apply {
+            textSize = 11f
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
         }
         batteryStateView = TextView(this).apply {
-            textSize = 13f
+            textSize = 11f
             maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
         }
         // W4: last PTT broadcast seen / rollback warning. The
         // Unihertz PTT-key setting cannot be read from the app,
         // so absence since boot is the indicator (31-PHASE2-W4.md).
         pttStateView = TextView(this).apply {
-            textSize = 13f
-            maxLines = 2
+            textSize = 11f
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
         }
         // Headset spike (0.10.2): last media-button event, one
         // replace-style line under the PTT line.
         headsetStateView = TextView(this).apply {
-            textSize = 13f
-            maxLines = 2
+            textSize = 11f
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
             text = "イヤホンボタン: 未受信"
         }
         // Recording meter (0.11.1): visible only while
@@ -286,7 +476,7 @@ class MainActivity : Activity() {
             text = "返信"
             textSize = 13f
         }
-        replyView = TextView(this).apply { textSize = 16f }
+        replyView = TextView(this).apply { textSize = 15f }
         val replyScroll = ScrollView(this)
         replyScroll.addView(replyView)
 
@@ -384,19 +574,74 @@ class MainActivity : Activity() {
             )
         )
 
+        // Avatar (0.12.1): 52% of screen height, CENTER_CROP
+        // full width (face fills width, sides cropped) — user
+        // found 140dp FIT_CENTER too small to read expressions.
+        // Title/status compacted to 11-13sp single lines; reply
+        // scroll (weight 1) keeps the remaining ~35%.
+        avatarView = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            adjustViewBounds = false
+        }
+        // Recording border glow (0.12.3): StopWatch-style ring,
+        // rectangular here; alpha follows mic level.
+        avatarBorderView = View(this).apply {
+            background = GradientDrawable().apply {
+                setColor(Color.TRANSPARENT)
+                setStroke(
+                    (4 * resources.displayMetrics.density).toInt(),
+                    Color.rgb(255, 64, 64)
+                )
+                cornerRadius = 12 * resources.displayMetrics.density
+            }
+            visibility = View.GONE
+            isClickable = false
+        }
+        val avatarFrame = FrameLayout(this)
+        avatarFrame.addView(
+            avatarView,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+        avatarFrame.addView(
+            avatarBorderView,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+        setAvatar(AvatarState.DARK)
         val main = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         main.addView(title)
-        main.addView(statusView)
-        main.addView(wifiStateView)
-        main.addView(batteryStateView)
-        main.addView(pttStateView)
-        main.addView(headsetStateView)
+        main.addView(
+            avatarFrame,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                (resources.displayMetrics.heightPixels * 0.52f).toInt()
+            )
+        )
+        // 0.12.1 tidy: main = avatar, one connection+battery
+        // line, reply, meter, a11y prompt. BLE status / PTT
+        // last-seen / headset last-event move to detail.
+        val connRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        connRow.addView(
+            wifiStateView,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        )
+        connRow.addView(batteryStateView)
+        main.addView(connRow)
+        detail.addView(statusView, 0)
+        detail.addView(pttStateView, 1)
+        detail.addView(headsetStateView, 2)
         main.addView(a11yPromptView)
         main.addView(a11yPromptButton)
         main.addView(recordingView)
         main.addView(levelBar)
         main.addView(confirmButton)
-        main.addView(replyLabel)
         main.addView(
             replyScroll,
             LinearLayout.LayoutParams(

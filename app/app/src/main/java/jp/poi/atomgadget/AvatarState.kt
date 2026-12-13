@@ -1,0 +1,163 @@
+package jp.poi.atomgadget
+
+import kotlin.math.PI
+import kotlin.math.sin
+
+/**
+ * Goma avatar display (0.12.0): pure state resolution.
+ *
+ * The main screen shows one of four 240x240 images (resized from
+ * the kiosk assets, ~11 KB each after palette quantization):
+ *   idle     -> goma_idle.png   (connected, nothing happening)
+ *   recording-> goma_waking.png (mic capture running)
+ *   waiting  -> goma_base.png   (memo posted, reply pending)
+ *   speaking -> goma_base.png   (reply presented / TTS)
+ *   dark     -> goma_dark.png   (Wi-Fi session down)
+ *
+ * Priority: recording > speaking > waiting > idle/dark, so a new
+ * PTT press during TTS immediately shows the recording face, and
+ * the dark face only appears when nothing else is going on.
+ */
+enum class AvatarState(val asset: String) {
+    IDLE("goma_idle.png"),
+    RECORDING("goma_waking.png"),
+    WAITING("goma_base.png"),
+    SPEAKING("goma_base.png"),
+    DARK("goma_dark.png");
+
+    val label: String get() = name.lowercase()
+}
+
+/**
+ * Avatar zoom while recording (0.12.2, reframed 0.12.3): the
+ * recording framing is upper-body — scale 1.5 with the pivot in
+ * the upper area so the head/shoulders fill the frame (listening
+ * feel, per user direction), while idle stays full-body at 1.0.
+ * Pure scale math; MainActivity animates scaleX/Y (no layout
+ * change). Level pulse adds up to +0.05 on top of the recording
+ * zoom, driven by the existing meter fraction.
+ */
+object AvatarZoom {
+    const val NORMAL_SCALE = 1.0f
+    const val RECORDING_SCALE = 1.5f
+    const val LEVEL_PULSE_MAX = 0.05f
+    const val ZOOM_DURATION_MS = 250L
+    const val PULSE_DURATION_MS = 120L
+
+    /** Pivot height as a fraction of view height: upper area
+     *  while recording (head stays put, body crops below),
+     *  center otherwise. */
+    const val RECORDING_PIVOT_Y_FRACTION = 0.32f
+    const val NORMAL_PIVOT_Y_FRACTION = 0.5f
+
+    fun targetScale(state: AvatarState): Float =
+        if (state == AvatarState.RECORDING) RECORDING_SCALE else NORMAL_SCALE
+
+    fun pivotYFraction(state: AvatarState): Float =
+        if (state == AvatarState.RECORDING) RECORDING_PIVOT_Y_FRACTION
+        else NORMAL_PIVOT_Y_FRACTION
+
+    fun scaleForLevel(fraction: Float): Float =
+        RECORDING_SCALE + LEVEL_PULSE_MAX * fraction.coerceIn(0f, 1f)
+}
+
+/**
+ * Avatar motion split (0.12.3), pure math. User direction:
+ * recording = upper-body listening; idle = full-body casual
+ * animation.
+ *
+ * - IDLE: slow bob (translationY sine, 2.6 s) + slight tilt
+ *   sway (3.4 s), plus an occasional brief swap to a pool
+ *   variant image (working/making/milestone) every 20-40 s
+ *   for ~3.5 s — casual life, not a slideshow.
+ * - RECORDING: no bob; tilt/nod driven by mic level (quiet =
+ *   slight lean one way, loud = nod the other), on top of the
+ *   upper-body zoom + level pulse in AvatarZoom.
+ * - WAITING/SPEAKING: mild bob only.
+ * - DARK: static (all offsets zero).
+ *
+ * MainActivity runs a ~50 ms ticker only while resumed, so
+ * screen-off / paused costs nothing.
+ */
+object AvatarMotion {
+    const val TICK_MS = 50L
+
+    const val IDLE_BOB_PERIOD_MS = 2600.0
+    const val IDLE_BOB_AMPLITUDE_DP = 4f
+    const val IDLE_TILT_PERIOD_MS = 3400.0
+    const val IDLE_TILT_AMPLITUDE_DEG = 1.2f
+
+    const val MILD_BOB_PERIOD_MS = 2200.0
+    const val MILD_BOB_AMPLITUDE_DP = 2f
+
+    /** Recording nod: rotation at silence / at full level. */
+    const val NOD_QUIET_DEG = -1.5f
+    const val NOD_LOUD_DEG = 2.5f
+
+    /** Idle variant swap cadence. */
+    const val SWAP_MIN_DELAY_MS = 20_000L
+    const val SWAP_MAX_DELAY_MS = 40_000L
+    const val SWAP_DURATION_MS = 3_500L
+    val IDLE_VARIANT_ASSETS = listOf(
+        "goma_working.png",
+        "goma_making.png",
+        "goma_milestone.png"
+    )
+
+    private fun sine(tMs: Long, periodMs: Double): Float =
+        sin(2.0 * PI * (tMs % periodMs.toLong()) / periodMs).toFloat()
+
+    /** Vertical bob offset in dp (multiply by density). */
+    fun bobDp(state: AvatarState, tMs: Long): Float = when (state) {
+        AvatarState.IDLE ->
+            IDLE_BOB_AMPLITUDE_DP * sine(tMs, IDLE_BOB_PERIOD_MS)
+        AvatarState.WAITING, AvatarState.SPEAKING ->
+            MILD_BOB_AMPLITUDE_DP * sine(tMs, MILD_BOB_PERIOD_MS)
+        AvatarState.RECORDING, AvatarState.DARK -> 0f
+    }
+
+    /** Idle sway rotation in degrees (recording uses nod). */
+    fun swayDeg(state: AvatarState, tMs: Long): Float = when (state) {
+        AvatarState.IDLE ->
+            IDLE_TILT_AMPLITUDE_DEG * sine(tMs, IDLE_TILT_PERIOD_MS)
+        else -> 0f
+    }
+
+    /** Recording listening nod from mic level fraction 0..1. */
+    fun nodDeg(levelFraction: Float): Float {
+        val f = levelFraction.coerceIn(0f, 1f)
+        return NOD_QUIET_DEG + (NOD_LOUD_DEG - NOD_QUIET_DEG) * f
+    }
+
+    /** Delay until the next idle variant swap, from a uniform
+     *  random in [0,1). Always within [20 s, 40 s]. */
+    fun swapDelayMs(random01: Float): Long {
+        val f = random01.coerceIn(0f, 0.999999f)
+        return SWAP_MIN_DELAY_MS +
+            ((SWAP_MAX_DELAY_MS - SWAP_MIN_DELAY_MS) * f).toLong()
+    }
+
+    /** Pick a variant index from a uniform random in [0,1),
+     *  never repeating [previous] (pass -1 for none). */
+    fun variantIndex(random01: Float, previous: Int): Int {
+        val n = IDLE_VARIANT_ASSETS.size
+        var idx = (random01.coerceIn(0f, 0.999999f) * n).toInt()
+        if (idx == previous) idx = (idx + 1) % n
+        return idx
+    }
+}
+
+object AvatarResolver {
+    fun resolve(
+        wifiUp: Boolean,
+        recording: Boolean,
+        waiting: Boolean,
+        speaking: Boolean
+    ): AvatarState = when {
+        recording -> AvatarState.RECORDING
+        speaking -> AvatarState.SPEAKING
+        waiting -> AvatarState.WAITING
+        wifiUp -> AvatarState.IDLE
+        else -> AvatarState.DARK
+    }
+}

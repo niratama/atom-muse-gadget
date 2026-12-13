@@ -235,7 +235,7 @@ class GadgetRuntime(private val appContext: Context) {
         private const val CHUNK_MAGIC = 0xFE
         private const val CHUNK_HEADER_BYTES = 3
         private const val MAX_NOTIFY_CHUNK = 160
-        const val VERSION = "0.11.4"
+        const val VERSION = "0.12.3"
         // Linux network.py CURRENT_CONNECTION_LABEL: the dummy
         // wifi_scan entry offered when already online.
         private const val WIFI_CURRENT_CONNECTION_LABEL = "Use current connection"
@@ -350,6 +350,8 @@ class GadgetRuntime(private val appContext: Context) {
         fun onHeadsetA11yPrompt(show: Boolean)
         /** Recording meter (0.11.1): active, 0..1 level, elapsed. */
         fun onRecordingLevel(active: Boolean, fraction: Float, elapsedMs: Long)
+        /** Avatar display (0.12.0): state-driven face. */
+        fun onAvatarState(state: AvatarState)
     }
 
     @Volatile var uiListener: UiListener? = null
@@ -378,6 +380,44 @@ class GadgetRuntime(private val appContext: Context) {
     @Volatile var headsetA11yPrompt: Boolean = false
         private set
     private val a11yPromptNotifier = AccessibilityPromptNotifier()
+    /** Avatar display (0.12.0): inputs + current face. */
+    @Volatile var avatarState: AvatarState = AvatarState.DARK
+        private set
+    @Volatile private var avatarWifiUp = false
+    @Volatile private var avatarRecording = false
+    @Volatile private var avatarSpeaking = false
+    private val avatarHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private var avatarSpeakingReset: Runnable? = null
+
+    /** Recompute + publish the avatar face; logs transitions. */
+    private fun refreshAvatar() {
+        val next = AvatarResolver.resolve(
+            wifiUp = avatarWifiUp,
+            recording = avatarRecording,
+            waiting = memoTurnInFlight,
+            speaking = avatarSpeaking
+        )
+        if (next != avatarState) {
+            avatarState = next
+            log("avatar: state=${next.label}")
+            uiListener?.onAvatarState(next)
+        }
+    }
+
+    /** Speaking face for an estimated TTS duration, then revert. */
+    private fun avatarSpeakingFor(textLen: Int) {
+        avatarSpeaking = true
+        refreshAvatar()
+        avatarSpeakingReset?.let { avatarHandler.removeCallbacks(it) }
+        // ~7 chars/sec Japanese TTS, clamped 2..60 s.
+        val ms = (textLen * 1000L / 7).coerceIn(2_000L, 60_000L)
+        val r = Runnable {
+            avatarSpeaking = false
+            refreshAvatar()
+        }
+        avatarSpeakingReset = r
+        avatarHandler.postDelayed(r, ms)
+    }
 
     fun logText(): String = synchronized(logLines) { logLines.joinToString("\n") }
     private val logLines = ArrayDeque<String>()
@@ -2119,6 +2159,8 @@ class GadgetRuntime(private val appContext: Context) {
                 .apply()
         },
         onState = { up, _ ->
+            avatarWifiUp = up
+            refreshAvatar()
             wifiStateText = if (up) {
                 "Wi-Fiセッション: 接続中（PTTはボイスメモ）"
             } else {
@@ -2132,6 +2174,7 @@ class GadgetRuntime(private val appContext: Context) {
             // (review #2); the delayed, re-checked release lets
             // TTS finish without leaking the lock on failures.
             memoTurnInFlight = false
+            refreshAvatar()
             scheduleWakeLockRelease()
         },
         log = { msg -> log(msg) }
@@ -2158,6 +2201,10 @@ class GadgetRuntime(private val appContext: Context) {
     // and log getRoutedDevice after start to verify.
 
     private fun notifyRecording(active: Boolean, fraction: Float, startedMs: Long) {
+        if (avatarRecording != active) {
+            avatarRecording = active
+            refreshAvatar()
+        }
         uiListener?.onRecordingLevel(
             active, fraction,
             if (active) System.currentTimeMillis() - startedMs else 0L
@@ -2341,6 +2388,7 @@ class GadgetRuntime(private val appContext: Context) {
         memoTurnInFlight = true
         val posted = wifiSession.postVoiceMemo(wav)
         if (!posted) memoTurnInFlight = false
+        refreshAvatar()
         log(
             "memo: recorded ${"%.1f".format(seconds)}s, wav=${wav.size}B, " +
                 "posted=$posted (held ${System.currentTimeMillis() - session.startedMs}ms, " +
@@ -2356,6 +2404,7 @@ class GadgetRuntime(private val appContext: Context) {
         uiListener?.onReply(text)
         updateStatus("返信受信")
         wakeScreenBriefly()
+        avatarSpeakingFor(text.length)
         speakReply(text)
         // Wake lock release is owned by WifiSession.onTurnEnded
         // (fires right after this on the turn path, re-checked
@@ -2426,6 +2475,8 @@ class GadgetRuntime(private val appContext: Context) {
      */
     private fun stopWifiSessionAfterForget() {
         wifiSession.stop()
+        avatarWifiUp = false
+        refreshAvatar()
         wifiStateText = "Wi-Fiセッション: 未開始"
         uiListener?.onWifiState(wifiStateText)
         refreshPttState()
