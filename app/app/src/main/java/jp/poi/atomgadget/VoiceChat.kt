@@ -73,14 +73,15 @@ object VoiceMemo {
 
     /**
      * POST /chat/stream body for a voice note (link_client.py
-     * send_voice): items carry the file; no session_id, so the memo
-     * lands in the main chat like the BLE PTT transcription did.
+     * send_voice): items carry the file. session_id (0.13.4)
+     * targets a side chat when set; omitted = main chat, like
+     * the BLE PTT transcription.
      * output_modality "text" is explicit (iOS finding: accepted,
      * text reply returns; server TTS is not relied on — the Atom
      * speaks with Android TTS). device "mcu-wearable" asks for short
      * plain sentences (link_client.py send_chat docstring).
      */
-    fun payloadJson(nodeId: String, wav: ByteArray): String {
+    fun payloadJson(nodeId: String, wav: ByteArray, sessionId: String? = null): String {
         require(wav.isNotEmpty() && wav.size <= MAX_WAV_BYTES) {
             "voice note must contain at most 2 MiB of WAV audio"
         }
@@ -98,8 +99,22 @@ object VoiceMemo {
                 )
             )
         )
+        if (!sessionId.isNullOrEmpty()) body["session_id"] = sessionId
         return MiniJson.stringify(body)
     }
+}
+
+/**
+ * POST /chat/subscribe body (link_client.py subscribe_chat):
+ * {"session_id": ...} for a side chat, {} for main. A side
+ * chat that has never been spoken to answers 404 until the
+ * first /chat/stream creates it; WifiSession reopens the
+ * subscription after the first acknowledged send.
+ */
+object ChatSubscribe {
+    fun bodyJson(sessionId: String?): String =
+        if (sessionId.isNullOrEmpty()) "{}"
+        else MiniJson.stringify(mapOf("session_id" to sessionId))
 }
 
 /**
@@ -125,6 +140,207 @@ internal fun stripControls(text: String): String {
         }
     }
     return sb.toString()
+}
+
+/**
+ * User utterance from a message.user payload (0.13.2, for chat
+ * history). Shape per the SDK references: terminal_chat.py
+ * LiveUsers reads display_text, then content, then text, and
+ * waits while display_text_ready is false; the ESP32 chat link
+ * (muse_chat_link.c on_row) notes a voice-note row reads
+ * "<transcript>\n[file:audio/wav ...]", or "[Voice note]"
+ * before transcription lands. So: same precedence, drop the
+ * attachment suffix, and treat the placeholder / not-ready row
+ * as no text yet — a later row for the same message carries
+ * the transcript. A structured transcript (role=user text
+ * items, mirroring transcriptText) is a last fallback.
+ * Returns null when nothing usable is present.
+ */
+internal fun userUtteranceText(
+    payload: Map<String, Any?>,
+    messageId: String? = null
+): String? {
+    if (payload["display_text_ready"] == false) return null
+    var raw = listOf("display_text", "content", "text")
+        .firstNotNullOfOrNull { payload[it] as? String }
+    if (raw == null) {
+        val transcript = payload["transcript"]
+        raw = if (transcript is String) {
+            transcript
+        } else {
+            userTranscriptText(transcript, messageId).takeIf { it.isNotEmpty() }
+        }
+    }
+    if (raw == null) return null
+    val attachment = raw.indexOf("\n[file:")
+    if (attachment >= 0) raw = raw.substring(0, attachment)
+    val text = stripControls(raw).trim()
+    if (text.isEmpty() || text == "[Voice note]" ||
+        text.startsWith("[file:")
+    ) {
+        return null
+    }
+    return text.take(64 * 1024)
+}
+
+/** Structured-transcript fallback: role=user text items only. */
+private fun userTranscriptText(value: Any?, messageId: String?): String {
+    val map = value as? Map<*, *> ?: return ""
+    val messages = map["messages"] as? List<*> ?: return ""
+    val users = messages.filterIsInstance<Map<*, *>>()
+        .filter { it["role"] == "user" }
+    val matched = if (messageId != null) {
+        users.filter { it["id"] == messageId }.ifEmpty { users }
+    } else {
+        users
+    }
+    if (matched.isEmpty()) return ""
+    val content = matched.last()["content"] as? List<*> ?: return ""
+    return content.filterIsInstance<Map<*, *>>()
+        .filter { it["type"] == "text" }
+        .mapNotNull { it["text"] as? String }
+        .joinToString("\n")
+}
+
+/**
+ * GET /chat/history parsing (0.13.2). Shape per the SDK ESP32
+ * apps chat (muse_apps_chat.c): {"ok": true, "result":
+ * {"chat_events": [{"role", "display_text", "event_name",
+ * "message_id"}, ...], "has_more": ...}}. Entries are taken
+ * in feed order (oldest first, as the ESP32 store inserts
+ * them before live messages), deduped by message_id keeping
+ * the last row (a voice note's transcript update), filtered
+ * to user/assistant text, and paired user -> assistant into
+ * turns. No timestamp field is documented, so turns carry 0
+ * unless a numeric timestamp field is present; the UI hides
+ * the time then. Frame bound: the ESP32 asks limit=1 because
+ * its inbound buffer is 12-17 KB; this client buffers 1 MiB
+ * (Linux README: modest history pages), so WifiSession tries
+ * a larger limit and steps down on overflow/failure.
+ */
+object ChatHistoryFetch {
+    /** Request limits, largest first (see class doc). */
+    val LIMIT_LADDER = listOf(48, 16, 4)
+
+    /**
+     * Limits for one fetch (0.13.5). A side chat starts smaller:
+     * limit=48 with session_id timed out on device (15 s) while
+     * the main chat answered 112 KB fine, so step 16 -> 4 -> 1
+     * (the ESP32's limit=1 floor) instead of giving up.
+     */
+    fun ladderFor(sessionId: String?): List<Int> =
+        if (sessionId.isNullOrEmpty()) LIMIT_LADDER
+        else listOf(16, 4, 1)
+
+    /**
+     * GET path for one history page. session_id query (0.13.4)
+     * targets a side chat; undocumented for history (the SDK
+     * documents it for stream/subscribe), so a non-2xx simply
+     * falls back to local history in WifiSession.
+     */
+    fun path(limit: Int, sessionId: String?): String =
+        if (sessionId.isNullOrEmpty()) "/chat/history?limit=$limit"
+        else "/chat/history?limit=$limit&session_id=$sessionId"
+
+    /** Entry count of a history response, -1 when malformed. */
+    fun entryCount(response: Map<String, Any?>): Int =
+        entries(response)?.size ?: -1
+
+    private fun entries(response: Map<String, Any?>): List<*>? {
+        @Suppress("UNCHECKED_CAST")
+        val result = (response["result"] as? Map<String, Any?>) ?: response
+        return result["chat_events"] as? List<*>
+    }
+
+    /** Paired turns, oldest first, newest [ChatHistory.MAX_TURNS]. */
+    fun parseTurns(response: Map<String, Any?>): List<ChatTurn> {
+        val raw = entries(response) ?: return emptyList()
+        // Dedup by message id, last row wins (transcript update).
+        val byId = LinkedHashMap<String, Map<*, *>>()
+        val anonymous = mutableListOf<Map<*, *>>()
+        for (item in raw) {
+            val entry = item as? Map<*, *> ?: continue
+            val id = (entry["message_id"] as? String)
+                ?: (entry["id"] as? String)
+            if (id.isNullOrEmpty()) {
+                anonymous.add(entry)
+            } else {
+                // Replace in place: a transcript update keeps
+                // the message's original position for pairing.
+                byId[id] = entry
+            }
+        }
+        // Anonymous rows keep feed order relative to nothing
+        // better; in practice every row carries an id.
+        val ordered = byId.values.toList() + anonymous
+        val turns = mutableListOf<ChatTurn>()
+        var pendingUser: String? = null
+        var pendingTs = 0L
+        fun flushUserOnly() {
+            pendingUser?.let {
+                turns.add(ChatTurn(pendingTs, "", it))
+                pendingUser = null
+            }
+        }
+        for (entry in ordered) {
+            @Suppress("UNCHECKED_CAST")
+            val map = entry as Map<String, Any?>
+            if (map["display_text_ready"] == false) continue
+            val role = (map["role"] as? String) ?: when (map["event_name"]) {
+                "message.user" -> "user"
+                "message.assistant" -> "assistant"
+                else -> null
+            }
+            val id = (map["message_id"] as? String)
+                ?: (map["id"] as? String)
+            when (role) {
+                "user" -> {
+                    val text = userUtteranceText(map, id) ?: continue
+                    flushUserOnly()
+                    pendingUser = text
+                    pendingTs = timestampMs(map)
+                }
+                "assistant" -> {
+                    val text = assistantText(map, id) ?: continue
+                    turns.add(ChatTurn(
+                        timestampMs(map).takeIf { it > 0 } ?: pendingTs,
+                        text, pendingUser
+                    ))
+                    pendingUser = null
+                }
+                else -> continue
+            }
+        }
+        flushUserOnly()
+        return turns.takeLast(ChatHistory.MAX_TURNS)
+    }
+
+    private fun assistantText(
+        payload: Map<String, Any?>, messageId: String?
+    ): String? {
+        var raw = listOf("display_text", "content", "text")
+            .firstNotNullOfOrNull { payload[it] as? String }
+        if (raw == null) {
+            val transcript = payload["transcript"]
+            raw = if (transcript is String) transcript else null
+        }
+        if (raw == null) return null
+        val text = stripControls(raw).trim()
+        return text.takeIf { it.isNotEmpty() }?.take(64 * 1024)
+    }
+
+    private fun timestampMs(entry: Map<String, Any?>): Long {
+        for (key in listOf("timestamp_ms", "created_at_ms", "ts_ms")) {
+            (entry[key] as? Number)?.let { return it.toLong() }
+        }
+        for (key in listOf("timestamp", "created_at", "ts")) {
+            (entry[key] as? Number)?.let {
+                val v = it.toLong()
+                return if (v in 1 until 10_000_000_000L) v * 1000 else v
+            }
+        }
+        return 0L
+    }
 }
 
 /**
@@ -161,9 +377,20 @@ class ChatTurnTracker(private val nowMs: () -> Long = { System.currentTimeMillis
 
     val isActive: Boolean get() = active
 
+    /**
+     * This turn's own user utterance (voice-note transcript),
+     * captured from the matching message.user row; null until
+     * transcription lands or when the row carries no text.
+     * Chat history pairs it with the reply (0.13.2). A later
+     * row for the same message replaces an earlier capture.
+     */
+    var userText: String? = null
+        private set
+
     fun beginTurn() {
         active = true
         acknowledged = false
+        userText = null
         userIds = emptySet()
         sessionId = null
         afterNote = false
@@ -275,6 +502,11 @@ class ChatTurnTracker(private val nowMs: () -> Long = { System.currentTimeMillis
         ).firstNotNullOfOrNull { (it as? String)?.takeIf { s -> s.isNotEmpty() } }
         if (name == "message.user") {
             afterNote = messageId != null && messageId in userIds
+            if (afterNote) {
+                // Own turn only: another message's row (which
+                // closes the window) never becomes our utterance.
+                userUtteranceText(payload, messageId)?.let { userText = it }
+            }
             lastDecision = if (afterNote) {
                 "message.user:match(window-open)"
             } else {
@@ -463,7 +695,8 @@ class ChatTurnTracker(private val nowMs: () -> Long = { System.currentTimeMillis
             "busy=$busy taskFinished=$taskFinished " +
             "replies=${replies.size} " +
             "done=${replies.values.count { it.done }} " +
-            "textLen=${replyText().length} held=${held.size}"
+            "textLen=${replyText().length} " +
+            "userTextLen=${userText?.length ?: -1} held=${held.size}"
 
     /** Joined reply text (service.py _reply_text), "" when none. */
     fun replyText(): String =

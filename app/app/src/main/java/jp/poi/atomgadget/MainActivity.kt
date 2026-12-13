@@ -3,7 +3,10 @@ package jp.poi.atomgadget
 import android.Manifest
 import android.app.Activity
 import android.bluetooth.BluetoothAdapter
+import android.app.AlertDialog
 import android.content.BroadcastReceiver
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -12,7 +15,9 @@ import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
@@ -37,6 +42,7 @@ import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -102,6 +108,7 @@ class MainActivity : Activity() {
     private lateinit var headsetConnView: TextView
     private lateinit var accessibilityStateView: TextView
     private lateinit var replySizeView: TextView
+    private lateinit var sideChatView: TextView
     private lateinit var ttsStateView: TextView
     private lateinit var tokenInput: EditText
 
@@ -200,6 +207,9 @@ class MainActivity : Activity() {
             runOnUiThread { setAvatar(state) }
         override fun onHeadsetPlugged(plugged: Boolean) =
             runOnUiThread { setHeadsetPlugged(plugged) }
+        override fun onHistoryUpdated() = runOnUiThread {
+            if (screen == Screen.HISTORY) rebuildHistory()
+        }
         override fun onRecordingLevel(
             active: Boolean, fraction: Float, elapsedMs: Long
         ) = runOnUiThread {
@@ -708,6 +718,82 @@ class MainActivity : Activity() {
         confirmButton.visibility = if (enabled) View.VISIBLE else View.GONE
     }
 
+    /** Long-press copy (0.13.4): clipboard + toast, log length only. */
+    private fun copyText(text: String) {
+        if (text.isEmpty()) return
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE)
+            as? ClipboardManager ?: return
+        cm.setPrimaryClip(ClipData.newPlainText("Atom Gadget", text))
+        Toast.makeText(this, "コピーしました", Toast.LENGTH_SHORT).show()
+        Log.i("AtomGadget", "ui: copied text (len=${text.length})")
+    }
+
+    private fun sideChatId(): String =
+        runtime?.sideChatId()
+            ?: uiPrefs().getString("side_chat_session_id", "") ?: ""
+
+    private fun refreshSideChatSummary() {
+        if (::sideChatView.isInitialized) {
+            sideChatView.text = SideChatId.label(sideChatId())
+        }
+    }
+
+    /**
+     * Side-chat session_id entry (0.13.4): paste-friendly
+     * EditText (long-press paste works; a UUID embedded in
+     * pasted text is extracted by SideChatId.normalize).
+     * Empty / メインに戻す = main chat.
+     */
+    private fun showSideChatDialog() {
+        val input = EditText(this).apply {
+            hint = "session_id（空欄でメイン）"
+            setText(sideChatId())
+            setSelectAllOnFocus(true)
+            textSize = 13f
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or
+                android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        }
+        fun apply(id: String) {
+            val rt = runtime
+            if (rt != null) {
+                rt.setSideChatId(id)
+            } else {
+                uiPrefs().edit()
+                    .putString("side_chat_session_id", id)
+                    .remove("chat_history")
+                    .apply()
+            }
+            refreshSideChatSummary()
+            Toast.makeText(
+                this,
+                if (id.isEmpty()) "メインの会話に切り替えました"
+                else "サイドチャットに切り替えました",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+        AlertDialog.Builder(this)
+            .setTitle("サイドチャット")
+            .setMessage(
+                "対象チャットのID（session_id）を貼り付けてください。" +
+                    "空欄でメインの会話に戻ります。"
+            )
+            .setView(input)
+            .setPositiveButton("保存") { _, _ ->
+                val id = SideChatId.normalize(input.text.toString())
+                if (id == null) {
+                    Toast.makeText(
+                        this, "UUIDの形式が違います",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                } else {
+                    apply(id)
+                }
+            }
+            .setNeutralButton("メインに戻す") { _, _ -> apply("") }
+            .setNegativeButton("キャンセル", null)
+            .show()
+    }
+
     // ---------------------------------------------------------- screens
     private fun showScreen(next: Screen) {
         screen = next
@@ -722,7 +808,12 @@ class MainActivity : Activity() {
         logScreenView.visibility =
             if (next == Screen.LOG) View.VISIBLE else View.GONE
         when (next) {
-            Screen.HISTORY -> rebuildHistory()
+            Screen.HISTORY -> {
+                rebuildHistory()
+                // Refresh from GET /chat/history (0.13.2);
+                // local history shows meanwhile / on failure.
+                runtime?.refreshChatHistory("history open")
+            }
             Screen.SETTINGS -> {
                 runtime?.refreshMicState()
                 runtime?.refreshPttState()
@@ -731,6 +822,7 @@ class MainActivity : Activity() {
                 refreshBatteryOptSummary()
                 refreshTtsUi()
                 replySizeView.text = replyFrameSize().labelJa
+                refreshSideChatSummary()
             }
             Screen.LOG -> {
                 logView.text = runtime?.logText() ?: logView.text
@@ -759,16 +851,22 @@ class MainActivity : Activity() {
         }
         val fmt = SimpleDateFormat("M/d HH:mm", Locale.JAPAN)
         for (turn in turns) {
+            // Fetched turns may carry no timestamp (0.13.2).
+            val time = if (turn.timestampMs > 0) {
+                fmt.format(Date(turn.timestampMs))
+            } else {
+                ""
+            }
             if (!turn.userText.isNullOrEmpty()) {
                 historyList.addView(chatBubble(
-                    turn.userText, fmt.format(Date(turn.timestampMs)),
-                    mine = true
+                    turn.userText, time, mine = true
                 ))
             }
-            historyList.addView(chatBubble(
-                turn.reply, fmt.format(Date(turn.timestampMs)),
-                mine = false
-            ))
+            if (turn.reply.isNotEmpty()) {
+                historyList.addView(chatBubble(
+                    turn.reply, time, mine = false
+                ))
+            }
         }
         // Newest at the bottom, like a chat.
         historyScroll.post {
@@ -784,6 +882,12 @@ class MainActivity : Activity() {
         }
         col.addView(TextView(this).apply {
             this.text = text
+            // Long-press copies the bubble text (0.13.4).
+            isLongClickable = true
+            setOnLongClickListener {
+                copyText(text)
+                true
+            }
             textSize = 14f
             setTextColor(COLOR_TEXT)
             background = roundedBg(
@@ -791,12 +895,14 @@ class MainActivity : Activity() {
             )
             setPadding(dp(12), dp(8), dp(12), dp(8))
         })
-        col.addView(TextView(this).apply {
-            this.text = time
-            textSize = 10f
-            setTextColor(COLOR_MUTED)
-            setPadding(dp(4), dp(2), dp(4), 0)
-        })
+        if (time.isNotEmpty()) {
+            col.addView(TextView(this).apply {
+                this.text = time
+                textSize = 10f
+                setTextColor(COLOR_MUTED)
+                setPadding(dp(4), dp(2), dp(4), 0)
+            })
+        }
         return col
     }
 
@@ -894,24 +1000,25 @@ class MainActivity : Activity() {
 
     private fun headerBar(
         title: String,
-        backTo: Screen = Screen.MAIN
+        backTo: Screen = Screen.MAIN,
+        onRefresh: (() -> Unit)? = null
     ): View {
-        // Fixed-height bar; the ‹ glyph's font padding made it
-        // sit high against the title (0.13.1 alignment fix).
+        // Fixed-height bar. The back chevron is drawn, not text:
+        // the "‹" glyph's ink sits low in its em box, so line-box
+        // centering left it below the title ink (0.13.3; the
+        // 0.13.1 includeFontPadding fix was not enough). Canvas
+        // geometry centers the ink on the bar center by
+        // construction — see ChevronGeometry in UiState.kt.
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(4), 0, dp(16), 0)
             minimumHeight = dp(56)
         }
-        bar.addView(TextView(this).apply {
-            text = "‹"
-            textSize = 30f
-            includeFontPadding = false
-            setTextColor(COLOR_TEXT)
-            gravity = Gravity.CENTER
+        bar.addView(ChevronBackView(this).apply {
             contentDescription = "戻る"
             isClickable = true
+            isFocusable = true
             setOnClickListener { showScreen(backTo) }
         }, LinearLayout.LayoutParams(dp(48), dp(56)))
         bar.addView(TextView(this).apply {
@@ -924,6 +1031,24 @@ class MainActivity : Activity() {
         }, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT, dp(56)
         ))
+        if (onRefresh != null) {
+            // Manual refresh (0.13.5): history re-fetch without
+            // leaving the screen (side-chat switch, slow page).
+            bar.addView(View(this), LinearLayout.LayoutParams(
+                0, dp(56), 1f
+            ))
+            bar.addView(TextView(this).apply {
+                text = "↻"
+                textSize = 22f
+                includeFontPadding = false
+                setTextColor(COLOR_TEXT)
+                gravity = Gravity.CENTER
+                contentDescription = "更新"
+                isClickable = true
+                isFocusable = true
+                setOnClickListener { onRefresh() }
+            }, LinearLayout.LayoutParams(dp(48), dp(56)))
+        }
         return bar
     }
 
@@ -1110,9 +1235,13 @@ class MainActivity : Activity() {
                     val moved = kotlin.math.hypot(
                         ev.x - downX, ev.y - downY
                     )
-                    if (moved < dp(12) &&
-                        SystemClock.uptimeMillis() - downAt < 400
-                    ) {
+                    val heldMs =
+                        SystemClock.uptimeMillis() - downAt
+                    if (moved < dp(12) && heldMs >= 500) {
+                        // Long-press copies the reply (0.13.4);
+                        // tap still opens history.
+                        copyText(replyView.text.toString())
+                    } else if (moved < dp(12) && heldMs < 400) {
                         Log.i("AtomGadget", "ui: history open")
                         showScreen(Screen.HISTORY)
                     }
@@ -1127,7 +1256,7 @@ class MainActivity : Activity() {
             background = roundedBg(COLOR_BUBBLE, 18f)
             setPadding(dp(14), dp(10), dp(14), dp(10))
             isClickable = true
-            contentDescription = "返信（タップで履歴）"
+            contentDescription = "返信（タップで履歴、長押しでコピー）"
             setOnClickListener {
                 Log.i("AtomGadget", "ui: history open")
                 showScreen(Screen.HISTORY)
@@ -1232,7 +1361,13 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(COLOR_BG)
         }
-        col.addView(headerBar("履歴"))
+        col.addView(headerBar("履歴", onRefresh = {
+            Log.i("AtomGadget", "ui: history refresh")
+            runtime?.refreshChatHistory("history refresh")
+            Toast.makeText(
+                this, "履歴を更新しています", Toast.LENGTH_SHORT
+            ).show()
+        }))
         historyList = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(0, dp(6), 0, dp(12))
@@ -1322,6 +1457,12 @@ class MainActivity : Activity() {
         list.addView(serviceRow)
         wifiStateView = settingRow(list, "Wi-Fiセッション", "未開始") {
             runtime?.startWifiSession("manual button")
+        }
+        sideChatView = settingRow(
+            list, "サイドチャット",
+            SideChatId.label(sideChatId())
+        ) {
+            showSideChatDialog()
         }
 
         list.addView(sectionHeader("権限"))
@@ -1528,5 +1669,32 @@ class MainActivity : Activity() {
          *  face. Set on screen-off, consumed on resume. */
         @Volatile
         private var screenWasOff = false
+    }
+
+    /**
+     * Header back button (0.13.3): chevron drawn on Canvas so
+     * its ink is centered on the view's vertical center exactly,
+     * matching the title's CENTER_VERTICAL center. A text "‹"
+     * cannot do this — its ink is offset within the em box.
+     * Sized 48x56dp by the header layout (touch target >= 48dp).
+     */
+    private class ChevronBackView(context: Context) : View(context) {
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = COLOR_TEXT
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val density = resources.displayMetrics.density
+            paint.strokeWidth = ChevronGeometry.STROKE_DP * density
+            val p = ChevronGeometry.points(
+                width.toFloat(), height.toFloat(), density
+            )
+            canvas.drawLine(p[0], p[1], p[2], p[3], paint)
+            canvas.drawLine(p[2], p[3], p[4], p[5], paint)
+        }
     }
 }

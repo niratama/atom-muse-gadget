@@ -119,6 +119,50 @@ fun main() {
         WakingPolicy.effectiveState(AvatarState.IDLE, 3000L, 3000L) ==
             AvatarState.IDLE)
 
+    // Chevron geometry (0.13.3): ink centered on view center.
+    run {
+        // 48x56dp at density 2 = 96x112px.
+        val p = ChevronGeometry.points(96f, 112f, 2f)
+        check("chevron tip at vertical center", p[3] == 56f)
+        check("chevron symmetric around center",
+            p[1] + p[5] == 112f && p[0] == p[4])
+        check("chevron tip left of ends", p[2] < p[0])
+        check("chevron ink height 18dp",
+            p[5] - p[1] == 2f * ChevronGeometry.HALF_HEIGHT_DP * 2f)
+        check("chevron ink width 10dp",
+            p[0] - p[2] == 2f * ChevronGeometry.HALF_WIDTH_DP * 2f)
+        // Any size: center stays the ink center.
+        val q = ChevronGeometry.points(50f, 50f, 1f)
+        check("chevron centered at any size",
+            q[3] == 25f && q[1] + q[5] == 50f)
+    }
+
+    // Side-chat id (0.13.4): empty=main, UUID, paste extraction.
+    run {
+        val id = "123e4567-e89b-12d3-a456-426614174000"
+        check("sidechat empty is main", SideChatId.normalize("") == "")
+        check("sidechat blank is main", SideChatId.normalize("  ") == "")
+        check("sidechat null is main", SideChatId.normalize(null) == "")
+        check("sidechat bare uuid", SideChatId.normalize(id) == id)
+        check("sidechat uppercase lowered",
+            SideChatId.normalize(id.uppercase()) == id)
+        check("sidechat extracted from pasted line",
+            SideChatId.normalize("Atom: `$id`") == id)
+        check("sidechat garbage invalid",
+            SideChatId.normalize("hello") == null)
+        check("sidechat short invalid",
+            SideChatId.normalize("123e4567-e89b") == null)
+        check("sidechat long blob invalid",
+            SideChatId.normalize("x".repeat(200) + id) == null)
+        check("sidechat label main", SideChatId.label("") == "Main")
+        check("sidechat label short",
+            SideChatId.label(id) == "123e4567…")
+        check("sidechat stored valid",
+            SideChatId.isValidStored(id) &&
+                SideChatId.isValidStored("") &&
+                !SideChatId.isValidStored("nope"))
+    }
+
     println("ui: $checks checks, failures=$failures")
     if (failures > 0) kotlin.system.exitProcess(1)
 }

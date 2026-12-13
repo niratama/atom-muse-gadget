@@ -67,6 +67,31 @@ private fun payloadTests() {
         refused = true
     }
     check("payload oversize refused", refused)
+    // Side chat (0.13.4): session_id only when set.
+    val sideId = "123e4567-e89b-12d3-a456-426614174000"
+    val sideBody = MiniJson.parseObject(
+        VoiceMemo.payloadJson("gadget-6a7e12", wav, sideId))
+    check("payload session_id set", sideBody["session_id"] == sideId)
+    val emptyBody = MiniJson.parseObject(
+        VoiceMemo.payloadJson("gadget-6a7e12", wav, ""))
+    check("payload empty session omitted",
+        !emptyBody.containsKey("session_id"))
+    check("subscribe body main", ChatSubscribe.bodyJson("") == "{}")
+    check("subscribe body null main",
+        ChatSubscribe.bodyJson(null) == "{}")
+    check("subscribe body side",
+        MiniJson.parseObject(ChatSubscribe.bodyJson(sideId))["session_id"]
+            == sideId)
+    check("history path main",
+        ChatHistoryFetch.path(48, "") == "/chat/history?limit=48")
+    check("history ladder main",
+        ChatHistoryFetch.ladderFor(null) == listOf(48, 16, 4) &&
+            ChatHistoryFetch.ladderFor("") == listOf(48, 16, 4))
+    check("history ladder side",
+        ChatHistoryFetch.ladderFor(sideId) == listOf(16, 4, 1))
+    check("history path side",
+        ChatHistoryFetch.path(16, sideId) ==
+            "/chat/history?limit=16&session_id=$sideId")
 }
 
 private fun event(
@@ -426,6 +451,162 @@ private fun levelTests() {
         LevelStats.meterFraction(1000) < LevelStats.meterFraction(10000))
 }
 
+private fun userUtteranceTests() {
+    // Extraction precedence (terminal_chat.py LiveUsers):
+    // display_text > content > text.
+    check("utterance: display_text wins",
+        userUtteranceText(mapOf(
+            "display_text" to "表示", "content" to "内容",
+            "text" to "本文")) == "表示")
+    check("utterance: content fallback",
+        userUtteranceText(mapOf(
+            "content" to "内容", "text" to "本文")) == "内容")
+    check("utterance: text fallback",
+        userUtteranceText(mapOf("text" to "本文")) == "本文")
+    check("utterance: none absent",
+        userUtteranceText(mapOf("message_id" to "u")) == null)
+    // Voice-note row shape (ESP32 muse_chat_link.c): transcript
+    // plus attachment suffix; placeholder before transcription.
+    check("utterance: attachment suffix stripped",
+        userUtteranceText(mapOf(
+            "display_text" to "こんにちは\n[file:audio/wav note]")) ==
+            "こんにちは")
+    check("utterance: placeholder is none",
+        userUtteranceText(mapOf("display_text" to "[Voice note]")) == null)
+    check("utterance: attachment only is none",
+        userUtteranceText(mapOf(
+            "display_text" to "[file:audio/wav note]")) == null)
+    check("utterance: not-ready waits",
+        userUtteranceText(mapOf(
+            "display_text" to "まだ", "display_text_ready" to false)) == null)
+    check("utterance: controls stripped, trimmed",
+        userUtteranceText(mapOf(
+            "display_text" to "  a\u0007b  ")) == "ab")
+    // Structured transcript fallback: role=user items only.
+    check("utterance: transcript fallback",
+        userUtteranceText(mapOf(
+            "transcript" to mapOf("messages" to listOf(
+                mapOf("id" to "u1", "role" to "user",
+                    "content" to listOf(mapOf(
+                        "type" to "text", "text" to "質問です"))),
+                mapOf("id" to "r1", "role" to "assistant",
+                    "content" to listOf(mapOf(
+                        "type" to "text", "text" to "答えです")))
+            ))), "u1") == "質問です")
+
+    // Tracker capture: own message.user only; a placeholder row
+    // first, then the transcript row replaces it; another
+    // message's row never overwrites.
+    var now = 2_000_000L
+    val t = ChatTurnTracker { now }
+    t.beginTurn()
+    t.acknowledge(mapOf("result" to mapOf(
+        "message_id" to "u20", "session_id" to "chat-1")))
+    t.feed(event("message.user", mapOf(
+        "message_id" to "u20", "session_id" to "chat-1",
+        "display_text" to "[Voice note]"), seq = 101))
+    check("utterance: placeholder not captured", t.userText == null)
+    t.feed(event("message.user", mapOf(
+        "message_id" to "u20", "session_id" to "chat-1",
+        "display_text" to "今日の天気は？\n[file:audio/wav note]"),
+        seq = 102))
+    check("utterance: transcript captured",
+        t.userText == "今日の天気は？")
+    t.feed(event("message.user", mapOf(
+        "message_id" to "u-other", "session_id" to "chat-1",
+        "display_text" to "他人の発話"), seq = 103))
+    check("utterance: foreign row ignored",
+        t.userText == "今日の天気は？")
+    check("utterance: debug len only",
+        t.debugState().contains("userTextLen=7"))
+    t.endTurn()
+    t.beginTurn()
+    check("utterance: reset on begin", t.userText == null)
+    // Pre-ack held row is captured once ack binds the turn.
+    t.feed(event("message.user", mapOf(
+        "message_id" to "u21", "display_text" to "先行発話"), seq = 104))
+    t.acknowledge(mapOf("result" to mapOf("message_id" to "u21")))
+    check("utterance: held row captured", t.userText == "先行発話")
+    t.endTurn()
+}
+
+private fun historyFetchTests() {
+    // SDK shape: {ok, result:{chat_events:[{role, display_text,
+    // event_name, message_id}], has_more}} (muse_apps_chat.c).
+    fun entry(
+        role: String, id: String, text: String,
+        extra: Map<String, Any?> = emptyMap()
+    ): Map<String, Any?> = mapOf(
+        "role" to role, "message_id" to id,
+        "event_name" to "message.$role", "display_text" to text
+    ) + extra
+    fun response(events: List<Any?>): Map<String, Any?> = mapOf(
+        "ok" to true,
+        "result" to mapOf("chat_events" to events, "has_more" to true)
+    )
+
+    val turns = ChatHistoryFetch.parseTurns(response(listOf(
+        entry("user", "u1", "天気は？\n[file:audio/wav note]"),
+        entry("assistant", "r1", "晴れです"),
+        entry("user", "u2", "ありがとう"),
+        entry("assistant", "r2", "どういたしまして")
+    )))
+    check("history: paired turns", turns.size == 2 &&
+        turns[0].userText == "天気は？" && turns[0].reply == "晴れです" &&
+        turns[1].userText == "ありがとう" &&
+        turns[1].reply == "どういたしまして")
+    check("history: no timestamp is 0", turns.all { it.timestampMs == 0L })
+    check("history: entry count",
+        ChatHistoryFetch.entryCount(response(listOf(
+            entry("user", "u1", "x")))) == 1)
+    check("history: malformed count",
+        ChatHistoryFetch.entryCount(emptyMap()) == -1 &&
+            ChatHistoryFetch.parseTurns(emptyMap()).isEmpty())
+
+    // Dedup by id: transcript update replaces placeholder in
+    // place, pairing position kept.
+    val updated = ChatHistoryFetch.parseTurns(response(listOf(
+        entry("user", "u1", "[Voice note]"),
+        entry("assistant", "r1", "答え"),
+        entry("user", "u1", "質問\n[file:audio/wav note]")
+    )))
+    check("history: dedup transcript update", updated.size == 1 &&
+        updated[0].userText == "質問" && updated[0].reply == "答え")
+
+    // Non-message rows, not-ready rows, bare attachments skip;
+    // assistant without user and trailing user still show.
+    val mixed = ChatHistoryFetch.parseTurns(response(listOf(
+        mapOf("event_name" to "agent.status", "role" to "system",
+            "message_id" to "s1", "display_text" to "thinking"),
+        entry("assistant", "r0", "先行返信"),
+        entry("user", "u9", "[file:audio/wav note]"),
+        entry("assistant", "r9", "下書き",
+            mapOf("display_text_ready" to false)),
+        entry("user", "u10", "最後の質問")
+    )))
+    check("history: mixed rows", mixed.size == 2 &&
+        mixed[0].userText == null && mixed[0].reply == "先行返信" &&
+        mixed[1].userText == "最後の質問" && mixed[1].reply == "")
+
+    // Cap at 16 turns, newest kept.
+    val many = mutableListOf<Any?>()
+    for (i in 1..20) {
+        many.add(entry("user", "u$i", "q$i"))
+        many.add(entry("assistant", "r$i", "a$i"))
+    }
+    val capped = ChatHistoryFetch.parseTurns(response(many))
+    check("history: capped 16 newest", capped.size == 16 &&
+        capped.first().reply == "a5" && capped.last().reply == "a20")
+
+    // Numeric timestamp fields when present.
+    val stamped = ChatHistoryFetch.parseTurns(response(listOf(
+        entry("user", "u1", "q", mapOf("timestamp_ms" to 123456789.0)),
+        entry("assistant", "r1", "a")
+    )))
+    check("history: timestamp carried",
+        stamped.size == 1 && stamped[0].timestampMs == 123456789L)
+}
+
 fun main() {
     wavTests()
     levelTests()
@@ -433,6 +614,8 @@ fun main() {
     stripControlsTests()
     payloadTests()
     trackerTests()
+    userUtteranceTests()
+    historyFetchTests()
     println("checks=$checks failures=$failures")
     if (failures > 0) exitProcess(1)
 }

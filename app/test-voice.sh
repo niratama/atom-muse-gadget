@@ -16,6 +16,8 @@ mkdir -p "$OUT"
   -jvm-target 1.8 \
   -d "$OUT/voice-test.jar" \
   "$SRC/Pairing.kt" \
+  "$SRC/AvatarState.kt" \
+  "$SRC/UiState.kt" \
   "$SRC/VoiceChat.kt" \
   "$SRC/AudioLevel.kt" \
   "$SRC/X25519.kt" \

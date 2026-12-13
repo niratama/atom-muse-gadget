@@ -231,7 +231,7 @@ class GadgetRuntime(private val appContext: Context) {
         private const val CHUNK_MAGIC = 0xFE
         private const val CHUNK_HEADER_BYTES = 3
         private const val MAX_NOTIFY_CHUNK = 160
-        const val VERSION = "0.13.1"
+        const val VERSION = "0.13.5"
         // Linux network.py CURRENT_CONNECTION_LABEL: the dummy
         // wifi_scan entry offered when already online.
         private const val WIFI_CURRENT_CONNECTION_LABEL = "Use current connection"
@@ -350,6 +350,8 @@ class GadgetRuntime(private val appContext: Context) {
         fun onAvatarState(state: AvatarState)
         /** Headset plug state (0.13.0): top-left icon. */
         fun onHeadsetPlugged(plugged: Boolean)
+        /** Chat history store changed (0.13.2 fetch). */
+        fun onHistoryUpdated()
     }
 
     @Volatile var uiListener: UiListener? = null
@@ -2036,8 +2038,9 @@ class GadgetRuntime(private val appContext: Context) {
                 "Wi-Fiセッション: 切断中（PTTはBLE）"
             }
             uiListener?.onWifiState(wifiStateText)
+            if (up) refreshChatHistory("session up")
         },
-        onReply = { text -> presentReply(text) },
+        onReply = { text, userText -> presentReply(text, userText) },
         onTurnEnded = {
             // Every memo-turn ending lands here exactly once
             // (review #2); the delayed, re-checked release lets
@@ -2046,6 +2049,7 @@ class GadgetRuntime(private val appContext: Context) {
             refreshAvatar()
             scheduleWakeLockRelease()
         },
+        chatSessionId = { sideChatId() },
         log = { msg -> log(msg) }
     )
 
@@ -2271,12 +2275,13 @@ class GadgetRuntime(private val appContext: Context) {
 
     // ------------------------------------------------- chat history + TTS toggle (0.13.0)
     //
-    // History: last 16 replies with timestamps, persisted in
-    // the "ui" prefs so it survives restart. The reply path
-    // exposes no user transcript (WifiSession.onReply carries
-    // reply text only), so turns are reply-only for now.
-    // Recorded here, not in the Activity, so replies that
-    // arrive screen-off are kept too.
+    // History: last 16 turns with timestamps, persisted in
+    // the "ui" prefs so it survives restart. Since 0.13.2 the
+    // own-turn user utterance (message.user transcript) pairs
+    // with the reply when it was captured; [to_atom] and
+    // transcript-less turns stay reply-only. Recorded here,
+    // not in the Activity, so replies that arrive screen-off
+    // are kept too.
     private val historyLock = Any()
 
     private fun uiPrefs() =
@@ -2287,11 +2292,96 @@ class GadgetRuntime(private val appContext: Context) {
         ChatHistory.decode(uiPrefs().getString("chat_history", null))
     }
 
-    private fun recordHistory(text: String) {
+    /**
+     * Side-chat target (0.13.4): session_id persisted in ui
+     * prefs; "" = main chat. No protocol chat-list endpoint,
+     * so the id is entered manually in settings.
+     */
+    fun sideChatId(): String =
+        uiPrefs().getString("side_chat_session_id", "") ?: ""
+
+    /**
+     * Apply a normalized side-chat id ("" = main). Clears the
+     * local history (it belongs to the previous chat),
+     * re-targets the live subscription, and refetches history
+     * for the new chat. Log carries only the short prefix.
+     */
+    fun setSideChatId(id: String) {
+        uiPrefs().edit().putString("side_chat_session_id", id).apply()
+        synchronized(historyLock) {
+            uiPrefs().edit().remove("chat_history").apply()
+        }
+        log(
+            "chat: side chat " +
+                if (id.isEmpty()) "cleared (main)"
+                else "set (${id.take(8)}…, len=${id.length})"
+        )
+        uiListener?.onHistoryUpdated()
+        wifiSession.reconnectSubscribe("side chat changed")
+        refreshChatHistory("side chat changed")
+    }
+
+    @Volatile private var historyFetchInFlight = false
+
+    /**
+     * Fetch recent turns from GET /chat/history (0.13.2) on a
+     * worker thread and replace the local store, so history
+     * shows user utterances + replies even for turns this
+     * device missed. Triggered on session up and when the
+     * history screen opens. Failure / empty result keeps the
+     * local history (fallback). Counts only in the log.
+     */
+    fun refreshChatHistory(reason: String) {
+        synchronized(historyLock) {
+            if (historyFetchInFlight) return
+            historyFetchInFlight = true
+        }
+        Thread({
+            try {
+                val turns = wifiSession.fetchChatHistory()
+                if (turns.isNullOrEmpty()) {
+                    log(
+                        "history: fetch kept local " +
+                            "(reason=$reason, fetched=${turns?.size ?: -1})"
+                    )
+                    return@Thread
+                }
+                synchronized(historyLock) {
+                    uiPrefs().edit()
+                        .putString(
+                            "chat_history",
+                            ChatHistory.encode(turns)
+                        )
+                        .apply()
+                }
+                log(
+                    "history: refreshed turns=${turns.size} " +
+                        "withUser=${turns.count { it.userText != null }} " +
+                        "(reason=$reason)"
+                )
+                uiListener?.onHistoryUpdated()
+            } catch (e: Exception) {
+                log(
+                    "history: fetch failed " +
+                        "(${e.javaClass.simpleName}: ${e.message})"
+                )
+            } finally {
+                historyFetchInFlight = false
+            }
+        }, "chat-history-fetch").also {
+            it.isDaemon = true
+            it.start()
+        }
+    }
+
+    private fun recordHistory(text: String, userText: String? = null) {
         synchronized(historyLock) {
             val turns = ChatHistory.append(
                 ChatHistory.decode(uiPrefs().getString("chat_history", null)),
-                ChatTurn(System.currentTimeMillis(), text)
+                ChatTurn(
+                    System.currentTimeMillis(), text,
+                    userText?.takeIf { it.isNotEmpty() }
+                )
             )
             uiPrefs().edit()
                 .putString("chat_history", ChatHistory.encode(turns))
@@ -2317,9 +2407,9 @@ class GadgetRuntime(private val appContext: Context) {
     }
 
     /** Reply presentation: bounded screen text + Android TTS. */
-    private fun presentReply(text: String) {
+    private fun presentReply(text: String, userText: String? = null) {
         lastReplyText = text
-        recordHistory(text)
+        recordHistory(text, userText)
         uiListener?.onReply(text)
         updateStatus("返信受信")
         wakeScreenBriefly()

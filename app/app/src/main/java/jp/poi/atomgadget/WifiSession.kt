@@ -42,13 +42,21 @@ class WifiSession(
     private val invokeHandler: (String) -> Any?,
     private val storeWifiTokens: (access: String, refresh: String) -> Unit,
     private val onState: (up: Boolean, detail: String) -> Unit,
-    private val onReply: (String) -> Unit,
+    // (reply text, own-turn user utterance or null) — the
+    // utterance pairs into chat history (0.13.2); [to_atom]
+    // out-of-turn replies pass null.
+    private val onReply: (String, String?) -> Unit,
     // 0.10.1 (review #2): fired exactly once per posted voice
     // turn, on every ending (reply presented, empty, ack
     // timeout/non-2xx/unparseable/unbound, send failure, session
     // teardown mid-turn), so the runtime can release the memo
     // wake lock on paths where onReply never runs.
     private val onTurnEnded: () -> Unit = {},
+    // Side-chat target (0.13.4): "" = main chat. Read at each
+    // subscribe/send/history so a settings change applies
+    // without rebuilding the session; reconnectSubscribe()
+    // re-targets the live subscription.
+    private val chatSessionId: () -> String = { "" },
     private val log: (String) -> Unit
 ) {
     data class Config(
@@ -79,6 +87,10 @@ class WifiSession(
     @Volatile private var controlStreamId = -1L
     @Volatile private var subscribeStreamId = -1L
     @Volatile private var subscribeOpen = false
+    /** Bumped per openSubscribe; stale handlers (replaced
+     *  subscription after a side-chat change) must not flip
+     *  subscribeOpen for the current one. */
+    @Volatile private var subscribeGeneration = 0
     @Volatile private var registerOk = false
 
     private val sendLock = Any()
@@ -469,9 +481,17 @@ class WifiSession(
     // -----------------------------------------------------------------------
 
     private fun openSubscribe(client: WebSocketClient, tp: NoiseTransport) {
-        val body = "{}".toByteArray(Charsets.UTF_8)
+        val sessionId = chatSessionId()
+        val body = ChatSubscribe.bodyJson(sessionId)
+            .toByteArray(Charsets.UTF_8)
+        val generation = ++subscribeGeneration
         val ndjson = NdjsonDecoder()
         val enc = sendWithHandler(client, { frame ->
+            if (generation != subscribeGeneration) {
+                // Replaced subscription (side-chat change): its
+                // late frames/end must not touch current state.
+                return@sendWithHandler
+            }
             when (frame) {
                 is NoiseEnvelope.Response -> {
                     if (frame.status in 200..299) {
@@ -522,7 +542,51 @@ class WifiSession(
             )
         }
         subscribeStreamId = enc.streamId
-        log("wifi-session: chat subscribe requested (stream=${enc.streamId})")
+        log(
+            "wifi-session: chat subscribe requested " +
+                "(stream=${enc.streamId}, sideChat=" +
+                if (sessionId.isEmpty()) "main"
+                else sessionId.take(8) + "…)"
+        )
+    }
+
+    /**
+     * Side-chat setting changed (0.13.4): reset the old
+     * subscription stream and open a new one for the current
+     * chatSessionId. No-op while the session is down — the
+     * next connect subscribes with the new id anyway. A 404
+     * (side chat not created yet) is handled by the existing
+     * reopen-after-first-send path.
+     */
+    fun reconnectSubscribe(reason: String) {
+        val tp = transport
+        val client = ws
+        if (!up || tp == null || client == null) {
+            log("wifi-session: subscribe reconnect deferred ($reason; session down)")
+            return
+        }
+        val oldStream = subscribeStreamId
+        subscribeOpen = false
+        if (oldStream >= 0) {
+            handlers.remove(oldStream)
+            try {
+                sendEncrypted(client) { tp.encryptReset(oldStream) }
+            } catch (e: Exception) {
+                log(
+                    "wifi-session: subscribe reset failed " +
+                        "(${e.javaClass.simpleName}: ${e.message})"
+                )
+            }
+        }
+        log("wifi-session: reopening chat subscribe ($reason)")
+        try {
+            openSubscribe(client, tp)
+        } catch (e: Exception) {
+            log(
+                "wifi-session: subscribe reopen failed " +
+                    "(${e.javaClass.simpleName}: ${e.message})"
+            )
+        }
     }
 
     /** NDJSON lines (link_client.py subscribe_chat), bounded per line. */
@@ -604,12 +668,13 @@ class WifiSession(
                         "activity=${payload?.get("activity_code")} " +
                         "textLen=${(payload?.get("text") as? String)?.length ?: -1} " +
                         "displayLen=${(payload?.get("display_text") as? String)?.length ?: -1} " +
+                        "contentLen=${(payload?.get("content") as? String)?.length ?: -1} " +
                         "decision=$decision $state"
                 )
             }
             if (marked != null) {
                 log("wifi-session: [to_atom] reply presented (len=${marked.length})")
-                onReply(marked)
+                onReply(marked, null)
             }
         }
         checkTurnComplete()
@@ -645,6 +710,7 @@ class WifiSession(
 
     private fun checkTurnComplete() {
         val text: String?
+        val userText: String?
         val reason: String
         synchronized(trackerLock) {
             if (turnPresented) return
@@ -659,6 +725,7 @@ class WifiSession(
             // onReply) fires onTurnEnded exactly once.
             turnPresented = true
             text = tracker.replyText()
+            userText = tracker.userText
             log(
                 "wifi-session: voice turn ending reason=$reason " +
                     tracker.debugState()
@@ -668,8 +735,11 @@ class WifiSession(
             if (text.isNullOrEmpty()) {
                 log("wifi-session: voice turn complete, no reply text ($reason)")
             } else {
-                log("wifi-session: voice reply presented (len=${text.length}, $reason)")
-                onReply(text)
+                log(
+                    "wifi-session: voice reply presented (len=${text.length}, " +
+                        "userTextLen=${userText?.length ?: -1}, $reason)"
+                )
+                onReply(text, userText)
             }
         } finally {
             finishTurn()
@@ -713,11 +783,103 @@ class WifiSession(
         return true
     }
 
+    /**
+     * GET /chat/history over the Noise session (0.13.2; SDK
+     * esp32/AGENTS.md + muse_apps_chat.c, linux README). Blocking:
+     * call from a worker thread, never the read loop (response
+     * frames arrive there). Tries [ChatHistoryFetch.ladderFor]
+     * largest first — the ESP32's limit=1 is its 12-17 KB inbound
+     * buffer; ours buffers 1 MiB — stepping down on overflow or
+     * failure, but not on auth/not-found (smaller won't help).
+     * Returns paired turns (possibly empty), or null when the
+     * session is down / every attempt failed; the caller then
+     * keeps its local history. Logs counts/lengths only.
+     */
+    fun fetchChatHistory(): List<ChatTurn>? {
+        val tp = transport
+        val client = ws
+        if (!up || tp == null || client == null) {
+            log("wifi-session: chat history skipped (session down)")
+            return null
+        }
+        val sessionId = chatSessionId()
+        for (limit in ChatHistoryFetch.ladderFor(sessionId)) {
+            val pending = PendingRequest()
+            val streamId = try {
+                sendWithHandler(client, pending::onFrame) {
+                    tp.encryptHttpRequest(
+                        "GET",
+                        ChatHistoryFetch.path(limit, sessionId),
+                        headers = httpHeaders(
+                            listOf(NoiseEnvelope.Header(
+                                "Accept", "application/json"))
+                        )
+                    )
+                }.streamId
+            } catch (e: Exception) {
+                log(
+                    "wifi-session: chat history send failed " +
+                        "(${e.javaClass.simpleName}: ${e.message})"
+                )
+                return null
+            }
+            val done = pending.await(HISTORY_TIMEOUT_MS)
+            handlers.remove(streamId)
+            if (!done) {
+                // 0.13.5: a timeout steps down the ladder like
+                // overflow does. Returning here made the side
+                // chat's limit=48 timeout final (no retry).
+                log(
+                    "wifi-session: chat history timeout " +
+                        "limit=$limit; stepping down"
+                )
+                continue
+            }
+            if (pending.overflow) {
+                log(
+                    "wifi-session: chat history overflow limit=$limit; " +
+                        "stepping down"
+                )
+                continue
+            }
+            val status = pending.status
+            val body = pending.bodyText()
+            if (status !in 200..299) {
+                log(
+                    "wifi-session: chat history HTTP $status " +
+                        "limit=$limit body=${body.length} chars"
+                )
+                if (status in setOf(401, 403, 404)) return null
+                continue
+            }
+            val response = try {
+                MiniJson.parseObject(body)
+            } catch (e: Exception) {
+                log(
+                    "wifi-session: chat history unparseable " +
+                        "limit=$limit body=${body.length} chars"
+                )
+                continue
+            }
+            val turns = ChatHistoryFetch.parseTurns(response)
+            log(
+                "wifi-session: chat history OK limit=$limit " +
+                    "body=${body.length} chars " +
+                    "entries=${ChatHistoryFetch.entryCount(response)} " +
+                    "turns=${turns.size} " +
+                    "withUser=${turns.count { it.userText != null }}"
+            )
+            return turns
+        }
+        log("wifi-session: chat history failed at every limit")
+        return null
+    }
+
     private fun sendVoiceMemo(client: WebSocketClient, tp: NoiseTransport, wav: ByteArray) {
         val startedMs = System.currentTimeMillis()
         try {
             val cfg = config() ?: throw IllegalStateException("credentials gone")
-            val body = VoiceMemo.payloadJson(cfg.nodeId, wav)
+            val body = VoiceMemo.payloadJson(cfg.nodeId, wav, chatSessionId())
                 .toByteArray(Charsets.UTF_8)
             log(
                 "wifi-session: voice memo posting (wav=${wav.size}B, " +
@@ -1186,6 +1348,11 @@ class WifiSession(
         private const val CONTROL_PATH = "/api/gadget/control"
         private const val CHAT_PATH = "/chat/stream"
         private const val SUBSCRIBE_PATH = "/chat/subscribe"
+        // muse_apps_chat.c HISTORY_TIMEOUT_MS is 15 s; 30 s
+        // here (0.13.5): the side-chat history page is slower
+        // than the main chat's, and a stepped-down retry
+        // follows a timeout anyway.
+        private const val HISTORY_TIMEOUT_MS = 30_000L
         // Kept in step with GadgetRuntime.VERSION by hand (this
         // file stays Android-free for the JVM tests).
         private const val USER_AGENT = "atomgadget/0.10.1 (Unihertz Atom; Android 9)"

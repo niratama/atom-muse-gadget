@@ -4,11 +4,10 @@ package jp.poi.atomgadget
  * UI redesign (0.13.0): pure (Android-free) UI logic so it can be
  * unit-tested on the JVM like AvatarState.kt / HeadsetSpike.kt.
  *
- * - ChatHistory: last ~16 turns, persisted across restart. The
- *   runtime's reply path (WifiSession.onReply) exposes only the
- *   reply text — no user transcript reaches this app — so turns
- *   store reply + timestamp; [ChatTurn.userText] exists so a
- *   future transcript source can fill it without a format change.
+ * - ChatHistory: last ~16 turns, persisted across restart.
+ *   Turns store reply + timestamp, plus the own-turn user
+ *   utterance in [ChatTurn.userText] when the message.user
+ *   transcript was captured (0.13.2); reply-only otherwise.
  * - ReplyFrameSize: bubble text size / height setting.
  * - UiBrightness / ScreensaverPolicy: window brightness and the
  *   idle screensaver decision.
@@ -189,4 +188,73 @@ object WakingPolicy {
         } else {
             runtimeState
         }
+}
+
+/**
+ * Header back chevron geometry (0.13.3). The "‹" text glyph's
+ * ink sits low in its em box, so centering its line box against
+ * the 18sp title left it visibly below the title ink even with
+ * includeFontPadding=false (device photos, 0.13.1 fix failed).
+ * Drawing the chevron geometrically centers its ink on the bar's
+ * vertical center by construction, same center the title's
+ * CENTER_VERTICAL gravity uses. Points are in view pixels:
+ * [topX, topY, tipX, tipY, bottomX, bottomY].
+ */
+object ChevronGeometry {
+    /** Half-height of the chevron ink, in dp. */
+    const val HALF_HEIGHT_DP = 9f
+
+    /** Half-width of the chevron ink, in dp. */
+    const val HALF_WIDTH_DP = 5f
+
+    /** Stroke width, in dp. */
+    const val STROKE_DP = 2.5f
+
+    fun points(widthPx: Float, heightPx: Float, density: Float): FloatArray {
+        val cx = widthPx / 2f
+        val cy = heightPx / 2f
+        val hw = HALF_WIDTH_DP * density
+        val hh = HALF_HEIGHT_DP * density
+        return floatArrayOf(
+            cx + hw, cy - hh,
+            cx - hw, cy,
+            cx + hw, cy + hh
+        )
+    }
+}
+
+/**
+ * Side-chat session_id setting (0.13.4). The gadget protocol
+ * has no chat-list endpoint; session_id is entered manually
+ * (StopWatch does the same). Empty = main chat. Paste-friendly:
+ * a UUID embedded in pasted text (e.g. copied from a chat
+ * message naming the id) is extracted; anything else invalid.
+ */
+object SideChatId {
+    private val UUID_RE = Regex(
+        "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-" +
+            "[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+    )
+
+    /**
+     * Normalized id: "" for empty/main, lowercase UUID when
+     * valid (or extractable from pasted text), null invalid.
+     */
+    fun normalize(input: String?): String? {
+        val text = input?.trim().orEmpty()
+        if (text.isEmpty()) return ""
+        val match = UUID_RE.find(text) ?: return null
+        // A bare id, or one embedded in a short pasted line;
+        // reject long blobs so a stray paste cannot silently
+        // retarget the gadget at some other chat.
+        if (text.length > match.value.length + 64) return null
+        return match.value.lowercase()
+    }
+
+    fun isValidStored(id: String?): Boolean =
+        id.isNullOrEmpty() || UUID_RE.matches(id)
+
+    /** Settings summary: Main, or short id prefix. */
+    fun label(id: String?): String =
+        if (id.isNullOrEmpty()) "Main" else id.take(8) + "…"
 }
