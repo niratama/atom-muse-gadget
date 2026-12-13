@@ -161,19 +161,38 @@ object MgCrypto {
 }
 
 /**
+ * LC3 frame size for PTT capture: 20 bytes per 10 ms frame =
+ * 16 kb/s, the mgcommands.h minimum (MG_LC3_MIN_FRAME_BYTES).
+ * Lowered from 40 B / 32 kb/s in 0.6.1-m4 (Gemini proposal 1,
+ * gemini-audio-speedup-proposal-0.6.0-m4.md §2): the measured link
+ * ceiling is ~73 ms per LL PDU (~3,280 B/s), so 32 kb/s
+ * (4,000 B/s) backlogged ~22 frames/s no matter the pacing, while
+ * 16 kb/s (2,000 B/s) leaves 1.64x headroom. Shared by the
+ * change_data_type label below and the capture pipeline
+ * (GadgetRuntime) so the two cannot drift.
+ */
+const val LC3_FRAME_BYTES = 20
+
+/**
  * How many whole [frameBytes]-byte codec frames fit in one Data
  * notification at [mtu]: the ATT payload is mtu - 3, capped at the
  * 512-byte characteristic value limit the platform send path also
- * applies. A live-audio notification carries whole codec frames
- * only, back to back, and a frame is never split across
+ * applies, and at [maxNotifyBytes] when the caller wants a smaller
+ * batch (the audio sender caps at 244 B so a batch fits one DLE
+ * PDU — 0.6.1-m4). A live-audio notification carries whole codec
+ * frames only, back to back, and a frame is never split across
  * notifications (mgcommands.h, Data) — so the sender batches up to
  * this many frames per notification. Falls back to 1 when the MTU
  * is unknown or too small for even one frame (the send then fails
  * cleanly and is counted, as a single-frame send would).
  */
-fun audioFramesPerNotification(mtu: Int, frameBytes: Int): Int {
+fun audioFramesPerNotification(
+    mtu: Int,
+    frameBytes: Int,
+    maxNotifyBytes: Int = 512
+): Int {
     if (frameBytes <= 0) return 1
-    return (minOf(mtu - 3, 512) / frameBytes).coerceAtLeast(1)
+    return (minOf(mtu - 3, 512, maxNotifyBytes) / frameBytes).coerceAtLeast(1)
 }
 
 class MgConnection(
@@ -581,8 +600,11 @@ class MgConnection(
      * 9-byte codec label (mg_codec_label): 16000 Hz, 1 channel, 60-byte
      * frames (bitpool 26, 16 blocks x 8 subbands), 8000 us per frame.
      * LC3 takes the same 9-byte label with its own format: 16000 Hz,
-     * 1 channel, 40-byte frames, 10000 us per frame (the MG_LC3_DEFAULT_*
-     * values; params 4 and 5 are u16, as mg_codec_label writes them).
+     * 1 channel, [LC3_FRAME_BYTES]-byte frames (20 B = 16 kb/s since
+     * 0.6.1-m4, below the MG_LC3_DEFAULT_* 40 B / 32 kb/s so the
+     * stream fits the measured link ceiling), 10000 us per frame
+     * (params 4 and 5 are u16, as mg_codec_label writes them). The
+     * client decodes per this label (mgcommands.h).
      * settingValue() only ever yields SBC or LC3 (it sanitises the
      * stored setting), so the plain two-byte form mg_codec_change_data_type
      * uses for a type with no format of its own never occurs here; the
@@ -600,7 +622,7 @@ class MgConnection(
                     CMD_CHANGE_DATA_TYPE.toByte(), DATA_TYPE_LC3.toByte(),
                     0x80.toByte(), 0x3E, // 16000 Hz, little-endian
                     1, // channels
-                    40, 0, // frame bytes (u16 LE)
+                    LC3_FRAME_BYTES.toByte(), 0, // frame bytes (u16 LE)
                     0x10, 0x27 // 10000 us (u16 LE)
                 )
             )

@@ -90,7 +90,9 @@ private class Harness(
     private val proofKeyFn: () -> ByteArray?,
     initialCreds: MgCreds?,
     nodeId: String = "gadget-ref-0001",
-    initialTask: Boolean = false
+    initialTask: Boolean = false,
+    /** Persisted settings by id (e.g. audio_codec); absent = unset. */
+    settings: Map<Int, Int> = emptyMap()
 ) {
     val sent = mutableListOf<ByteArray>()
     var stored: MgCreds? = initialCreds
@@ -108,7 +110,7 @@ private class Harness(
         creds = { stored },
         storeCreds = { c -> stored = c; true },
         clearCreds = { clearCalls++; stored = null },
-        settingGet = { null },
+        settingGet = { settings[it] },
         settingSet = { _, _ -> },
         log = { },
         random = { n -> nextDeviceNonce ?: ByteArray(n) { it.toByte() } },
@@ -487,10 +489,27 @@ private fun statusSuite() {
     // Settings: spec_version, push_to_talk_enabled, audio_codec,
     // link_mode (16), link_params (17) since 0.5.4.
     check("status settings typed list", hex(out[5]) == "10fe410002071011", "got ${hex(out[5])}")
+
+    // With audio_codec persisted as LC3, the opening label is the
+    // LC3 format: 16000 Hz, 1 channel, LC3_FRAME_BYTES (20 B =
+    // 16 kb/s since 0.6.1-m4; was 40 B / 32 kb/s), 10000 us.
+    val hLc3 = Harness(
+        247, { ByteArray(32) }, MgCreds("x", "y"),
+        settings = mapOf(MgConnection.SET_AUDIO_CODEC to MgConnection.DATA_TYPE_LC3)
+    )
+    val outLc3 = hLc3.write(byteArrayOf(10))
+    check(
+        "status opens with change_data_type (LC3 20 B label)",
+        outLc3.isNotEmpty() && hex(outLc3[0]) == "0813803e0114001027",
+        "got ${outLc3.firstOrNull()?.let { hex(it) }}"
+    )
+    check("LC3 frame bytes is 20 (16 kb/s)", LC3_FRAME_BYTES == 20)
 }
 
-// 0.5.1 audio batching: whole 40 B LC3 frames per Data notification,
+// 0.5.1 audio batching: whole LC3 frames per Data notification,
 // sized by the negotiated MTU (ATT payload mtu - 3, 512 cap).
+// 0.6.1-m4: the sender additionally caps a batch at 244 B (one DLE
+// PDU) via maxNotifyBytes; 20 B frames (16 kb/s) then batch 12.
 private fun batchSuite() {
     check("batch mtu 517 -> 12", audioFramesPerNotification(517, 40) == 12)
     check("batch mtu 600 -> 12 (512 cap)", audioFramesPerNotification(600, 40) == 12)
@@ -499,6 +518,28 @@ private fun batchSuite() {
     check("batch mtu 83 -> 2", audioFramesPerNotification(83, 40) == 2)
     check("batch mtu 43 -> 1", audioFramesPerNotification(43, 40) == 1)
     check("batch mtu 23 -> 1 (fallback)", audioFramesPerNotification(23, 40) == 1)
+    // 244 B cap (0.6.1-m4): 12 x 20 B = 240 B fits one PDU; without
+    // the cap the same MTU would pack 25 (500 B, 3 PDUs).
+    check(
+        "batch mtu 517 20B cap244 -> 12",
+        audioFramesPerNotification(517, 20, 244) == 12
+    )
+    check(
+        "batch mtu 517 24B cap244 -> 10",
+        audioFramesPerNotification(517, 24, 244) == 10
+    )
+    check(
+        "batch mtu 517 20B no cap -> 25 (512 cap)",
+        audioFramesPerNotification(517, 20) == 25
+    )
+    check(
+        "batch mtu 247 20B cap244 -> 12",
+        audioFramesPerNotification(247, 20, 244) == 12
+    )
+    check(
+        "batch mtu 100 20B cap244 -> 4 (MTU binds)",
+        audioFramesPerNotification(100, 20, 244) == 4
+    )
 }
 
 // 0.5.4 link mode (mgcommands.h, Link modes): settings 16/17,

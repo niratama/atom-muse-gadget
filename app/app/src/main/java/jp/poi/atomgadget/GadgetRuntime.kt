@@ -203,7 +203,7 @@ class GadgetRuntime(private val appContext: Context) {
         private const val CHUNK_MAGIC = 0xFE
         private const val CHUNK_HEADER_BYTES = 3
         private const val MAX_NOTIFY_CHUNK = 160
-        const val VERSION = "0.6.0-m4"
+        const val VERSION = "0.6.1-m4"
         // ESP32 ble_server.c ADV_TURN_MS: how long each advertising payload
         // stays on air before the other payload's turn.
         private const val ADV_TURN_MS = 1500L
@@ -219,19 +219,29 @@ class GadgetRuntime(private val appContext: Context) {
         )
         private const val REQ_LOCATION = 1
         private const val REQ_ENABLE_BT = 2
-        // PTT voice capture (0.5.0): 16 kHz mono, LC3 10 ms / 40 B frames.
+        // PTT voice capture (0.5.0): 16 kHz mono, LC3 10 ms frames.
+        // Frame size is the shared LC3_FRAME_BYTES (20 B = 16 kb/s
+        // since 0.6.1-m4; was 40 B / 32 kb/s, which exceeded the
+        // measured ~3,280 B/s link ceiling and backlogged — Gemini
+        // proposal 1, gemini-audio-speedup-proposal-0.6.0-m4.md §2).
         private const val CAPTURE_RATE_HZ = 16000
         private const val CAPTURE_FRAME_SAMPLES = 160
-        private const val CAPTURE_FRAME_BYTES = 40
+        private const val CAPTURE_FRAME_BYTES = LC3_FRAME_BYTES
+        // Cap one audio notification at 244 B so a batch fits a
+        // single DLE PDU (251 B PDU - 4 B L2CAP - 3 B ATT): 12 x
+        // 20 B = 240 B. Byte throughput is the same as a 2-PDU
+        // batch, but per-notification latency halves (~73 ms vs
+        // ~147 ms measured) and an air loss costs half as much
+        // audio (0.6.1-m4).
+        private const val AUDIO_MAX_NOTIFY_BYTES = 244
         // Bounded audio queue (400 frames = 4 s of headroom, raised
         // from 200 in 0.5.3): if the BLE link drains slower than
         // real time, the oldest frames drop so latency stays
-        // bounded. The PTT-up flush is patient (30 s cap since
-        // 0.5.5), so a deeper queue trades delivery lag for not
-        // losing the turn's tail: at the ack-paced delivery rate
-        // (~78 frames/s vs 100 captured) the backlog grows
-        // ~22 frames/s, and 400 frames absorb ~18 s of speech
-        // before the first drop.
+        // bounded. Since 0.6.1-m4 the 16 kb/s stream needs
+        // 2,000 B/s against the ~3,280 B/s ceiling, so the queue
+        // should stay near-empty and this is a safety net for ack
+        // stalls; the PTT-up flush stays patient (30 s cap since
+        // 0.5.5) so a stall never truncates the turn's tail.
         private const val CAPTURE_QUEUE_FRAMES = 400
         // How long the sender may wait to fill a batch while
         // capturing (0.5.3 full batches): a full batch is 12 frames
@@ -253,10 +263,13 @@ class GadgetRuntime(private val appContext: Context) {
         // (598 frames fired, 300 reached the phone), and its 3 s
         // stall-reset fired yet more into the wedged queue. The
         // only version that delivered ~90% was 0.5.1's latch
-        // pacing; with full 12-frame batches the same ~6.5 acks/s
-        // carries ~78 frames/s. This bound is how long one ack may
-        // take before the batch is counted lost and the counter
-        // healed. 10 s in 0.5.5; cut to 4 s in 0.6.0-m4: on device
+        // pacing; with full 12-frame batches the measured ack rate
+        // carried ~78 frames/s at 40 B frames (0.5.5), and since
+        // 0.6.1-m4 the 20 B / 1-PDU batches ack at ~13.7/s for
+        // ~164 frames/s against 100 captured. This bound is how
+        // long one ack may take before the batch is counted lost
+        // and the counter healed. 10 s in 0.5.5; cut to 4 s in
+        // 0.6.0-m4: on device
         // the timeouts were genuine stack drops (sent - lost matched
         // the phone's receipt exactly), so waiting longer only added
         // stall latency, while firing past a live batch is what lost
@@ -268,8 +281,9 @@ class GadgetRuntime(private val appContext: Context) {
         // button_up/stop_mic. The old 2 s cap expired with 41
         // notifications still outstanding, and button_up reached
         // the phone ~8 s late behind them. Worst-case backlog
-        // (400 queued + 12 in flight) is ~35 batches, ~5.4 s at
-        // the measured ~6.5 acks/s; 30 s keeps the whole turn
+        // (400 queued + 12 in flight) is ~35 batches, ~2.6 s at
+        // the 0.6.1-m4 ~13.7 acks/s (was ~5.4 s at ~6.5 acks/s);
+        // 30 s keeps the whole turn
         // deliverable even if the ack cadence is several times
         // slower than measured. Slow but complete beats fast with
         // the tail missing: the phone keeps recording until
@@ -1148,7 +1162,8 @@ class GadgetRuntime(private val appContext: Context) {
     //
     // One turn's pipeline: a capture thread reads 160-sample (10 ms)
     // PCM chunks from AudioRecord, encodes each with a fresh Lc3Encoder
-    // (40 B frames), and offers them to a bounded queue; a sender
+    // (LC3_FRAME_BYTES frames), and offers them to a bounded queue; a
+    // sender
     // thread drains the queue through MgConnection.sendAudioData ->
     // sendMgData under strict ack pacing (0.5.5: one Data
     // notification in flight, wait for onNotificationSent before
@@ -1226,6 +1241,16 @@ class GadgetRuntime(private val appContext: Context) {
     // ~18 s arrive complete, late rather than truncated. The
     // phone tolerates the gaps and keeps recording until
     // stop_mic, which still goes out only after the drain.
+    //
+    // 0.6.1-m4 LC3 16 kb/s + 1-PDU batches (Gemini proposal 1):
+    // strict pacing delivered everything, but 32 kb/s (4,000 B/s)
+    // exceeds the measured ~73 ms/LL-PDU link ceiling
+    // (~3,280 B/s), so the backlog — and the PTT-up flush — grew
+    // with utterance length. Frames are now 20 B (16 kb/s,
+    // 2,000 B/s) and batches cap at 244 B (12 frames = 240 B, one
+    // DLE PDU), for ~164 frames/s delivered against 100 captured:
+    // realtime with headroom, flush should complete in <200 ms.
+    // Pacing, queue, and flush cap are unchanged.
 
     private inner class CaptureSession(val conn: ConnState) {
         val queue = LinkedBlockingQueue<ByteArray>(CAPTURE_QUEUE_FRAMES)
@@ -1400,7 +1425,7 @@ class GadgetRuntime(private val appContext: Context) {
             batch.clear()
             batch.add(first)
             val maxFrames = audioFramesPerNotification(
-                session.conn.mtu, CAPTURE_FRAME_BYTES
+                session.conn.mtu, CAPTURE_FRAME_BYTES, AUDIO_MAX_NOTIFY_BYTES
             )
             val fillDeadline = System.nanoTime() +
                 CAPTURE_BATCH_FILL_MS * 1_000_000L
