@@ -77,6 +77,45 @@ fun main() {
     check("variant no repeat",
         (0..20).all { AvatarMotion.variantIndex(it / 20f, 1) != 1 })
 
+    // 0.13.0: waking (wake-from-sleep) + working (Wi-Fi
+    // connecting) states and the state label.
+    check("waking asset", AvatarState.WAKING.asset == "goma_waking.png")
+    check("working asset", AvatarState.WORKING.asset == "goma_working.png")
+    check("waking over idle/dark",
+        AvatarResolver.resolve(true, false, false, false, waking = true) ==
+            AvatarState.WAKING &&
+        AvatarResolver.resolve(false, false, false, false, waking = true) ==
+            AvatarState.WAKING)
+    check("working while connecting",
+        AvatarResolver.resolve(false, false, false, false,
+            wifiConnecting = true) == AvatarState.WORKING)
+    check("recording/speaking/waiting over waking+working",
+        AvatarResolver.resolve(false, true, false, false,
+            waking = true, wifiConnecting = true) ==
+            AvatarState.RECORDING &&
+        AvatarResolver.resolve(false, false, false, true,
+            waking = true, wifiConnecting = true) ==
+            AvatarState.SPEAKING &&
+        AvatarResolver.resolve(false, false, true, false,
+            waking = true, wifiConnecting = true) ==
+            AvatarState.WAITING)
+    check("waking over working",
+        AvatarResolver.resolve(false, false, false, false,
+            waking = true, wifiConnecting = true) ==
+            AvatarState.WAKING)
+    check("label hidden idle", AvatarState.IDLE.labelJa == null)
+    check("labels ja",
+        AvatarState.RECORDING.labelJa == "録音中" &&
+        AvatarState.WAITING.labelJa == "考え中" &&
+        AvatarState.SPEAKING.labelJa == "読み上げ中" &&
+        AvatarState.WORKING.labelJa == "接続中…")
+    check("waking/working mild bob",
+        AvatarMotion.bobDp(AvatarState.WAKING, 550) != 0f &&
+        AvatarMotion.bobDp(AvatarState.WORKING, 550) != 0f)
+    check("waking/working normal zoom",
+        AvatarZoom.targetScale(AvatarState.WAKING) == 1.0f &&
+        AvatarZoom.targetScale(AvatarState.WORKING) == 1.0f)
+
     println("avatar: $checks checks, failures=$failures")
     if (failures > 0) kotlin.system.exitProcess(1)
 }

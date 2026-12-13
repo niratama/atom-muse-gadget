@@ -42,9 +42,9 @@ mkdir -p "$BUILD/dex"
   "$APP_DIR/app/src/main/java/jp/poi/atomgadget/Resilience.kt" \
   "$APP_DIR/app/src/main/java/jp/poi/atomgadget/BootReceiver.kt" \
   "$APP_DIR/app/src/main/java/jp/poi/atomgadget/HeadsetSpike.kt" \
-  "$APP_DIR/app/src/main/java/jp/poi/atomgadget/HeadsetButtonReceiver.kt" \
   "$APP_DIR/app/src/main/java/jp/poi/atomgadget/HeadsetKeyService.kt" \
   "$APP_DIR/app/src/main/java/jp/poi/atomgadget/AvatarState.kt" \
+  "$APP_DIR/app/src/main/java/jp/poi/atomgadget/UiState.kt" \
   "$APP_DIR"/third_party/lc3-kotlin/src/com/musegadgets/lc3/*.kt
 
 # 2) aapt2 compile resources (0.10.4: accessibility config +
@@ -58,7 +58,7 @@ mkdir -p "$BUILD/dex"
   --manifest "$APP_DIR/app/src/main/AndroidManifest.xml" \
   -A "$APP_DIR/app/src/main/assets" \
   --min-sdk-version 28 --target-sdk-version 28 \
-  --version-code 43 --version-name 0.12.3 \
+  --version-code 45 --version-name 0.13.1 \
   "$BUILD/res.zip"
 
 # 3) dex

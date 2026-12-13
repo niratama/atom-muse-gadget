@@ -27,9 +27,14 @@ package jp.poi.atomgadget
  * press tracking/formatting, plug/wake-lock policy and the
  * PTT gate decision, so it can be unit-tested on the JVM like
  * Resilience.kt. The plumbing lives in GadgetRuntime;
- * HeadsetKeyService is the AccessibilityService and
- * HeadsetButtonReceiver the (dead-route) manifest receiver.
- * See 35-HEADSET-SPIKE.md and 36-HEADSET-PTT.md.
+ * HeadsetKeyService is the AccessibilityService.
+ *
+ * 0.13.0: the dead MediaSession claim route (session, audio
+ * focus, manifest receiver, UI toggle) was removed entirely.
+ * The PTT gate still ignores every non-accessibility source,
+ * so if some other route ever delivers an event it cannot
+ * double-fire a turn. See 35-HEADSET-SPIKE.md,
+ * 36-HEADSET-PTT.md and 38-UI-REDESIGN.md.
  */
 object HeadsetKeys {
     // KeyEvent codes of interest (android.view.KeyEvent values,
@@ -277,43 +282,11 @@ object HeadsetWakePolicy {
 }
 
 /**
- * Spike 2 (0.10.3) claim helpers. Spike 1 showed a STATE_PAUSED
- * session receives nothing: buttons went to the foreground window
- * and long-press to the system assist UI. Spike 2 therefore claims
- * STATE_PLAYING and requests audio focus, with a UI toggle back to
- * PAUSED for A/B. Pure naming helpers live here for JVM tests.
- */
-object HeadsetClaim {
-    // AudioManager focus-change values (literals, Android-free).
-    const val FOCUS_GAIN = 1
-    const val FOCUS_GAIN_TRANSIENT = 2
-    const val FOCUS_GAIN_TRANSIENT_MAY_DUCK = 3
-    const val FOCUS_GAIN_TRANSIENT_EXCLUSIVE = 4
-    const val FOCUS_LOSS = -1
-    const val FOCUS_LOSS_TRANSIENT = -2
-    const val FOCUS_LOSS_TRANSIENT_CAN_DUCK = -3
-
-    fun focusChangeName(change: Int): String = when (change) {
-        FOCUS_GAIN -> "GAIN"
-        FOCUS_GAIN_TRANSIENT -> "GAIN_TRANSIENT"
-        FOCUS_GAIN_TRANSIENT_MAY_DUCK -> "GAIN_TRANSIENT_MAY_DUCK"
-        FOCUS_GAIN_TRANSIENT_EXCLUSIVE -> "GAIN_TRANSIENT_EXCLUSIVE"
-        FOCUS_LOSS -> "LOSS"
-        FOCUS_LOSS_TRANSIENT -> "LOSS_TRANSIENT"
-        FOCUS_LOSS_TRANSIENT_CAN_DUCK -> "LOSS_TRANSIENT_CAN_DUCK"
-        else -> "FOCUS_$change"
-    }
-
-    fun claimLabel(playing: Boolean): String =
-        if (playing) "PLAYING+focus" else "PAUSED"
-}
-
-/**
- * Bridge between the manifest receiver (which the system may start
- * in a fresh process, or deliver to while our session is not the
- * routed one) and the runtime. The runtime installs [listener]
- * while it runs; the receiver always logs to logcat itself, and
- * forwards here when a runtime exists.
+ * Bridge between HeadsetKeyService (the AccessibilityService)
+ * and the runtime. The runtime installs [listener] while it
+ * runs; the service forwards center-button events here.
+ * (Until 0.12.x a manifest media-button receiver also fed this
+ * bridge; that dead route was removed in 0.13.0.)
  */
 object HeadsetSpikeState {
     @Volatile

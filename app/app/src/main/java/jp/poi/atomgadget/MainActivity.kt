@@ -3,75 +3,135 @@ package jp.poi.atomgadget
 import android.Manifest
 import android.app.Activity
 import android.bluetooth.BluetoothAdapter
+import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Bundle
-import android.os.IBinder
-import android.os.BatteryManager
 import android.os.Handler
+import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.Settings
+import android.util.Log
+import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.graphics.Color
-import android.graphics.drawable.GradientDrawable
-import android.util.Log
-import android.widget.FrameLayout
 import android.widget.Button
-import android.widget.ImageView
 import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 /**
- * UI only (0.6.0-m4): status/log display, SDK token entry, permission
- * requests, service start/stop, battery-optimization exemption. The
- * gadget runtime itself lives in GadgetService/GadgetRuntime so it
- * survives this Activity. See 22-M4-RESIDENT.md.
+ * UI only: the gadget runtime lives in GadgetService/
+ * GadgetRuntime so it survives this Activity.
+ *
+ * 0.13.0 redesign (38-UI-REDESIGN.md): dark main screen with a
+ * large avatar, state label (hidden while idle), reply in a
+ * rounded chat bubble (tap -> history), and round bottom
+ * buttons (settings / camera-disabled / TTS toggle). History
+ * (last 16 turns) and an Android-style settings list are
+ * in-app views in this single Activity — no extra Activity to
+ * keep bound to the runtime; system back returns to main.
+ * Version / Wi-Fi / battery lines moved off main to settings.
+ * Idle screensaver (clock + dim avatar after ~2 min) and
+ * window auto-brightness (bright recording, dim idle) live
+ * here; both only act while resumed.
  */
 class MainActivity : Activity() {
 
+    private enum class Screen { MAIN, HISTORY, SETTINGS, LOG }
+
+    private var screen = Screen.MAIN
+    private lateinit var mainView: View
+    private lateinit var historyView: View
+    private lateinit var settingsView: View
+    private lateinit var logScreenView: View
+    private lateinit var logScroll: ScrollView
+    private lateinit var historyList: LinearLayout
+    private lateinit var historyScroll: ScrollView
+
+    // Main screen
+    private lateinit var avatarView: ImageView
+    private lateinit var avatarBorderView: View
+    private lateinit var headsetIconView: TextView
+    private lateinit var stateLabelView: TextView
+    private lateinit var replyBubble: LinearLayout
+    private lateinit var bubbleSpacer: View
+    private lateinit var replyView: TextView
+    private lateinit var meterRow: LinearLayout
+    private lateinit var recordingView: TextView
+    private lateinit var levelBar: ProgressBar
+    private lateinit var confirmButton: Button
+    private lateinit var a11yPromptView: TextView
+    private lateinit var a11yPromptButton: Button
+    private lateinit var ttsButtonIcon: TextView
+    private lateinit var screensaverView: FrameLayout
+    private lateinit var screensaverClock: TextView
+    private lateinit var screensaverDate: TextView
+    private lateinit var screensaverAvatar: ImageView
+
+    // Settings screen (summaries written by the runtime)
     private lateinit var statusView: TextView
     private lateinit var logView: TextView
-    private lateinit var confirmButton: Button
     private lateinit var tokenStateView: TextView
     private lateinit var micStateView: TextView
-    private lateinit var batteryStateView: TextView
+    private lateinit var batteryOptView: TextView
     private lateinit var wifiStateView: TextView
     private lateinit var pttStateView: TextView
     private lateinit var headsetStateView: TextView
-    private lateinit var headsetClaimButton: Button
+    private lateinit var headsetConnView: TextView
     private lateinit var accessibilityStateView: TextView
-    private lateinit var a11yPromptView: TextView
-    private lateinit var a11yPromptButton: Button
-    private lateinit var replyView: TextView
-    private lateinit var recordingView: TextView
-    private lateinit var levelBar: ProgressBar
+    private lateinit var replySizeView: TextView
+    private lateinit var ttsStateView: TextView
     private lateinit var tokenInput: EditText
-    private lateinit var avatarView: ImageView
-    private lateinit var avatarBorderView: View
+
     private val avatarBitmaps = mutableMapOf<String, Bitmap?>()
+    /** Last state from the runtime; [avatarState] is what is
+     *  actually shown (waking override applied). */
+    private var runtimeAvatarState: AvatarState = AvatarState.DARK
     private var avatarState: AvatarState = AvatarState.DARK
+    private var avatarShown = false
+    private var wakingUntilMs = 0L
+    private var headsetPlugged = false
+
     // Avatar motion (0.12.3): ticker runs only while resumed.
+    // 0.13.0: the same ticker drives waking expiry, the idle
+    // screensaver and its clock.
     private val motionHandler = Handler(Looper.getMainLooper())
     private var motionRunning = false
+    private var resumed = false
     private var lastLevelFraction = 0f
     private var smoothedNodDeg = 0f
     private var idleVariantAsset: String? = null
     private var idleVariantUntilMs = 0L
     private var nextIdleSwapMs = 0L
     private var lastVariantIndex = -1
+
+    // Screensaver / interaction (0.13.0)
+    private var lastInteractionMs = SystemClock.uptimeMillis()
+    private var screensaverShowing = false
+    private var swallowUntilUp = false
+    private var screensaverClockText = ""
 
     private var runtime: GadgetRuntime? = null
     private var bound = false
@@ -95,10 +155,14 @@ class MainActivity : Activity() {
                 accessibilityStateView.text = rt.headsetDetailText
             }
             setA11yPrompt(rt.headsetA11yPrompt)
-            updateHeadsetClaimButton()
-            replyView.text = rt.lastReplyText
+            setHeadsetPlugged(rt.headsetPlugged)
+            replyView.text = rt.lastReplyText.ifEmpty {
+                "PTTを押して話しかけてください"
+            }
             setAvatar(rt.avatarState)
             setConfirmEnabled(rt.confirmEnabled)
+            refreshTtsUi()
+            if (screen == Screen.HISTORY) rebuildHistory()
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
@@ -119,7 +183,12 @@ class MainActivity : Activity() {
             startActivityForResult(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE), REQ_ENABLE_BT)
         }
         override fun onWifiState(text: String) = runOnUiThread { wifiStateView.text = text }
-        override fun onReply(text: String) = runOnUiThread { replyView.text = text }
+        override fun onReply(text: String) = runOnUiThread {
+            replyView.text = text
+            noteInteraction()
+            hideScreensaver()
+            if (screen == Screen.HISTORY) rebuildHistory()
+        }
         override fun onPttState(text: String) = runOnUiThread { pttStateView.text = text }
         override fun onHeadsetState(text: String) =
             runOnUiThread { headsetStateView.text = text }
@@ -129,20 +198,21 @@ class MainActivity : Activity() {
             runOnUiThread { setA11yPrompt(show) }
         override fun onAvatarState(state: AvatarState) =
             runOnUiThread { setAvatar(state) }
+        override fun onHeadsetPlugged(plugged: Boolean) =
+            runOnUiThread { setHeadsetPlugged(plugged) }
         override fun onRecordingLevel(
             active: Boolean, fraction: Float, elapsedMs: Long
         ) = runOnUiThread {
-            val vis = if (active) View.VISIBLE else View.GONE
-            recordingView.visibility = vis
-            levelBar.visibility = vis
+            meterRow.visibility = if (active) View.VISIBLE else View.GONE
             if (active) {
+                // PTT / headset toggle wakes the screensaver.
+                noteInteraction()
+                hideScreensaver()
                 recordingView.text =
-                    "● 録音中 ${elapsedMs / 1000}.${(elapsedMs % 1000) / 100}s"
+                    "● ${elapsedMs / 1000}.${(elapsedMs % 1000) / 100}s"
                 levelBar.progress = (fraction * 100).toInt()
-                // Level pulse (0.12.2): subtle extra lean-in with
-                // voice level, smoothed over the meter interval.
-                // Nod target + border glow follow the level too
-                // (0.12.3); the motion ticker smooths the nod.
+                // Level pulse (0.12.2) + nod target + border
+                // glow (0.12.3); the ticker smooths the nod.
                 lastLevelFraction = fraction
                 if (::avatarBorderView.isInitialized) {
                     avatarBorderView.alpha =
@@ -160,17 +230,37 @@ class MainActivity : Activity() {
         }
     }
 
+    /** Screen off/on for the waking face (0.13.0). */
+    private val screenReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                Intent.ACTION_SCREEN_OFF -> screenWasOff = true
+                Intent.ACTION_SCREEN_ON -> {
+                    if (resumed && screenWasOff) {
+                        screenWasOff = false
+                        triggerWaking()
+                    }
+                }
+            }
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // Keep-screen-on is now only a convenience while this screen is
-        // up; the gadget no longer depends on it.
+        // Keep-screen-on is only a convenience while this screen
+        // is up; the gadget does not depend on it. The idle
+        // screensaver dims instead of letting it sleep.
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         buildUi()
+        registerReceiver(screenReceiver, IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_SCREEN_ON)
+        })
 
-        // Location (BLE scan results on Android 9) and microphone (PTT
-        // voice) are both runtime permissions at targetSdk 28; ask for
-        // whichever are missing in one dialog, then start the service
-        // either way (without the mic, PTT degrades to signalling).
+        // Location (BLE scan results on Android 9) and microphone
+        // (PTT voice) are both runtime permissions at targetSdk
+        // 28; ask for whichever are missing in one dialog, then
+        // start the service either way.
         val missing = mutableListOf<String>()
         if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) !=
             PackageManager.PERMISSION_GRANTED
@@ -191,30 +281,83 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        resumed = true
+        noteInteraction()
+        if (screenWasOff) {
+            screenWasOff = false
+            triggerWaking()
+        }
         startAvatarMotion()
-        refreshBatteryState()
+        applyBrightness()
         runtime?.refreshMicState()
         runtime?.refreshPttState()
         // Re-check plug + accessibility (user may have just
         // toggled either in Settings) and the wake lock.
         runtime?.refreshHeadsetState()
         refreshAccessibilityState()
+        refreshBatteryOptSummary()
+        refreshTtsUi()
     }
 
     override fun onPause() {
-        // Pause avatar animation (0.12.3): screen off / covered
-        // costs no ticker wakeups.
+        resumed = false
+        // Pause avatar animation: screen off / covered costs
+        // no ticker wakeups. Restore system brightness.
         stopAvatarMotion()
+        hideScreensaver()
+        setWindowBrightness(
+            WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+        )
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        if (!pm.isInteractive) screenWasOff = true
         super.onPause()
     }
 
     override fun onDestroy() {
+        try { unregisterReceiver(screenReceiver) } catch (e: Exception) { /* ignore */ }
         runtime?.uiListener = null
         if (bound) {
             unbindService(connection)
             bound = false
         }
         super.onDestroy()
+    }
+
+    override fun onBackPressed() {
+        when {
+            screensaverShowing -> {
+                hideScreensaver()
+                noteInteraction()
+            }
+            screen == Screen.LOG -> showScreen(Screen.SETTINGS)
+            screen != Screen.MAIN -> showScreen(Screen.MAIN)
+            else -> super.onBackPressed()
+        }
+    }
+
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (screensaverShowing) {
+            // First tap only wakes; swallow the whole gesture so
+            // it cannot also press a button underneath.
+            hideScreensaver()
+            noteInteraction()
+            if (ev.action != MotionEvent.ACTION_UP &&
+                ev.action != MotionEvent.ACTION_CANCEL
+            ) {
+                swallowUntilUp = true
+            }
+            return true
+        }
+        if (swallowUntilUp) {
+            if (ev.action == MotionEvent.ACTION_UP ||
+                ev.action == MotionEvent.ACTION_CANCEL
+            ) {
+                swallowUntilUp = false
+            }
+            return true
+        }
+        if (ev.action == MotionEvent.ACTION_DOWN) noteInteraction()
+        return super.dispatchTouchEvent(ev)
     }
 
     override fun onRequestPermissionsResult(
@@ -250,12 +393,57 @@ class MainActivity : Activity() {
         statusView.text = "service stopped"
     }
 
+    // ---------------------------------------------------------- prefs
+    private fun uiPrefs() = getSharedPreferences("ui", Context.MODE_PRIVATE)
+
+    private fun replyFrameSize(): ReplyFrameSize =
+        ReplyFrameSize.fromPref(uiPrefs().getString("reply_frame_size", null))
+
+    private fun ttsEnabled(): Boolean =
+        runtime?.isTtsEnabled() ?: uiPrefs().getBoolean("tts_enabled", true)
+
+    private fun setTtsEnabled(enabled: Boolean) {
+        val rt = runtime
+        if (rt != null) {
+            rt.setTtsEnabled(enabled)
+        } else {
+            uiPrefs().edit().putBoolean("tts_enabled", enabled).apply()
+        }
+        refreshTtsUi()
+    }
+
+    private fun refreshTtsUi() {
+        if (!::ttsButtonIcon.isInitialized) return
+        val on = ttsEnabled()
+        ttsButtonIcon.text = if (on) "🔊" else "🔇"
+        ttsButtonIcon.background = circleBg(
+            if (on) COLOR_ACCENT else COLOR_MUTED, filled = false
+        )
+        ttsButtonIcon.contentDescription =
+            if (on) "読み上げ ON（タップでOFF）" else "読み上げ OFF（タップでON）"
+        if (::ttsStateView.isInitialized) {
+            ttsStateView.text = if (on) "ON" else "OFF"
+        }
+    }
+
+    // ---------------------------------------------------------- avatar
     /** Accessibility-off prompt (0.11.4): main-screen notice. */
     private fun setA11yPrompt(show: Boolean) {
         if (!::a11yPromptView.isInitialized) return
         val vis = if (show) View.VISIBLE else View.GONE
         a11yPromptView.visibility = vis
         a11yPromptButton.visibility = vis
+    }
+
+    private fun setHeadsetPlugged(plugged: Boolean) {
+        headsetPlugged = plugged
+        if (::headsetIconView.isInitialized) {
+            headsetIconView.visibility =
+                if (plugged) View.VISIBLE else View.INVISIBLE
+        }
+        if (::headsetConnView.isInitialized) {
+            headsetConnView.text = if (plugged) "接続中" else "未接続"
+        }
     }
 
     /** Avatar display (0.12.0): bitmaps from assets, cached. */
@@ -265,47 +453,103 @@ class MainActivity : Activity() {
                 assets.open(asset).use { BitmapFactory.decodeStream(it) }
             } catch (e: Exception) { null }
         }
-        if (bmp != null) avatarView.setImageBitmap(bmp)
+        if (bmp != null) {
+            avatarView.setImageBitmap(bmp)
+            if (::screensaverAvatar.isInitialized) {
+                screensaverAvatar.setImageBitmap(bmp)
+            }
+        }
     }
 
     private fun setAvatar(state: AvatarState) {
+        runtimeAvatarState = state
+        if (state == AvatarState.RECORDING ||
+            state == AvatarState.WAITING ||
+            state == AvatarState.SPEAKING
+        ) {
+            noteInteraction()
+            hideScreensaver()
+        }
+        applyEffectiveAvatar()
+    }
+
+    /** Wake-from-sleep: waking face for ~3 s (0.13.0). */
+    private fun triggerWaking() {
+        wakingUntilMs =
+            SystemClock.uptimeMillis() + WakingPolicy.WAKING_DURATION_MS
+        Log.i("AtomGadget", "avatar: waking (screen on)")
+        applyEffectiveAvatar()
+    }
+
+    private fun applyEffectiveAvatar() {
         if (!::avatarView.isInitialized) return
+        val effective = WakingPolicy.effectiveState(
+            runtimeAvatarState, SystemClock.uptimeMillis(), wakingUntilMs
+        )
+        if (avatarShown && effective == avatarState &&
+            idleVariantAsset == null
+        ) {
+            // Still refresh label/brightness: cheap and keeps
+            // them correct after view rebuilds.
+            updateStateLabel(effective)
+            applyBrightness()
+            return
+        }
         // Any state change ends an idle variant swap; entering
         // idle schedules the next casual swap (0.12.3).
         idleVariantAsset = null
-        if (state == AvatarState.IDLE) {
+        if (effective == AvatarState.IDLE) {
             nextIdleSwapMs = SystemClock.uptimeMillis() +
                 AvatarMotion.swapDelayMs(kotlin.random.Random.nextFloat())
         }
-        setAvatarAsset(state.asset)
-        avatarView.contentDescription = "ごま（${state.label}）"
-        // Framing (0.12.3): recording = upper-body zoom with
-        // upper pivot; idle/waiting/speaking/dark = full-body.
-        avatarState = state
+        avatarState = effective
+        avatarShown = true
+        setAvatarAsset(effective.asset)
+        avatarView.contentDescription = "ごま（${effective.label}）"
+        updateStateLabel(effective)
         if (::avatarBorderView.isInitialized) {
             avatarBorderView.visibility =
-                if (state == AvatarState.RECORDING) View.VISIBLE
+                if (effective == AvatarState.RECORDING) View.VISIBLE
                 else View.GONE
         }
-        if (state == AvatarState.DARK) {
+        if (effective == AvatarState.DARK) {
             avatarView.translationY = 0f
             avatarView.rotation = 0f
         }
         animateAvatarScale(
-            AvatarZoom.targetScale(state), AvatarZoom.ZOOM_DURATION_MS
+            AvatarZoom.targetScale(effective), AvatarZoom.ZOOM_DURATION_MS
+        )
+        applyBrightness()
+    }
+
+    private fun updateStateLabel(state: AvatarState) {
+        if (!::stateLabelView.isInitialized) return
+        val label = state.labelJa
+        // Hidden while idle; INVISIBLE keeps the layout still.
+        stateLabelView.visibility =
+            if (label == null) View.INVISIBLE else View.VISIBLE
+        if (label != null) stateLabelView.text = label
+        stateLabelView.setTextColor(
+            if (state == AvatarState.RECORDING) COLOR_RECORDING
+            else COLOR_ACCENT
         )
     }
 
-    // --- Avatar motion ticker (0.12.3) ---
+    // --- Avatar motion ticker (0.12.3, extended 0.13.0) ---
     // Idle: full-body bob + tilt sway + occasional variant swap.
-    // Recording: level-driven nod (zoom/pulse/border elsewhere).
-    // Waiting/speaking: mild bob. Dark: static. Runs only while
-    // the Activity is resumed (battery).
+    // Recording: level-driven nod. Waiting/speaking/waking/
+    // working: mild bob. Dark: static. Also: waking expiry and
+    // the idle screensaver. Runs only while resumed.
     private val motionTick = object : Runnable {
         override fun run() {
             if (!motionRunning) return
-            if (::avatarView.isInitialized) {
-                val now = SystemClock.uptimeMillis()
+            val now = SystemClock.uptimeMillis()
+            // Waking face expires back to the runtime state.
+            if (avatarState == AvatarState.WAKING && now >= wakingUntilMs) {
+                applyEffectiveAvatar()
+            }
+            updateScreensaver(now)
+            if (::avatarView.isInitialized && !screensaverShowing) {
                 val density = resources.displayMetrics.density
                 when (avatarState) {
                     AvatarState.IDLE -> {
@@ -315,7 +559,8 @@ class MainActivity : Activity() {
                             AvatarMotion.swayDeg(avatarState, now)
                         updateIdleVariant(now)
                     }
-                    AvatarState.WAITING, AvatarState.SPEAKING -> {
+                    AvatarState.WAITING, AvatarState.SPEAKING,
+                    AvatarState.WAKING, AvatarState.WORKING -> {
                         avatarView.translationY =
                             AvatarMotion.bobDp(avatarState, now) * density
                         avatarView.rotation = 0f
@@ -391,295 +636,842 @@ class MainActivity : Activity() {
             .start()
     }
 
+    // ---------------------------------------------------------- screensaver / brightness
+    private fun noteInteraction() {
+        lastInteractionMs = SystemClock.uptimeMillis()
+    }
+
+    private fun updateScreensaver(nowMs: Long) {
+        if (!::screensaverView.isInitialized) return
+        val should = resumed && screen == Screen.MAIN &&
+            ScreensaverPolicy.shouldShow(avatarState, nowMs, lastInteractionMs)
+        if (should && !screensaverShowing) {
+            screensaverShowing = true
+            screensaverView.visibility = View.VISIBLE
+            Log.i("AtomGadget", "ui: screensaver on")
+            applyBrightness()
+        } else if (!should && screensaverShowing &&
+            avatarState != AvatarState.IDLE &&
+            avatarState != AvatarState.DARK &&
+            avatarState != AvatarState.WORKING
+        ) {
+            hideScreensaver()
+        }
+        if (screensaverShowing) {
+            val clock = SimpleDateFormat("HH:mm", Locale.JAPAN)
+                .format(Date())
+            if (clock != screensaverClockText) {
+                screensaverClockText = clock
+                screensaverClock.text = clock
+                screensaverDate.text = SimpleDateFormat(
+                    "M月d日（E）", Locale.JAPAN
+                ).format(Date())
+            }
+        }
+    }
+
+    private fun hideScreensaver() {
+        if (!screensaverShowing) return
+        screensaverShowing = false
+        if (::screensaverView.isInitialized) {
+            screensaverView.visibility = View.GONE
+        }
+        Log.i("AtomGadget", "ui: screensaver off")
+        applyBrightness()
+    }
+
+    private fun applyBrightness() {
+        if (!resumed) return
+        // Settings/history stay readable; the dim-idle rule is
+        // for the main screen (recording still wins).
+        val value = if (screen != Screen.MAIN &&
+            avatarState != AvatarState.RECORDING
+        ) {
+            UiBrightness.ACTIVE
+        } else {
+            UiBrightness.forState(avatarState, screensaverShowing)
+        }
+        setWindowBrightness(value)
+    }
+
+    private fun setWindowBrightness(value: Float) {
+        val attrs = window.attributes
+        if (attrs.screenBrightness != value) {
+            attrs.screenBrightness = value
+            window.attributes = attrs
+        }
+    }
+
     /** Confirm button only occupies the main view while armed. */
     private fun setConfirmEnabled(enabled: Boolean) {
         confirmButton.isEnabled = enabled
         confirmButton.visibility = if (enabled) View.VISIBLE else View.GONE
     }
 
+    // ---------------------------------------------------------- screens
+    private fun showScreen(next: Screen) {
+        screen = next
+        noteInteraction()
+        hideScreensaver()
+        mainView.visibility =
+            if (next == Screen.MAIN) View.VISIBLE else View.GONE
+        historyView.visibility =
+            if (next == Screen.HISTORY) View.VISIBLE else View.GONE
+        settingsView.visibility =
+            if (next == Screen.SETTINGS) View.VISIBLE else View.GONE
+        logScreenView.visibility =
+            if (next == Screen.LOG) View.VISIBLE else View.GONE
+        when (next) {
+            Screen.HISTORY -> rebuildHistory()
+            Screen.SETTINGS -> {
+                runtime?.refreshMicState()
+                runtime?.refreshPttState()
+                runtime?.refreshHeadsetState()
+                refreshAccessibilityState()
+                refreshBatteryOptSummary()
+                refreshTtsUi()
+                replySizeView.text = replyFrameSize().labelJa
+            }
+            Screen.LOG -> {
+                logView.text = runtime?.logText() ?: logView.text
+                logScroll.post { logScroll.fullScroll(View.FOCUS_DOWN) }
+            }
+            Screen.MAIN -> Unit
+        }
+        applyBrightness()
+    }
+
+    private fun rebuildHistory() {
+        if (!::historyList.isInitialized) return
+        historyList.removeAllViews()
+        val turns = runtime?.chatHistory() ?: ChatHistory.decode(
+            uiPrefs().getString("chat_history", null)
+        )
+        if (turns.isEmpty()) {
+            historyList.addView(TextView(this).apply {
+                text = "まだ履歴がありません"
+                textSize = 14f
+                setTextColor(COLOR_MUTED)
+                gravity = Gravity.CENTER
+                setPadding(dp(16), dp(24), dp(16), dp(24))
+            })
+            return
+        }
+        val fmt = SimpleDateFormat("M/d HH:mm", Locale.JAPAN)
+        for (turn in turns) {
+            if (!turn.userText.isNullOrEmpty()) {
+                historyList.addView(chatBubble(
+                    turn.userText, fmt.format(Date(turn.timestampMs)),
+                    mine = true
+                ))
+            }
+            historyList.addView(chatBubble(
+                turn.reply, fmt.format(Date(turn.timestampMs)),
+                mine = false
+            ))
+        }
+        // Newest at the bottom, like a chat.
+        historyScroll.post {
+            historyScroll.fullScroll(View.FOCUS_DOWN)
+        }
+    }
+
+    private fun chatBubble(text: String, time: String, mine: Boolean): View {
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = if (mine) Gravity.END else Gravity.START
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+        }
+        col.addView(TextView(this).apply {
+            this.text = text
+            textSize = 14f
+            setTextColor(COLOR_TEXT)
+            background = roundedBg(
+                if (mine) COLOR_BUBBLE_MINE else COLOR_BUBBLE, 16f
+            )
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+        })
+        col.addView(TextView(this).apply {
+            this.text = time
+            textSize = 10f
+            setTextColor(COLOR_MUTED)
+            setPadding(dp(4), dp(2), dp(4), 0)
+        })
+        return col
+    }
+
+    // ---------------------------------------------------------- view helpers
+    private fun dp(v: Int): Int =
+        (v * resources.displayMetrics.density).toInt()
+
+    private fun roundedBg(color: Int, radiusDp: Float): GradientDrawable =
+        GradientDrawable().apply {
+            setColor(color)
+            cornerRadius = radiusDp * resources.displayMetrics.density
+        }
+
+    private fun circleBg(strokeColor: Int, filled: Boolean): GradientDrawable =
+        GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(if (filled) COLOR_SURFACE else COLOR_SURFACE)
+            setStroke(dp(2), strokeColor)
+        }
+
+    private fun darkButton(text: String, onClick: () -> Unit): Button =
+        Button(this).apply {
+            this.text = text
+            textSize = 14f
+            setTextColor(COLOR_TEXT)
+            background = roundedBg(COLOR_SURFACE, 12f)
+            setOnClickListener { onClick() }
+        }
+
+    private fun sectionHeader(text: String): TextView =
+        TextView(this).apply {
+            this.text = text
+            textSize = 12f
+            setTextColor(COLOR_ACCENT)
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(dp(16), dp(18), dp(16), dp(4))
+        }
+
     /**
-     * 240x432 layout (0.9.1): main view is name, compact connection
-     * state, battery, and a large always-visible reply area. Log,
-     * token entry and secondary buttons live behind the 詳細 toggle.
+     * Android-settings-style row: title + summary, optional
+     * chevron. Returns the summary view so callers/runtime can
+     * update it. [onClick] null = display-only row.
      */
-    private fun buildUi() {
-        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val title = TextView(this).apply {
-            text = "Atom Gadget ${GadgetRuntime.VERSION}"
-            textSize = 13f
-            maxLines = 1
+    private fun settingRow(
+        parent: LinearLayout,
+        title: String,
+        summary: String,
+        onClick: (() -> Unit)? = null
+    ): TextView {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(16), dp(10), dp(16), dp(10))
+            if (onClick != null) {
+                isClickable = true
+                isFocusable = true
+                setOnClickListener { onClick() }
+            }
         }
-        statusView = TextView(this).apply { textSize = 11f; maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END }
-        wifiStateView = TextView(this).apply {
-            textSize = 11f
-            maxLines = 1
-            ellipsize = android.text.TextUtils.TruncateAt.END
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
         }
-        batteryStateView = TextView(this).apply {
-            textSize = 11f
-            maxLines = 1
-            ellipsize = android.text.TextUtils.TruncateAt.END
-        }
-        // W4: last PTT broadcast seen / rollback warning. The
-        // Unihertz PTT-key setting cannot be read from the app,
-        // so absence since boot is the indicator (31-PHASE2-W4.md).
-        pttStateView = TextView(this).apply {
-            textSize = 11f
-            maxLines = 1
-            ellipsize = android.text.TextUtils.TruncateAt.END
-        }
-        // Headset spike (0.10.2): last media-button event, one
-        // replace-style line under the PTT line.
-        headsetStateView = TextView(this).apply {
-            textSize = 11f
-            maxLines = 1
-            ellipsize = android.text.TextUtils.TruncateAt.END
-            text = "イヤホンボタン: 未受信"
-        }
-        // Recording meter (0.11.1): visible only while
-        // recording, so the main view stays uncluttered.
-        recordingView = TextView(this).apply {
+        col.addView(TextView(this).apply {
+            text = title
             textSize = 15f
+            setTextColor(COLOR_TEXT)
+        })
+        val summaryView = TextView(this).apply {
+            text = summary
+            textSize = 12f
+            setTextColor(COLOR_MUTED)
+        }
+        col.addView(summaryView)
+        row.addView(
+            col,
+            LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+            )
+        )
+        if (onClick != null) {
+            row.addView(TextView(this).apply {
+                text = "›"
+                textSize = 20f
+                setTextColor(COLOR_MUTED)
+            })
+        }
+        parent.addView(row)
+        parent.addView(View(this).apply {
+            setBackgroundColor(COLOR_DIVIDER)
+        }, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(1)
+        ).apply { leftMargin = dp(16) })
+        return summaryView
+    }
+
+    private fun headerBar(
+        title: String,
+        backTo: Screen = Screen.MAIN
+    ): View {
+        // Fixed-height bar; the ‹ glyph's font padding made it
+        // sit high against the title (0.13.1 alignment fix).
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(4), 0, dp(16), 0)
+            minimumHeight = dp(56)
+        }
+        bar.addView(TextView(this).apply {
+            text = "‹"
+            textSize = 30f
+            includeFontPadding = false
+            setTextColor(COLOR_TEXT)
+            gravity = Gravity.CENTER
+            contentDescription = "戻る"
+            isClickable = true
+            setOnClickListener { showScreen(backTo) }
+        }, LinearLayout.LayoutParams(dp(48), dp(56)))
+        bar.addView(TextView(this).apply {
+            text = title
+            textSize = 18f
+            includeFontPadding = false
+            setTextColor(COLOR_TEXT)
+            gravity = Gravity.CENTER_VERTICAL
+            setTypeface(typeface, Typeface.BOLD)
+        }, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, dp(56)
+        ))
+        return bar
+    }
+
+    private fun roundButton(
+        icon: String,
+        caption: String,
+        enabled: Boolean,
+        onClick: () -> Unit
+    ): Pair<LinearLayout, TextView> {
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            alpha = if (enabled) 1f else 0.35f
+        }
+        val circle = TextView(this).apply {
+            text = icon
+            textSize = 22f
+            gravity = Gravity.CENTER
+            background = circleBg(COLOR_MUTED, filled = true)
+            contentDescription = caption
+            isEnabled = enabled
+            if (enabled) {
+                isClickable = true
+                setOnClickListener { onClick() }
+            }
+        }
+        col.addView(circle, LinearLayout.LayoutParams(dp(52), dp(52)))
+        col.addView(TextView(this).apply {
+            text = caption
+            textSize = 10f
+            setTextColor(COLOR_MUTED)
+            gravity = Gravity.CENTER
+        })
+        return col to circle
+    }
+
+    // ---------------------------------------------------------- build
+    private fun buildUi() {
+        val root = FrameLayout(this).apply {
+            setBackgroundColor(COLOR_BG)
+        }
+        mainView = buildMainView()
+        historyView = buildHistoryView()
+        settingsView = buildSettingsView()
+        logScreenView = buildLogView()
+        root.addView(mainView, matchParent())
+        root.addView(historyView, matchParent())
+        root.addView(settingsView, matchParent())
+        root.addView(logScreenView, matchParent())
+        screensaverView = buildScreensaverView()
+        root.addView(screensaverView, matchParent())
+        historyView.visibility = View.GONE
+        settingsView.visibility = View.GONE
+        logScreenView.visibility = View.GONE
+        setContentView(root)
+        statusView.text = "starting"
+        setAvatar(AvatarState.DARK)
+        refreshBatteryOptSummary()
+        refreshTtsUi()
+    }
+
+    private fun matchParent() = FrameLayout.LayoutParams(
+        FrameLayout.LayoutParams.MATCH_PARENT,
+        FrameLayout.LayoutParams.MATCH_PARENT
+    )
+
+    private fun buildMainView(): View {
+        val frame = FrameLayout(this)
+        val main = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+
+        // Avatar, large (weight-shared with the reply bubble).
+        avatarView = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            adjustViewBounds = false
+        }
+        // Recording border glow (0.12.3); alpha follows level.
+        avatarBorderView = View(this).apply {
+            background = GradientDrawable().apply {
+                setColor(Color.TRANSPARENT)
+                setStroke(dp(4), COLOR_RECORDING)
+                cornerRadius = dp(12).toFloat()
+            }
             visibility = View.GONE
+            isClickable = false
+        }
+        // Recording meter (0.11.1) at the avatar's bottom edge.
+        recordingView = TextView(this).apply {
+            textSize = 13f
+            setTextColor(COLOR_TEXT)
         }
         levelBar = ProgressBar(
             this, null, android.R.attr.progressBarStyleHorizontal
-        ).apply {
-            max = 100
+        ).apply { max = 100 }
+        meterRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(0xAA000000.toInt())
+            setPadding(dp(10), dp(4), dp(10), dp(4))
             visibility = View.GONE
         }
-        // Accessibility-off prompt (0.11.4): the setting turns
-        // OFF on app update; while a headset is plugged in and
-        // it is off, say so on the main screen, not just in
-        // the detail view.
+        meterRow.addView(recordingView)
+        meterRow.addView(
+            levelBar,
+            LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+            ).apply { leftMargin = dp(8) }
+        )
+        val avatarFrame = FrameLayout(this)
+        avatarFrame.addView(avatarView, matchParent())
+        avatarFrame.addView(avatarBorderView, matchParent())
+        avatarFrame.addView(
+            meterRow,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM
+            )
+        )
+        main.addView(
+            avatarFrame,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, AVATAR_WEIGHT
+            )
+        )
+
+        // State label under the avatar, hidden while idle.
+        stateLabelView = TextView(this).apply {
+            textSize = 14f
+            gravity = Gravity.CENTER
+            visibility = View.INVISIBLE
+        }
+        main.addView(
+            stateLabelView,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(24)
+            )
+        )
+
+        // Accessibility-off prompt stays on main (0.11.4).
         a11yPromptView = TextView(this).apply {
             text = "イヤホンボタンを使うにはユーザー補助をONに"
-            textSize = 15f
+            textSize = 14f
+            setTextColor(COLOR_WARN)
+            gravity = Gravity.CENTER
             visibility = View.GONE
+            setPadding(dp(12), dp(4), dp(12), 0)
         }
-        a11yPromptButton = Button(this).apply {
-            text = "ユーザー補助設定を開く"
-            visibility = View.GONE
-            setOnClickListener {
-                try {
-                    startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-                } catch (e: Exception) { /* no settings app: ignore */ }
-            }
-        }
-        confirmButton = Button(this).apply {
-            text = "ペアリングを承認（PTTの代替）"
+        a11yPromptButton = darkButton("ユーザー補助設定を開く") {
+            openAccessibilitySettings()
+        }.apply { visibility = View.GONE }
+        main.addView(a11yPromptView)
+        main.addView(a11yPromptButton)
+
+        confirmButton = darkButton("ペアリングを承認（PTTの代替）") {
+            runtime?.confirmFromUi()
+        }.apply {
             isEnabled = false
             visibility = View.GONE
-            setOnClickListener { runtime?.confirmFromUi() }
         }
-        val replyLabel = TextView(this).apply {
-            text = "返信"
-            textSize = 13f
+        main.addView(confirmButton)
+
+        // Reply bubble; tap -> chat history.
+        replyView = TextView(this).apply {
+            text = "PTTを押して話しかけてください"
+            setTextColor(COLOR_TEXT)
         }
-        replyView = TextView(this).apply { textSize = 15f }
         val replyScroll = ScrollView(this)
         replyScroll.addView(replyView)
-
-        // Detail view: everything not needed at a glance.
-        val detail = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            visibility = View.GONE
-        }
-        tokenStateView = TextView(this).apply { textSize = 13f }
-        micStateView = TextView(this).apply { textSize = 13f }
-        detail.addView(tokenStateView)
-        detail.addView(micStateView)
-        detail.addView(Button(this).apply {
-            text = "電池最適化の除外をリクエスト"
-            setOnClickListener {
-                // Doze/app-standby exemption: without it the system may
-                // still defer our threads screen-off even as a
-                // foreground service on some builds.
-                val intent = Intent(
-                    Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-                    Uri.parse("package:$packageName")
-                )
-                try {
-                    startActivity(intent)
-                } catch (e: Exception) {
-                    startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+        // 0.13.1: the ScrollView (and its TextView) consumed
+        // every tap inside the bubble, so the bubble's click
+        // listener only fired on its padding. Detect a tap
+        // (small move, short press) on the scroll surface
+        // itself; real scroll drags still scroll.
+        var downX = 0f; var downY = 0f; var downAt = 0L
+        val tapToHistory = View.OnTouchListener { _, ev ->
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = ev.x; downY = ev.y
+                    downAt = SystemClock.uptimeMillis()
+                }
+                MotionEvent.ACTION_UP -> {
+                    val moved = kotlin.math.hypot(
+                        ev.x - downX, ev.y - downY
+                    )
+                    if (moved < dp(12) &&
+                        SystemClock.uptimeMillis() - downAt < 400
+                    ) {
+                        Log.i("AtomGadget", "ui: history open")
+                        showScreen(Screen.HISTORY)
+                    }
                 }
             }
-        })
-        val serviceRow = LinearLayout(this).apply {
+            false
+        }
+        replyScroll.setOnTouchListener(tapToHistory)
+        replyView.setOnTouchListener(tapToHistory)
+        replyBubble = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBg(COLOR_BUBBLE, 18f)
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            isClickable = true
+            contentDescription = "返信（タップで履歴）"
+            setOnClickListener {
+                Log.i("AtomGadget", "ui: history open")
+                showScreen(Screen.HISTORY)
+            }
+        }
+        replyBubble.addView(
+            replyScroll,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+        main.addView(
+            replyBubble,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
+            ).apply {
+                leftMargin = dp(10); rightMargin = dp(10)
+                topMargin = dp(4); bottomMargin = dp(4)
+            }
+        )
+        applyReplyFrameSize()
+        // Spacer absorbs what a small bubble does not use, so
+        // changing the frame size never resizes the avatar.
+        bubbleSpacer = View(this)
+        main.addView(
+            bubbleSpacer,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 0.01f
+            )
+        )
+
+        // Bottom round buttons: settings / camera / TTS.
+        val bottom = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setPadding(0, dp(4), 0, dp(8))
         }
-        serviceRow.addView(Button(this).apply {
-            text = "サービス開始"
-            setOnClickListener { startGadgetService() }
-        })
-        serviceRow.addView(Button(this).apply {
-            text = "サービス停止"
-            setOnClickListener { stopGadgetService() }
-        })
-        detail.addView(serviceRow)
-        detail.addView(Button(this).apply {
-            text = "Wi-Fiセッション開始（Noise）"
-            setOnClickListener { runtime?.startWifiSession("manual button") }
-        })
-        // Headset spike 2 (0.10.3): A/B the MediaSession claim
-        // (PLAYING+audio focus vs PAUSED) without reinstalling.
-        headsetClaimButton = Button(this).apply {
-            setOnClickListener {
-                val rt = runtime ?: return@setOnClickListener
-                rt.setHeadsetPlayingClaim(!rt.headsetPlayingClaim)
-                updateHeadsetClaimButton()
-            }
+        val (settingsBtn, _) = roundButton("⚙", "設定", true) {
+            showScreen(Screen.SETTINGS)
         }
-        updateHeadsetClaimButton()
-        detail.addView(headsetClaimButton)
-        // Headset spike 3 (0.10.4): AccessibilityService key
-        // capture. The user enables it manually in system
-        // settings; show state and link there.
-        accessibilityStateView = TextView(this).apply { textSize = 13f }
-        detail.addView(accessibilityStateView)
-        detail.addView(Button(this).apply {
-            text = "ユーザー補助設定を開く（イヤホンボタン）"
-            setOnClickListener {
-                try {
-                    startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-                } catch (e: Exception) { /* no settings app: ignore */ }
+        // Camera is a future feature: shown grayed/disabled.
+        val (cameraBtn, _) = roundButton("📷", "カメラ", false) { }
+        val (ttsBtn, ttsIcon) = roundButton("🔊", "読み上げ", true) {
+            setTtsEnabled(!ttsEnabled())
+        }
+        ttsButtonIcon = ttsIcon
+        for (btn in listOf(settingsBtn, cameraBtn, ttsBtn)) {
+            bottom.addView(
+                btn,
+                LinearLayout.LayoutParams(
+                    0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+                )
+            )
+        }
+        main.addView(bottom)
+        frame.addView(main, matchParent())
+
+        // Headset-connected icon, top-left.
+        headsetIconView = TextView(this).apply {
+            text = "🎧"
+            textSize = 15f
+            gravity = Gravity.CENTER
+            background = circleBg(COLOR_ACCENT, filled = true)
+            contentDescription = "イヤホン接続中"
+            visibility = View.INVISIBLE
+        }
+        frame.addView(
+            headsetIconView,
+            FrameLayout.LayoutParams(dp(32), dp(32)).apply {
+                leftMargin = dp(8); topMargin = dp(8)
             }
-        })
-        refreshAccessibilityState()
+        )
+        return frame
+    }
+
+    private fun applyReplyFrameSize() {
+        if (!::replyBubble.isInitialized) return
+        val size = replyFrameSize()
+        replyView.textSize = size.textSp
+        // Bubble shares the flexible height with the avatar by
+        // weight, so small/medium/large scale on any screen and
+        // the prompt/confirm rows can still take their space.
+        val lp = replyBubble.layoutParams as LinearLayout.LayoutParams
+        lp.weight = size.heightFraction * 100f
+        replyBubble.layoutParams = lp
+        if (::bubbleSpacer.isInitialized) {
+            val sp = bubbleSpacer.layoutParams as LinearLayout.LayoutParams
+            sp.weight = maxOf(
+                0.01f,
+                ReplyFrameSize.LARGE.heightFraction * 100f - lp.weight
+            )
+            bubbleSpacer.layoutParams = sp
+        }
+        if (::replySizeView.isInitialized) {
+            replySizeView.text = size.labelJa
+        }
+    }
+
+    private fun buildHistoryView(): View {
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(COLOR_BG)
+        }
+        col.addView(headerBar("履歴"))
+        historyList = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(6), 0, dp(12))
+        }
+        historyScroll = ScrollView(this)
+        historyScroll.addView(historyList)
+        col.addView(
+            historyScroll,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
+            )
+        )
+        return col
+    }
+
+    private fun buildSettingsView(): View {
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(COLOR_BG)
+        }
+        col.addView(headerBar("設定"))
+        val list = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, 0, 0, dp(16))
+        }
+        val scroll = ScrollView(this)
+        scroll.addView(list)
+        col.addView(
+            scroll,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
+            )
+        )
+
+        list.addView(sectionHeader("接続"))
+        // SDK token entry (was in the old detail view).
+        tokenStateView = settingRow(list, "SDKトークン", "")
         tokenInput = EditText(this).apply {
             hint = "SDK token (mgst_...)"
             textSize = 13f
+            setTextColor(COLOR_TEXT)
+            setHintTextColor(COLOR_MUTED)
+            background = roundedBg(COLOR_SURFACE, 10f)
+            setPadding(dp(12), dp(8), dp(12), dp(8))
             inputType = android.text.InputType.TYPE_CLASS_TEXT or
                 android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
         }
-        detail.addView(tokenInput)
-        detail.addView(Button(this).apply {
-            text = "SDKトークンを保存"
-            setOnClickListener {
+        list.addView(
+            tokenInput,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                leftMargin = dp(16); rightMargin = dp(16)
+            }
+        )
+        list.addView(
+            darkButton("SDKトークンを保存") {
                 val value = tokenInput.text.toString().trim()
                 if (value.isNotEmpty()) {
                     runtime?.storeSdkToken(value, "manual entry")
                     tokenInput.text.clear()
                 }
+            },
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                leftMargin = dp(16); rightMargin = dp(16)
+                topMargin = dp(6)
             }
-        })
-        logView = TextView(this).apply { textSize = 12f }
-        val logScroll = ScrollView(this)
+        )
+        // Service start/stop.
+        val serviceRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(16), dp(12), dp(16), dp(4))
+        }
+        serviceRow.addView(
+            darkButton("サービス開始") { startGadgetService() },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        )
+        serviceRow.addView(
+            darkButton("サービス停止") { stopGadgetService() },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                .apply { leftMargin = dp(8) }
+        )
+        list.addView(serviceRow)
+        wifiStateView = settingRow(list, "Wi-Fiセッション", "未開始") {
+            runtime?.startWifiSession("manual button")
+        }
+
+        list.addView(sectionHeader("権限"))
+        micStateView = settingRow(list, "マイク権限", "") {
+            openAppSettings()
+        }
+        batteryOptView = settingRow(list, "電池最適化の除外", "") {
+            requestBatteryOptExclusion()
+        }
+        accessibilityStateView = settingRow(
+            list, "ユーザー補助（イヤホンボタン）", ""
+        ) {
+            openAccessibilitySettings()
+        }
+
+        list.addView(sectionHeader("表示・音声"))
+        replySizeView = settingRow(
+            list, "返信枠サイズ", replyFrameSize().labelJa
+        ) {
+            val next = replyFrameSize().next()
+            uiPrefs().edit()
+                .putString("reply_frame_size", next.prefValue).apply()
+            applyReplyFrameSize()
+        }
+        ttsStateView = settingRow(list, "読み上げ（TTS）", "ON") {
+            setTtsEnabled(!ttsEnabled())
+        }
+
+        list.addView(sectionHeader("デバッグ"))
+        statusView = settingRow(list, "状態", "starting")
+        pttStateView = settingRow(list, "PTT最終受信", "")
+        headsetConnView = settingRow(list, "イヤホン接続", "未接続")
+        headsetStateView = settingRow(
+            list, "イヤホンボタン最終イベント", "イヤホンボタン: 未受信"
+        )
+
+        list.addView(sectionHeader("ログ"))
+        settingRow(list, "ログ表示", "タップで表示") {
+            showScreen(Screen.LOG)
+        }
+
+        list.addView(sectionHeader("情報"))
+        settingRow(
+            list, "バージョン",
+            "Atom Gadget ${GadgetRuntime.VERSION}"
+        )
+        return col
+    }
+
+    private fun buildLogView(): View {
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(COLOR_BG)
+        }
+        col.addView(headerBar("ログ", Screen.SETTINGS))
+        logView = TextView(this).apply {
+            textSize = 11f
+            setTextColor(COLOR_MUTED)
+            setPadding(dp(12), dp(6), dp(12), dp(12))
+        }
+        logScroll = ScrollView(this).apply {
+            background = roundedBg(COLOR_SURFACE, 10f)
+        }
         logScroll.addView(logView)
-        detail.addView(
+        col.addView(
             logScroll,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
-            )
-        )
-
-        // Avatar (0.12.1): 52% of screen height, CENTER_CROP
-        // full width (face fills width, sides cropped) — user
-        // found 140dp FIT_CENTER too small to read expressions.
-        // Title/status compacted to 11-13sp single lines; reply
-        // scroll (weight 1) keeps the remaining ~35%.
-        avatarView = ImageView(this).apply {
-            scaleType = ImageView.ScaleType.CENTER_CROP
-            adjustViewBounds = false
-        }
-        // Recording border glow (0.12.3): StopWatch-style ring,
-        // rectangular here; alpha follows mic level.
-        avatarBorderView = View(this).apply {
-            background = GradientDrawable().apply {
-                setColor(Color.TRANSPARENT)
-                setStroke(
-                    (4 * resources.displayMetrics.density).toInt(),
-                    Color.rgb(255, 64, 64)
-                )
-                cornerRadius = 12 * resources.displayMetrics.density
+            ).apply {
+                leftMargin = dp(10); rightMargin = dp(10)
+                bottomMargin = dp(10)
             }
-            visibility = View.GONE
-            isClickable = false
-        }
-        val avatarFrame = FrameLayout(this)
-        avatarFrame.addView(
-            avatarView,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT
-            )
         )
-        avatarFrame.addView(
-            avatarBorderView,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT
-            )
-        )
-        setAvatar(AvatarState.DARK)
-        val main = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        main.addView(title)
-        main.addView(
-            avatarFrame,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                (resources.displayMetrics.heightPixels * 0.52f).toInt()
-            )
-        )
-        // 0.12.1 tidy: main = avatar, one connection+battery
-        // line, reply, meter, a11y prompt. BLE status / PTT
-        // last-seen / headset last-event move to detail.
-        val connRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-        }
-        connRow.addView(
-            wifiStateView,
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        )
-        connRow.addView(batteryStateView)
-        main.addView(connRow)
-        detail.addView(statusView, 0)
-        detail.addView(pttStateView, 1)
-        detail.addView(headsetStateView, 2)
-        main.addView(a11yPromptView)
-        main.addView(a11yPromptButton)
-        main.addView(recordingView)
-        main.addView(levelBar)
-        main.addView(confirmButton)
-        main.addView(
-            replyScroll,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
-            )
-        )
-        root.addView(
-            main,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
-            )
-        )
-        root.addView(
-            detail,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
-            )
-        )
-        root.addView(Button(this).apply {
-            text = "詳細"
-            setOnClickListener {
-                val showDetail = detail.visibility != View.VISIBLE
-                detail.visibility = if (showDetail) View.VISIBLE else View.GONE
-                main.visibility = if (showDetail) View.GONE else View.VISIBLE
-                text = if (showDetail) "戻る" else "詳細"
-            }
-        })
-        setContentView(root)
-        statusView.text = "starting"
-        refreshBatteryState()
+        return col
     }
 
+    private fun buildScreensaverView(): FrameLayout {
+        val frame = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+            visibility = View.GONE
+            isClickable = true
+        }
+        screensaverAvatar = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            alpha = 0.35f
+        }
+        frame.addView(screensaverAvatar, matchParent())
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+        }
+        screensaverClock = TextView(this).apply {
+            textSize = 56f
+            setTextColor(COLOR_TEXT)
+            gravity = Gravity.CENTER
+            setTypeface(typeface, Typeface.BOLD)
+        }
+        screensaverDate = TextView(this).apply {
+            textSize = 16f
+            setTextColor(COLOR_MUTED)
+            gravity = Gravity.CENTER
+        }
+        col.addView(screensaverClock)
+        col.addView(screensaverDate)
+        frame.addView(
+            col,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER
+            )
+        )
+        return frame
+    }
 
-    private fun updateHeadsetClaimButton() {
-        val playing = runtime?.headsetPlayingClaim ?: false
-        headsetClaimButton.text =
-            "イヤホン申告: " + if (playing) "PLAYING+focus（タップでPAUSED）"
-            else "PAUSED（タップでPLAYING+focus）"
+    // ---------------------------------------------------------- settings actions
+    private fun openAccessibilitySettings() {
+        try {
+            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        } catch (e: Exception) { /* no settings app: ignore */ }
+    }
+
+    private fun openAppSettings() {
+        try {
+            startActivity(
+                Intent(
+                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:$packageName")
+                )
+            )
+        } catch (e: Exception) { /* ignore */ }
+    }
+
+    private fun requestBatteryOptExclusion() {
+        // Doze/app-standby exemption: without it the system may
+        // still defer our threads screen-off even as a
+        // foreground service on some builds.
+        val intent = Intent(
+            Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+            Uri.parse("package:$packageName")
+        )
+        try {
+            startActivity(intent)
+        } catch (e: Exception) {
+            try {
+                startActivity(
+                    Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                )
+            } catch (e2: Exception) { /* ignore */ }
+        }
     }
 
     private fun refreshAccessibilityState() {
@@ -704,22 +1496,37 @@ class MainActivity : Activity() {
                 if (enabled) "有効" else "無効（設定でONにしてください）"
     }
 
-    private fun refreshBatteryState() {
+    private fun refreshBatteryOptSummary() {
+        if (!::batteryOptView.isInitialized) return
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         val exempt = pm.isIgnoringBatteryOptimizations(packageName)
-        val sticky = registerReceiver(
-            null, android.content.IntentFilter(Intent.ACTION_BATTERY_CHANGED)
-        )
-        val level = sticky?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
-        val scale = sticky?.getIntExtra(BatteryManager.EXTRA_SCALE, -1) ?: -1
-        val pct = if (level >= 0 && scale > 0) level * 100 / scale else -1
-        batteryStateView.text =
-            "電池: ${if (pct >= 0) "$pct%" else "?"} / " +
-                if (exempt) "最適化除外済み" else "最適化未除外"
+        batteryOptView.text =
+            if (exempt) "除外済み" else "未除外（タップでリクエスト）"
     }
 
     companion object {
         private const val REQ_LOCATION = 1
         private const val REQ_ENABLE_BT = 2
+
+        // Avatar vs reply-bubble flexible-height share.
+        private const val AVATAR_WEIGHT = 55f
+
+        // Dark palette (0.13.0).
+        private val COLOR_BG = Color.rgb(0x10, 0x14, 0x18)
+        private val COLOR_SURFACE = Color.rgb(0x1E, 0x2A, 0x33)
+        private val COLOR_BUBBLE = Color.rgb(0x1E, 0x2A, 0x33)
+        private val COLOR_BUBBLE_MINE = Color.rgb(0x14, 0x4A, 0x44)
+        private val COLOR_TEXT = Color.rgb(0xEC, 0xEF, 0xF1)
+        private val COLOR_MUTED = Color.rgb(0x9A, 0xA5, 0xB1)
+        private val COLOR_ACCENT = Color.rgb(0x4D, 0xD0, 0xC4)
+        private val COLOR_RECORDING = Color.rgb(0xFF, 0x40, 0x40)
+        private val COLOR_WARN = Color.rgb(0xFF, 0xC1, 0x07)
+        private val COLOR_DIVIDER = Color.rgb(0x26, 0x30, 0x3A)
+
+        /** Survives Activity recreation within the process, so
+         *  a wake that recreates us still shows the waking
+         *  face. Set on screen-off, consumed on resume. */
+        @Volatile
+        private var screenWasOff = false
     }
 }

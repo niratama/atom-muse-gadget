@@ -13,19 +13,38 @@ import kotlin.math.sin
  *   waiting  -> goma_base.png   (memo posted, reply pending)
  *   speaking -> goma_base.png   (reply presented / TTS)
  *   dark     -> goma_dark.png   (Wi-Fi session down)
+ *   waking   -> goma_waking.png (0.13.0: just woke from sleep)
+ *   working  -> goma_working.png(0.13.0: Wi-Fi connecting)
  *
- * Priority: recording > speaking > waiting > idle/dark, so a new
- * PTT press during TTS immediately shows the recording face, and
- * the dark face only appears when nothing else is going on.
+ * Priority: recording > speaking > waiting > waking > working >
+ * idle/dark, so a new PTT press during TTS immediately shows the
+ * recording face, and the dark face only appears when nothing
+ * else is going on.
  */
 enum class AvatarState(val asset: String) {
     IDLE("goma_idle.png"),
     RECORDING("goma_waking.png"),
     WAITING("goma_base.png"),
     SPEAKING("goma_base.png"),
-    DARK("goma_dark.png");
+    DARK("goma_dark.png"),
+    WAKING("goma_waking.png"),
+    WORKING("goma_working.png");
 
     val label: String get() = name.lowercase()
+
+    /**
+     * State label under the avatar (0.13.0), hidden while idle:
+     * null means "show nothing".
+     */
+    val labelJa: String? get() = when (this) {
+        IDLE -> null
+        RECORDING -> "録音中"
+        WAITING -> "考え中"
+        SPEAKING -> "読み上げ中"
+        DARK -> "未接続"
+        WAKING -> "おはよう"
+        WORKING -> "接続中…"
+    }
 }
 
 /**
@@ -111,7 +130,8 @@ object AvatarMotion {
     fun bobDp(state: AvatarState, tMs: Long): Float = when (state) {
         AvatarState.IDLE ->
             IDLE_BOB_AMPLITUDE_DP * sine(tMs, IDLE_BOB_PERIOD_MS)
-        AvatarState.WAITING, AvatarState.SPEAKING ->
+        AvatarState.WAITING, AvatarState.SPEAKING,
+        AvatarState.WAKING, AvatarState.WORKING ->
             MILD_BOB_AMPLITUDE_DP * sine(tMs, MILD_BOB_PERIOD_MS)
         AvatarState.RECORDING, AvatarState.DARK -> 0f
     }
@@ -152,11 +172,15 @@ object AvatarResolver {
         wifiUp: Boolean,
         recording: Boolean,
         waiting: Boolean,
-        speaking: Boolean
+        speaking: Boolean,
+        waking: Boolean = false,
+        wifiConnecting: Boolean = false
     ): AvatarState = when {
         recording -> AvatarState.RECORDING
         speaking -> AvatarState.SPEAKING
         waiting -> AvatarState.WAITING
+        waking -> AvatarState.WAKING
+        wifiConnecting -> AvatarState.WORKING
         wifiUp -> AvatarState.IDLE
         else -> AvatarState.DARK
     }

@@ -60,21 +60,6 @@ fun main() {
         t.isPressed(HeadsetKeys.KEYCODE_VOLUME_UP))
     check("independent: hook not pressed", !t.isPressed(hook))
 
-    // Spike 2 claim helpers: focus-change naming + claim label.
-    check("focus: gain",
-        HeadsetClaim.focusChangeName(HeadsetClaim.FOCUS_GAIN) == "GAIN")
-    check("focus: loss",
-        HeadsetClaim.focusChangeName(HeadsetClaim.FOCUS_LOSS) == "LOSS")
-    check("focus: loss transient duck",
-        HeadsetClaim.focusChangeName(HeadsetClaim.FOCUS_LOSS_TRANSIENT_CAN_DUCK) ==
-            "LOSS_TRANSIENT_CAN_DUCK")
-    check("focus: unknown",
-        HeadsetClaim.focusChangeName(99) == "FOCUS_99")
-    check("claim: playing label",
-        HeadsetClaim.claimLabel(true) == "PLAYING+focus")
-    check("claim: paused label",
-        HeadsetClaim.claimLabel(false) == "PAUSED")
-
     // Spike 3: center-button interception scope. Volume keys
     // must NOT be intercepted (volume control keeps working).
     check("center: headset hook",

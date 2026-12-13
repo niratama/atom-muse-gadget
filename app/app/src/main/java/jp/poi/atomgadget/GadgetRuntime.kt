@@ -16,7 +16,6 @@ import android.bluetooth.le.AdvertisingSet
 import android.bluetooth.le.AdvertisingSetCallback
 import android.bluetooth.le.AdvertisingSetParameters
 import android.bluetooth.le.BluetoothLeAdvertiser
-import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
@@ -27,12 +26,9 @@ import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.AudioAttributes
-import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.MediaRecorder
 import android.media.AudioTrack
-import android.media.session.MediaSession
-import android.media.session.PlaybackState
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -235,7 +231,7 @@ class GadgetRuntime(private val appContext: Context) {
         private const val CHUNK_MAGIC = 0xFE
         private const val CHUNK_HEADER_BYTES = 3
         private const val MAX_NOTIFY_CHUNK = 160
-        const val VERSION = "0.12.3"
+        const val VERSION = "0.13.1"
         // Linux network.py CURRENT_CONNECTION_LABEL: the dummy
         // wifi_scan entry offered when already online.
         private const val WIFI_CURRENT_CONNECTION_LABEL = "Use current connection"
@@ -352,6 +348,8 @@ class GadgetRuntime(private val appContext: Context) {
         fun onRecordingLevel(active: Boolean, fraction: Float, elapsedMs: Long)
         /** Avatar display (0.12.0): state-driven face. */
         fun onAvatarState(state: AvatarState)
+        /** Headset plug state (0.13.0): top-left icon. */
+        fun onHeadsetPlugged(plugged: Boolean)
     }
 
     @Volatile var uiListener: UiListener? = null
@@ -384,6 +382,8 @@ class GadgetRuntime(private val appContext: Context) {
     @Volatile var avatarState: AvatarState = AvatarState.DARK
         private set
     @Volatile private var avatarWifiUp = false
+    /** 0.13.0: supervisor running but session not up yet. */
+    @Volatile private var avatarWifiConnecting = false
     @Volatile private var avatarRecording = false
     @Volatile private var avatarSpeaking = false
     private val avatarHandler = android.os.Handler(android.os.Looper.getMainLooper())
@@ -395,7 +395,8 @@ class GadgetRuntime(private val appContext: Context) {
             wifiUp = avatarWifiUp,
             recording = avatarRecording,
             waiting = memoTurnInFlight,
-            speaking = avatarSpeaking
+            speaking = avatarSpeaking,
+            wifiConnecting = avatarWifiConnecting
         )
         if (next != avatarState) {
             avatarState = next
@@ -639,10 +640,12 @@ class GadgetRuntime(private val appContext: Context) {
         // sleeping out its backoff, and is marked down at once
         // when the network goes away.
         registerNetworkCallback()
-        startHeadsetSpike()
+        startHeadset()
         log("app started; identity suffix=$suffix name=$deviceName node=$nodeId")
         log("device identity: device_id=$deviceId mac=$macAddress")
         log("device_info payload: ${buildDeviceInfo()}")
+        // 0.13.0: last reply survives restart via chat history.
+        lastReplyText = chatHistory().lastOrNull()?.reply ?: ""
         refreshTokenState()
         refreshMicState()
         refreshPttState()
@@ -666,6 +669,9 @@ class GadgetRuntime(private val appContext: Context) {
         // (handleProvision), as does the manual button.
         if (isSetUp() && isOnWifiNetwork()) {
             wifiSession.start("service start")
+            avatarWifiConnecting =
+                !wifiSession.isUp() && wifiSession.isRunning()
+            refreshAvatar()
         }
         // Warm Android's scan cache so a later wifi_scan can
         // answer with real SSIDs (0.10.1); throttling-safe, the
@@ -692,7 +698,7 @@ class GadgetRuntime(private val appContext: Context) {
         try { appContext.unregisterReceiver(pttReceiver) } catch (e: Exception) { /* ignore */ }
         try { appContext.unregisterReceiver(adapterStateReceiver) } catch (e: Exception) { /* ignore */ }
         unregisterNetworkCallback()
-        stopHeadsetSpike()
+        stopHeadset()
         stopAllAdvertising()
         advScheduler.shutdownNow()
         try { gattServer?.close() } catch (e: Exception) { /* ignore */ }
@@ -1306,13 +1312,11 @@ class GadgetRuntime(private val appContext: Context) {
     // PTT normal), so 0.11.2 makes it click-to-toggle instead:
     // a click (decided on UP, mic unmuted) starts the turn,
     // the next click ends+sends, with beeps for screen-off
-    // use. The MediaSession spike
-    // code below is kept (default PAUSED, toggle in detail view)
-    // as a documented dead route; the PTT gate ignores its
-    // events so it cannot double-fire. See 35-HEADSET-SPIKE.md
-    // and 36-HEADSET-PTT.md.
+    // use. The MediaSession claim route proved dead and was
+    // removed in 0.13.0; the PTT gate still ignores every
+    // non-accessibility source. See 35-HEADSET-SPIKE.md,
+    // 36-HEADSET-PTT.md and 38-UI-REDESIGN.md.
 
-    private var mediaSession: MediaSession? = null
     private val headsetTracker = HeadsetPressTracker()
     /** Serializes tracker + gate decision across event sources. */
     private val headsetKeyLock = Any()
@@ -1324,7 +1328,9 @@ class GadgetRuntime(private val appContext: Context) {
     // Reference-counted=false with isHeld guards, like the
     // connection lock; all transitions under headsetPlugLock.
     private val headsetPlugLock = Any()
-    @Volatile private var headsetPlugged = false
+    /** Read by the UI for the top-left headset icon (0.13.0). */
+    @Volatile var headsetPlugged = false
+        private set
     @Volatile private var headsetMicPresent = false
     private var headsetWakeLock: PowerManager.WakeLock? = null
 
@@ -1498,6 +1504,7 @@ class GadgetRuntime(private val appContext: Context) {
                 "イヤホン wake lock: " + (if (held) "保持中" else "なし") + "\n" +
                 "イヤホンボタン: クリックで録音開始／終了（トグル）"
         uiListener?.onHeadsetDetail(headsetDetailText)
+        uiListener?.onHeadsetPlugged(plugged)
         updateA11yPrompt(plugged, a11y)
     }
 
@@ -1553,30 +1560,8 @@ class GadgetRuntime(private val appContext: Context) {
         }
     }
 
-    /**
-     * Spike-2 claim: true = STATE_PLAYING + audio focus.
-     * Default back to PAUSED in spike 3 (0.10.4): the
-     * MediaSession route proved dead either way, so there is
-     * no reason to fight music apps for focus. Toggle remains.
-     */
-    @Volatile
-    var headsetPlayingClaim: Boolean = false
-        private set
-
-    private var audioFocusRequest: AudioFocusRequest? = null
-
-    private val audioFocusListener = AudioManager.OnAudioFocusChangeListener { change ->
-        // Log only. On LOSS we keep the session and do not
-        // re-request: another app (music, call) legitimately took
-        // focus, and fighting it would make the gadget hostile.
-        // Whether buttons still route to us after a LOSS is part
-        // of what the spike measures.
-        log("headset: audio focus ${HeadsetClaim.focusChangeName(change)}")
-    }
-
-    private fun startHeadsetSpike() {
-        // Production wiring first (0.11.0), independent of the
-        // dead-route MediaSession below: key listener, plug
+    private fun startHeadset() {
+        // Production wiring (0.11.0): key listener, plug
         // detection driving the headset wake lock (initial state
         // from the device list, then the sticky
         // ACTION_HEADSET_PLUG broadcast), and the accessibility
@@ -1601,137 +1586,15 @@ class GadgetRuntime(private val appContext: Context) {
         } catch (e: Exception) {
             log("headset: plug detection start failed: ${e.message}")
         }
-        try {
-            headsetPlayingClaim = appContext
-                .getSharedPreferences("headset_spike", Context.MODE_PRIVATE)
-                .getBoolean("playing_claim", false)
-            val session = MediaSession(appContext, "AtomGadgetHeadsetSpike")
-            session.setFlags(
-                MediaSession.FLAG_HANDLES_MEDIA_BUTTONS or
-                    MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS
-            )
-            session.setCallback(object : MediaSession.Callback() {
-                override fun onMediaButtonEvent(mediaButtonIntent: Intent): Boolean {
-                    @Suppress("DEPRECATION")
-                    val event = mediaButtonIntent
-                        .getParcelableExtra<KeyEvent>(Intent.EXTRA_KEY_EVENT)
-                    if (event != null) {
-                        onHeadsetKey(
-                            event.keyCode, event.action,
-                            event.repeatCount, event.eventTime, "session"
-                        )
-                    } else {
-                        log("headset: session event without KeyEvent")
-                    }
-                    return true
-                }
-            }, Handler(Looper.getMainLooper()))
-            session.setPlaybackToLocal(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                    .build()
-            )
-            val receiverIntent = Intent(Intent.ACTION_MEDIA_BUTTON).apply {
-                component = ComponentName(appContext, HeadsetButtonReceiver::class.java)
-            }
-            session.setMediaButtonReceiver(
-                PendingIntent.getBroadcast(
-                    appContext, 0, receiverIntent, PendingIntent.FLAG_UPDATE_CURRENT
-                )
-            )
-            session.isActive = true
-            mediaSession = session
-            applyHeadsetClaim("service start")
-            log(
-                "headset: MediaSession active " +
-                    "(${HeadsetClaim.claimLabel(headsetPlayingClaim)}, " +
-                    "handles media buttons)"
-            )
-        } catch (e: Exception) {
-            log("headset: MediaSession start failed: ${e.message}")
-        }
     }
 
-    /** UI toggle (detail view): switch claim without reinstalling. */
-    fun setHeadsetPlayingClaim(playing: Boolean) {
-        headsetPlayingClaim = playing
-        appContext.getSharedPreferences("headset_spike", Context.MODE_PRIVATE)
-            .edit().putBoolean("playing_claim", playing).apply()
-        applyHeadsetClaim("ui toggle")
-    }
-
-    private fun applyHeadsetClaim(reason: String) {
-        val session = mediaSession ?: return
-        val playing = headsetPlayingClaim
-        try {
-            session.setPlaybackState(
-                PlaybackState.Builder()
-                    .setState(
-                        if (playing) PlaybackState.STATE_PLAYING
-                        else PlaybackState.STATE_PAUSED,
-                        0L,
-                        if (playing) 1f else 0f
-                    )
-                    .setActions(
-                        PlaybackState.ACTION_PLAY or
-                            PlaybackState.ACTION_PAUSE or
-                            PlaybackState.ACTION_PLAY_PAUSE
-                    )
-                    .build()
-            )
-        } catch (e: Exception) {
-            log("headset: setPlaybackState failed: ${e.message}")
-        }
-        val am = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-        if (am == null) {
-            log("headset: no AudioManager; claim=${HeadsetClaim.claimLabel(playing)} ($reason)")
-            return
-        }
-        if (playing) {
-            val request = audioFocusRequest ?: AudioFocusRequest.Builder(
-                AudioManager.AUDIOFOCUS_GAIN
-            )
-                .setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                        .build()
-                )
-                .setOnAudioFocusChangeListener(
-                    audioFocusListener, Handler(Looper.getMainLooper())
-                )
-                .build()
-                .also { audioFocusRequest = it }
-            val result = am.requestAudioFocus(request)
-            log(
-                "headset: claim=PLAYING+focus ($reason), focus request " +
-                    if (result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) "GRANTED"
-                    else "result=$result"
-            )
-        } else {
-            audioFocusRequest?.let { am.abandonAudioFocusRequest(it) }
-            log("headset: claim=PAUSED ($reason), audio focus abandoned")
-        }
-    }
-
-    private fun stopHeadsetSpike() {
+    private fun stopHeadset() {
         cancelToggleAutoStop()
         HeadsetSpikeState.listener = null
         HeadsetSpikeState.onAccessibilityChanged = null
         try { appContext.unregisterReceiver(headsetPlugReceiver) }
         catch (e: Exception) { /* ignore */ }
         releaseHeadsetWakeLock("service stop")
-        try {
-            val am = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-            audioFocusRequest?.let { am?.abandonAudioFocusRequest(it) }
-        } catch (e: Exception) { /* ignore */ }
-        audioFocusRequest = null
-        try {
-            mediaSession?.isActive = false
-            mediaSession?.release()
-        } catch (e: Exception) { /* ignore */ }
-        mediaSession = null
     }
 
     private fun onHeadsetKey(
@@ -1741,9 +1604,9 @@ class GadgetRuntime(private val appContext: Context) {
         eventTimeMs: Long,
         source: String
     ) {
-        // Tracker + gate decision atomically: accessibility,
-        // session and receiver callbacks can land on different
-        // threads, and the gate reads pre-event press state.
+        // Tracker + gate decision atomically: callbacks can
+        // land on different threads, and the gate reads
+        // pre-event press state.
         // The two center keycodes are one logical button.
         val decision: HeadsetPttGate.Action
         val line: String
@@ -2129,7 +1992,7 @@ class GadgetRuntime(private val appContext: Context) {
     // this path land in wifi_* prefs keys only — BLE-provisioned
     // credentials are never overwritten here (reconciliation is W2).
 
-    private val wifiSession = WifiSession(
+    private val wifiSession: WifiSession = WifiSession(
         config = {
             val prefs = pairingPrefs()
             val access = prefs.getString("wifi_access_token", null)?.takeIf { it.isNotEmpty() }
@@ -2160,6 +2023,12 @@ class GadgetRuntime(private val appContext: Context) {
         },
         onState = { up, _ ->
             avatarWifiUp = up
+            // Supervisor alive but session down = connecting /
+            // reconnecting (working face, 0.13.0). When the
+            // supervisor gives up it flips isRunning() false
+            // before the final onState(false), so this settles
+            // back to dark instead of working forever.
+            avatarWifiConnecting = !up && wifiSession.isRunning()
             refreshAvatar()
             wifiStateText = if (up) {
                 "Wi-Fiセッション: 接続中（PTTはボイスメモ）"
@@ -2187,6 +2056,8 @@ class GadgetRuntime(private val appContext: Context) {
             return
         }
         wifiSession.start(reason)
+        avatarWifiConnecting = !wifiSession.isUp() && wifiSession.isRunning()
+        refreshAvatar()
     }
 
     // ------------------------------------------------- recording meter (0.11.1)
@@ -2398,13 +2269,63 @@ class GadgetRuntime(private val appContext: Context) {
         if (!posted) releaseWakeLockIfIdle()
     }
 
+    // ------------------------------------------------- chat history + TTS toggle (0.13.0)
+    //
+    // History: last 16 replies with timestamps, persisted in
+    // the "ui" prefs so it survives restart. The reply path
+    // exposes no user transcript (WifiSession.onReply carries
+    // reply text only), so turns are reply-only for now.
+    // Recorded here, not in the Activity, so replies that
+    // arrive screen-off are kept too.
+    private val historyLock = Any()
+
+    private fun uiPrefs() =
+        appContext.getSharedPreferences("ui", Context.MODE_PRIVATE)
+
+    /** Persisted chat history, oldest first. */
+    fun chatHistory(): List<ChatTurn> = synchronized(historyLock) {
+        ChatHistory.decode(uiPrefs().getString("chat_history", null))
+    }
+
+    private fun recordHistory(text: String) {
+        synchronized(historyLock) {
+            val turns = ChatHistory.append(
+                ChatHistory.decode(uiPrefs().getString("chat_history", null)),
+                ChatTurn(System.currentTimeMillis(), text)
+            )
+            uiPrefs().edit()
+                .putString("chat_history", ChatHistory.encode(turns))
+                .apply()
+        }
+    }
+
+    /** TTS on/off (0.13.0), persisted; default on. */
+    fun isTtsEnabled(): Boolean =
+        uiPrefs().getBoolean("tts_enabled", true)
+
+    fun setTtsEnabled(enabled: Boolean) {
+        uiPrefs().edit().putBoolean("tts_enabled", enabled).apply()
+        log("memo: TTS ${if (enabled) "enabled" else "disabled"} (ui toggle)")
+        if (!enabled) {
+            // Stop any speech in flight and drop the speaking
+            // face; the reply text stays on screen.
+            try { tts?.stop() } catch (e: Exception) { /* ignore */ }
+            avatarSpeakingReset?.let { avatarHandler.removeCallbacks(it) }
+            avatarSpeaking = false
+            refreshAvatar()
+        }
+    }
+
     /** Reply presentation: bounded screen text + Android TTS. */
     private fun presentReply(text: String) {
         lastReplyText = text
+        recordHistory(text)
         uiListener?.onReply(text)
         updateStatus("返信受信")
         wakeScreenBriefly()
-        avatarSpeakingFor(text.length)
+        if (isTtsEnabled()) {
+            avatarSpeakingFor(text.length)
+        }
         speakReply(text)
         // Wake lock release is owned by WifiSession.onTurnEnded
         // (fires right after this on the turn path, re-checked
@@ -2427,6 +2348,10 @@ class GadgetRuntime(private val appContext: Context) {
     }
 
     private fun speakReply(text: String) {
+        if (!isTtsEnabled()) {
+            log("memo: TTS off; reply shown only (len=${text.length})")
+            return
+        }
         val spoken = text.take(500)
         val engine = tts
         if (engine != null && ttsReady) {
@@ -2456,6 +2381,10 @@ class GadgetRuntime(private val appContext: Context) {
             }
             val lang = created.setLanguage(Locale.JAPANESE)
             ttsReady = true
+            if (!isTtsEnabled()) {
+                log("memo: TTS turned off during init; not speaking")
+                return@TextToSpeech
+            }
             log(
                 "memo: TTS ready (engine=${created.defaultEngine}, " +
                     "ja setLanguage=$lang)"
@@ -2476,6 +2405,7 @@ class GadgetRuntime(private val appContext: Context) {
     private fun stopWifiSessionAfterForget() {
         wifiSession.stop()
         avatarWifiUp = false
+        avatarWifiConnecting = false
         refreshAvatar()
         wifiStateText = "Wi-Fiセッション: 未開始"
         uiListener?.onWifiState(wifiStateText)

@@ -30,7 +30,7 @@
         android:allowBackup="false"
         android:label="Atom Gadget"
         android:supportsRtl="true"
-        android:theme="@android:style/Theme.Material.Light.NoActionBar">
+        android:theme="@android:style/Theme.Material.NoActionBar">
 
         <activity
             android:name=".MainActivity"
@@ -45,18 +45,6 @@
         <service
             android:name=".GadgetService"
             android:exported="false" />
-
-        <!-- Headset spike (0.10.2): media-button broadcast target for
-             MediaSession.setMediaButtonReceiver. Must be exported for
-             the system to deliver ACTION_MEDIA_BUTTON (exempt from
-             the implicit-broadcast ban). Observation only. -->
-        <receiver
-            android:name=".HeadsetButtonReceiver"
-            android:exported="true">
-            <intent-filter>
-                <action android:name="android.intent.action.MEDIA_BUTTON" />
-            </intent-filter>
-        </receiver>
 
         <!-- Headset spike 3 (0.10.4): AccessibilityService key
              filter for the wired headset center button. The
