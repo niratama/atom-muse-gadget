@@ -607,6 +607,148 @@ private fun historyFetchTests() {
         stamped.size == 1 && stamped[0].timestampMs == 123456789L)
 }
 
+private fun speakAllTests() {
+    // Speak-all on (0.13.6): every out-of-turn assistant message
+    // presents once; marker stripped; user rows never present.
+    var all = true
+    val t = ChatTurnTracker(speakAll = { all })
+    check("speak-all unmarked presented", t.feed(event(
+        "message.assistant",
+        mapOf("message_id" to "s1", "display_text" to "push完了しました"),
+        seq = 1
+    )) == "push完了しました")
+    check("speak-all dedup by id", t.feed(event(
+        "delta.message_done",
+        mapOf("message_id" to "s1", "display_text" to "push完了しました"),
+        seq = 2
+    )) == null)
+    check("speak-all marker stripped", t.feed(event(
+        "message.assistant",
+        mapOf("message_id" to "s2", "display_text" to "[to_atom] 起きて"),
+        seq = 3
+    )) == "起きて")
+    check("speak-all user row ignored", t.feed(event(
+        "message.user",
+        mapOf("message_id" to "s3", "role" to "user",
+            "display_text" to "質問"),
+        seq = 4
+    )) == null)
+    // Not-ready row skipped without burning the id.
+    check("speak-all not-ready skipped", t.feed(event(
+        "message.assistant",
+        mapOf("message_id" to "s4", "display_text" to "下書き",
+            "display_text_ready" to false),
+        seq = 5
+    )) == null)
+    check("speak-all ready row presents", t.feed(event(
+        "message.assistant",
+        mapOf("message_id" to "s4", "display_text" to "完成"),
+        seq = 6
+    )) == "完成")
+    // Toggling off live: back to [to_atom]-only.
+    all = false
+    check("speak-all off unmarked ignored", t.feed(event(
+        "message.assistant",
+        mapOf("message_id" to "s5", "display_text" to "通常返信"),
+        seq = 7
+    )) == null)
+    check("speak-all off marked still presents", t.feed(event(
+        "message.assistant",
+        mapOf("message_id" to "s6", "display_text" to "[to_atom] 印付き"),
+        seq = 8
+    )) == "印付き")
+    // Only a leading marker is stripped; one mentioned in the
+    // body is content and stays (device photo 2026-12-14).
+    check("body marker kept, leading stripped", t.feed(event(
+        "message.assistant",
+        mapOf("message_id" to "s7",
+            "display_text" to "[to_atom] 本文中の [to_atom] は残る"),
+        seq = 9
+    )) == "本文中の [to_atom] は残る")
+    all = true
+    check("speak-all body marker kept", t.feed(event(
+        "message.assistant",
+        mapOf("message_id" to "s8",
+            "display_text" to "[to_atom] の説明です"),
+        seq = 10
+    )) == "の説明です")
+    check("speak-all mid-body marker untouched", t.feed(event(
+        "message.assistant",
+        mapOf("message_id" to "s9",
+            "display_text" to "印は [to_atom] です"),
+        seq = 11
+    )) == "印は [to_atom] です")
+
+    // Own-turn reply already presented/spoken is not repeated
+    // when its row lands after the turn ended.
+    all = true
+    var now = 2_000_000L
+    val t2 = ChatTurnTracker(speakAll = { true }) { now }
+    t2.beginTurn()
+    check("own-turn ack", t2.acknowledge(mapOf<String, Any?>(
+        "result" to mapOf("message_id" to "u1", "session_id" to "chat-1")
+    )))
+    t2.feed(event("message.user", mapOf("message_id" to "u1"), seq = 1))
+    t2.feed(event(
+        "delta.message_done",
+        mapOf("message_id" to "r1", "parent_message_id" to "u1",
+            "display_text" to "自分の返信"),
+        seq = 2
+    ))
+    now += 3_000
+    check("own-turn reply ready", t2.replyText() == "自分の返信")
+    t2.endTurn()
+    check("own-turn duplicate not re-presented", t2.feed(event(
+        "message.assistant",
+        mapOf("message_id" to "r1", "display_text" to "自分の返信"),
+        seq = 3
+    )) == null)
+    check("later out-of-turn still presents", t2.feed(event(
+        "message.assistant",
+        mapOf("message_id" to "r2", "display_text" to "次の返信"),
+        seq = 4
+    )) == "次の返信")
+}
+
+private fun spokenTextTests() {
+    val token = "[[hatch_widget:widget-02f04574-749a-472c-8cf4-2787c7e18b23]]"
+    check("display strips widget token",
+        SpokenText.displayText("選んでください。\n\n$token") ==
+            "選んでください。")
+    check("display widget-only empty",
+        SpokenText.displayText(token) == "")
+    check("display keeps markdown",
+        SpokenText.displayText("**太字** $token") == "**太字**")
+    check("spoken strips widget token",
+        SpokenText.format("完了。$token") == "完了。")
+    check("spoken sandbox link keeps label",
+        SpokenText.format(
+            "[記録](sandbox://workspace/atom-gadget/38-UI-REDESIGN.md)を見て"
+        ) == "記録を見て")
+    check("spoken bare sandbox url dropped",
+        SpokenText.format("ファイル sandbox://workspace/a/b.md です") ==
+            "ファイル です")
+    check("spoken bare url dropped",
+        SpokenText.format("詳細 https://example.com/x?y=1 です") ==
+            "詳細 です")
+    check("spoken markdown link keeps label",
+        SpokenText.format("[公式](https://example.com) を参照") ==
+            "公式 を参照")
+    check("spoken markdown stripped",
+        SpokenText.format(
+            "# 見出し\n- **太字**と`コード`\n> 引用\n1. 番号"
+        ) == "見出し\n太字とコード\n引用\n番号")
+    check("spoken code fence dropped",
+        SpokenText.format("前\n```kotlin\nval x = 1\n```\n後") ==
+            "前\nval x = 1\n後")
+    val long = "あ".repeat(600)
+    val capped = SpokenText.format(long)
+    check("spoken capped 500 + tail",
+        capped == "あ".repeat(500) + "。以下省略")
+    check("spoken under cap untouched",
+        SpokenText.format("短い返信。") == "短い返信。")
+}
+
 fun main() {
     wavTests()
     levelTests()
@@ -614,6 +756,8 @@ fun main() {
     stripControlsTests()
     payloadTests()
     trackerTests()
+    speakAllTests()
+    spokenTextTests()
     userUtteranceTests()
     historyFetchTests()
     println("checks=$checks failures=$failures")

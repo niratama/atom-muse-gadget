@@ -43,8 +43,8 @@ class WifiSession(
     private val storeWifiTokens: (access: String, refresh: String) -> Unit,
     private val onState: (up: Boolean, detail: String) -> Unit,
     // (reply text, own-turn user utterance or null) — the
-    // utterance pairs into chat history (0.13.2); [to_atom]
-    // out-of-turn replies pass null.
+    // utterance pairs into chat history (0.13.2); out-of-turn
+    // replies ([to_atom], or all when speak-all is on) pass null.
     private val onReply: (String, String?) -> Unit,
     // 0.10.1 (review #2): fired exactly once per posted voice
     // turn, on every ending (reply presented, empty, ack
@@ -57,6 +57,9 @@ class WifiSession(
     // without rebuilding the session; reconnectSubscribe()
     // re-targets the live subscription.
     private val chatSessionId: () -> String = { "" },
+    // Speak-all-replies setting (0.13.6): read per out-of-turn
+    // event by the tracker, so toggling applies live.
+    private val speakAllReplies: () -> Boolean = { false },
     private val log: (String) -> Unit
 ) {
     data class Config(
@@ -96,7 +99,7 @@ class WifiSession(
     private val sendLock = Any()
     private val wakeLock = Object()
     private val handlers = ConcurrentHashMap<Long, (NoiseEnvelope.Frame) -> Unit>()
-    private val tracker = ChatTurnTracker()
+    private val tracker = ChatTurnTracker(speakAll = speakAllReplies)
     private val trackerLock = Any()
     @Volatile private var turnPresented = true
     /** Guarded by trackerLock: onTurnEnded still owed for this turn. */
@@ -673,7 +676,10 @@ class WifiSession(
                 )
             }
             if (marked != null) {
-                log("wifi-session: [to_atom] reply presented (len=${marked.length})")
+                log(
+                    "wifi-session: out-of-turn reply presented " +
+                        "(len=${marked.length}, decision=$decision)"
+                )
                 onReply(marked, null)
             }
         }

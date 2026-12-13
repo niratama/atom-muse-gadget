@@ -110,6 +110,7 @@ class MainActivity : Activity() {
     private lateinit var replySizeView: TextView
     private lateinit var sideChatView: TextView
     private lateinit var ttsStateView: TextView
+    private lateinit var speakAllStateView: TextView
     private lateinit var tokenInput: EditText
 
     private val avatarBitmaps = mutableMapOf<String, Bitmap?>()
@@ -434,6 +435,26 @@ class MainActivity : Activity() {
         if (::ttsStateView.isInitialized) {
             ttsStateView.text = if (on) "ON" else "OFF"
         }
+        if (::speakAllStateView.isInitialized) {
+            speakAllStateView.text =
+                if (speakAllEnabled()) "ON" else "OFF"
+        }
+    }
+
+    /** Speak-all-replies (0.13.6), default off. */
+    private fun speakAllEnabled(): Boolean =
+        runtime?.isSpeakAllRepliesEnabled()
+            ?: uiPrefs().getBoolean("speak_all_replies", false)
+
+    private fun setSpeakAllEnabled(enabled: Boolean) {
+        val rt = runtime
+        if (rt != null) {
+            rt.setSpeakAllRepliesEnabled(enabled)
+        } else {
+            uiPrefs().edit()
+                .putBoolean("speak_all_replies", enabled).apply()
+        }
+        refreshTtsUi()
     }
 
     // ---------------------------------------------------------- avatar
@@ -1489,6 +1510,9 @@ class MainActivity : Activity() {
         }
         ttsStateView = settingRow(list, "読み上げ（TTS）", "ON") {
             setTtsEnabled(!ttsEnabled())
+        }
+        speakAllStateView = settingRow(list, "全返信を読み上げ", "OFF") {
+            setSpeakAllEnabled(!speakAllEnabled())
         }
 
         list.addView(sectionHeader("デバッグ"))

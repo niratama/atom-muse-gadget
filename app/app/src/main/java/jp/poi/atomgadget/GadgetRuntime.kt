@@ -231,7 +231,7 @@ class GadgetRuntime(private val appContext: Context) {
         private const val CHUNK_MAGIC = 0xFE
         private const val CHUNK_HEADER_BYTES = 3
         private const val MAX_NOTIFY_CHUNK = 160
-        const val VERSION = "0.13.5"
+        const val VERSION = "0.13.6"
         // Linux network.py CURRENT_CONNECTION_LABEL: the dummy
         // wifi_scan entry offered when already online.
         private const val WIFI_CURRENT_CONNECTION_LABEL = "Use current connection"
@@ -2050,6 +2050,7 @@ class GadgetRuntime(private val appContext: Context) {
             scheduleWakeLockRelease()
         },
         chatSessionId = { sideChatId() },
+        speakAllReplies = { isSpeakAllRepliesEnabled() },
         log = { msg -> log(msg) }
     )
 
@@ -2406,17 +2407,42 @@ class GadgetRuntime(private val appContext: Context) {
         }
     }
 
+    /**
+     * Speak-all-replies (0.13.6), persisted; default off. When
+     * on, out-of-turn assistant messages in the subscribed chat
+     * are presented and spoken too, not only [to_atom]-marked
+     * ones. Read live by WifiSession's tracker.
+     */
+    fun isSpeakAllRepliesEnabled(): Boolean =
+        uiPrefs().getBoolean("speak_all_replies", false)
+
+    fun setSpeakAllRepliesEnabled(enabled: Boolean) {
+        uiPrefs().edit().putBoolean("speak_all_replies", enabled).apply()
+        log(
+            "chat: speak-all-replies " +
+                if (enabled) "enabled" else "disabled"
+        )
+    }
+
     /** Reply presentation: bounded screen text + Android TTS. */
     private fun presentReply(text: String, userText: String? = null) {
-        lastReplyText = text
-        recordHistory(text, userText)
-        uiListener?.onReply(text)
+        // Embed tokens ([[hatch_widget:...]]) are chat-UI
+        // machinery: never shown or spoken (0.13.6). A reply
+        // that was only a token presents nothing.
+        val display = SpokenText.displayText(text)
+        if (display.isEmpty()) {
+            log("memo: reply was embed-token only; not presented")
+            return
+        }
+        lastReplyText = display
+        recordHistory(display, userText)
+        uiListener?.onReply(display)
         updateStatus("返信受信")
         wakeScreenBriefly()
         if (isTtsEnabled()) {
-            avatarSpeakingFor(text.length)
+            avatarSpeakingFor(SpokenText.format(display).length)
         }
-        speakReply(text)
+        speakReply(display)
         // Wake lock release is owned by WifiSession.onTurnEnded
         // (fires right after this on the turn path, re-checked
         // against live connection/capture/turn state). Scheduling
@@ -2442,7 +2468,13 @@ class GadgetRuntime(private val appContext: Context) {
             log("memo: TTS off; reply shown only (len=${text.length})")
             return
         }
-        val spoken = text.take(500)
+        // Plain-speech shaping (0.13.6): Markdown/URLs dropped,
+        // capped at 500 chars + "以下省略". Display keeps full.
+        val spoken = SpokenText.format(text)
+        if (spoken.isEmpty()) {
+            log("memo: nothing speakable after shaping (len=${text.length})")
+            return
+        }
         val engine = tts
         if (engine != null && ttsReady) {
             val r = engine.speak(spoken, TextToSpeech.QUEUE_FLUSH, null, "atom-reply")

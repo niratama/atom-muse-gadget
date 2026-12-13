@@ -34,7 +34,9 @@ import java.util.Base64
  *    reference wait.
  * Outside a turn, nothing is presented unless the text carries the
  * [to_atom] marker (the StopWatch fork's [to_stopwatch] rule,
- * 24-REF-MUSESTOPWATCH.md).
+ * 24-REF-MUSESTOPWATCH.md) — or the speak-all-replies setting
+ * (0.13.6) is on, in which case every assistant message in the
+ * subscribed chat is presented.
  */
 object VoiceMemo {
     /** link_client.py MAX_VOICE_BYTES. */
@@ -344,12 +346,67 @@ object ChatHistoryFetch {
 }
 
 /**
+ * Reply text shaping for display and TTS (0.13.6). Replies can
+ * carry chat-UI machinery that means nothing on the gadget:
+ * [[hatch_widget:...]] embed tokens (stripped for the bubble
+ * too), sandbox:// file links, bare URLs and Markdown syntax
+ * (stripped for speech; link labels are kept). Speech is capped
+ * at [MAX_SPOKEN_CHARS] with an "以下省略" tail; the bubble
+ * keeps the full text. Pure JVM, covered by test-voice.sh.
+ */
+object SpokenText {
+    const val MAX_SPOKEN_CHARS = 500
+
+    private val widgetToken = Regex("""\[\[hatch_widget:[^\]]*\]\]""")
+    private val mdImage = Regex("""!\[([^\]]*)\]\([^)]*\)""")
+    private val mdLink = Regex("""\[([^\]]*)\]\([^)]*\)""")
+    private val bareUrl = Regex("""(?:https?|sandbox)://\S+""")
+    private val codeFence = Regex("""(?m)^```[^\n]*$""")
+    private val heading = Regex("""(?m)^#{1,6}\s+""")
+    private val blockquote = Regex("""(?m)^>\s?""")
+    private val listMarker = Regex("""(?m)^\s*(?:[-*+]|\d+[.)])\s+""")
+    private val tableRule = Regex("""(?m)^\|?[\s:|-]+\|?$""")
+    private val emphasis = Regex("""(\*\*|__|\*|_|~~|`+)""")
+
+    /** Bubble text: embed tokens removed, the rest untouched. */
+    fun displayText(text: String): String =
+        stripControls(widgetToken.replace(text, "")).trim()
+
+    /** TTS text: plain sentences, URLs dropped, length capped. */
+    fun format(text: String): String {
+        var s = displayText(text)
+        s = mdImage.replace(s) { it.groupValues[1] }
+        s = mdLink.replace(s) { it.groupValues[1] }
+        s = bareUrl.replace(s, "")
+        s = codeFence.replace(s, "")
+        s = heading.replace(s, "")
+        s = blockquote.replace(s, "")
+        s = listMarker.replace(s, "")
+        s = tableRule.replace(s, "")
+        s = s.replace("|", " ")
+        s = emphasis.replace(s, "")
+        s = s.lines().map { it.trim() }
+            .filter { it.isNotEmpty() }.joinToString("\n")
+            .replace(Regex("""[ \t]{2,}"""), " ")
+        return if (s.length > MAX_SPOKEN_CHARS) {
+            s.take(MAX_SPOKEN_CHARS).trimEnd() + "。以下省略"
+        } else {
+            s
+        }
+    }
+}
+
+/**
  * One PTT turn's reply tracking. Feed every /chat/subscribe event;
  * call [acknowledge] with the /chat/stream response once it lands.
  * [complete] + [replyText] decide presentation. Thread-confined by
- * the caller (WifiSession synchronizes).
+ * the caller (WifiSession synchronizes). [speakAll] (0.13.6) is
+ * read per out-of-turn event so the setting applies live.
  */
-class ChatTurnTracker(private val nowMs: () -> Long = { System.currentTimeMillis() }) {
+class ChatTurnTracker(
+    private val speakAll: () -> Boolean = { false },
+    private val nowMs: () -> Long = { System.currentTimeMillis() }
+) {
 
     private class Reply(var text: String = "", var done: Boolean = false)
 
@@ -372,8 +429,14 @@ class ChatTurnTracker(private val nowMs: () -> Long = { System.currentTimeMillis
     var lastDecision: String = "none"
         private set
 
-    /** Message ids presented via the [to_atom] rule, for dedup. */
-    private val presentedMarked = LinkedHashSet<String>()
+    /**
+     * Message ids already presented out of turn ([to_atom] or
+     * speak-all) or as an own-turn reply, for dedup: the same
+     * message can arrive as both delta.message_done and a
+     * message.assistant row, and an own-turn reply's row can
+     * land after the turn ended.
+     */
+    private val presentedIds = LinkedHashSet<String>()
 
     val isActive: Boolean get() = active
 
@@ -409,8 +472,23 @@ class ChatTurnTracker(private val nowMs: () -> Long = { System.currentTimeMillis
     }
 
     fun endTurn() {
+        // Replies that were done with text went into replyText()
+        // and were presented/spoken by the caller; remember their
+        // ids so a late duplicate row is not presented again
+        // out of turn (0.13.6). An unfinished/empty reply is not
+        // marked: its late final row may still present.
+        for ((id, reply) in replies) {
+            if (reply.done && reply.text.isNotBlank()) markPresented(id)
+        }
         active = false
         held.clear()
+    }
+
+    private fun markPresented(messageId: String) {
+        presentedIds.add(messageId)
+        while (presentedIds.size > MAX_IGNORED) {
+            presentedIds.remove(presentedIds.first())
+        }
     }
 
     /**
@@ -440,8 +518,9 @@ class ChatTurnTracker(private val nowMs: () -> Long = { System.currentTimeMillis
 
     /**
      * Feed one subscribe event. Returns text to present immediately
-     * only for the out-of-turn [to_atom] rule; in-turn replies are
-     * presented by the caller once [complete] holds.
+     * only out of turn ([to_atom] rule, or every reply when
+     * speak-all is on); in-turn replies are presented by the
+     * caller once [complete] holds.
      */
     fun feed(event: Map<String, Any?>): String? {
         if (event["type"] != "event") {
@@ -468,9 +547,14 @@ class ChatTurnTracker(private val nowMs: () -> Long = { System.currentTimeMillis
             }
         }
         if (!active) {
-            val marked = markedText(event)
-            lastDecision = if (marked != null) "idle:marked" else "idle:ignored"
-            return marked
+            val all = speakAll()
+            val text = outOfTurnText(event, all)
+            lastDecision = when {
+                text == null -> "idle:ignored"
+                all -> "idle:speak-all"
+                else -> "idle:marked"
+            }
+            return text
         }
         if (!acknowledged) {
             if (held.size < MAX_HELD_EVENTS) held.add(event)
@@ -704,29 +788,39 @@ class ChatTurnTracker(private val nowMs: () -> Long = { System.currentTimeMillis
             .joinToString("\n\n")
 
     /**
-     * Out-of-turn presentation: only [to_atom]-marked assistant text
-     * (StopWatch rule). Returns the text with the marker removed,
-     * once per message id.
+     * Out-of-turn presentation: [to_atom]-marked assistant text
+     * (StopWatch rule), or every assistant message when
+     * speak-all is on (0.13.6). Returns the text with the marker
+     * removed, once per message id. A row whose display text is
+     * not ready yet is skipped without marking the id, so the
+     * finished row still presents.
      */
-    private fun markedText(event: Map<String, Any?>): String? {
+    private fun outOfTurnText(
+        event: Map<String, Any?>, speakAll: Boolean
+    ): String? {
         val name = event["event"] as? String ?: return null
         if (name != "message.assistant" && name != "delta.message_done") return null
         @Suppress("UNCHECKED_CAST")
         val payload = event["payload"] as? Map<String, Any?> ?: return null
         if (payload["role"] == "user") return null
+        if (payload["display_text_ready"] == false) return null
         val messageId = (payload["message_id"] as? String)
             ?: (event["message_id"] as? String)
             ?: (payload["id"] as? String)
             ?: return null
-        if (messageId in presentedMarked) return null
+        if (messageId in presentedIds) return null
         val text = completedText(payload, messageId) ?: return null
-        if (!text.contains(TO_ATOM_MARKER)) return null
-        presentedMarked.add(messageId)
-        while (presentedMarked.size > MAX_IGNORED) {
-            presentedMarked.remove(presentedMarked.first())
+        if (!speakAll && !text.contains(TO_ATOM_MARKER)) return null
+        // Strip only a leading marker: a [to_atom] mentioned in
+        // the body is content, not the marker (device photo
+        // 2026-12-14: body text went missing).
+        var body = stripControls(text).trim()
+        if (body.startsWith(TO_ATOM_MARKER)) {
+            body = body.removePrefix(TO_ATOM_MARKER).trim()
         }
-        return stripControls(text.replace(TO_ATOM_MARKER, "")).trim()
-            .takeIf { it.isNotEmpty() }
+        val presented = body.takeIf { it.isNotEmpty() } ?: return null
+        markPresented(messageId)
+        return presented
     }
 
     companion object {
