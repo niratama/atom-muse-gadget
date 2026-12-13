@@ -96,7 +96,7 @@ class GadgetService : Service() {
     }
 
     companion object {
-        private const val CHANNEL_ID = "gadget"
+        internal const val CHANNEL_ID = "gadget"
         private const val NOTIFICATION_ID = 1
     }
 }

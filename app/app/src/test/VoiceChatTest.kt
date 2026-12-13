@@ -392,8 +392,43 @@ private fun pendingRequestTests() {
     check("pending: normal response", ok.status == 200 && ok.bodyText() == "ok" && !ok.overflow)
 }
 
+private fun levelTests() {
+    val st = LevelStats()
+    check("level: empty summary",
+        st.peak == 0 && st.rms == 0 && st.silentPct == 0)
+    // Silent chunk (all zeros).
+    check("level: silent chunk peak",
+        st.add(ShortArray(160), 160) == 0)
+    check("level: silent counted", st.silentChunks == 1)
+    // Constant 10000: peak 10000, rms of both chunks combined.
+    val loud = ShortArray(160) { 10000 }
+    check("level: loud chunk peak", st.add(loud, 160) == 10000)
+    check("level: peak kept", st.peak == 10000)
+    check("level: rms", st.rms in 7000..7200)
+    check("level: silent pct", st.silentPct == 50)
+    // Clipping + negative peak.
+    val clip = shortArrayOf(32767, -32768, 100, -100)
+    check("level: clip chunk peak", st.add(clip, 4) == 32768)
+    check("level: clipped counted", st.clippedSamples == 2L)
+    check("level: summary shape",
+        st.summary().contains("peak=32768") &&
+            st.summary().contains("clipped=2"))
+    // Partial count respected.
+    val part = LevelStats()
+    part.add(shortArrayOf(5, 30000), 1)
+    check("level: partial count", part.peak == 5 && part.samples == 1L)
+    // Meter scale: -60 dBFS floor, full scale top, monotonic.
+    check("meter: zero", LevelStats.meterFraction(0) == 0f)
+    check("meter: full", LevelStats.meterFraction(32767) > 0.99f)
+    check("meter: quiet visible",
+        LevelStats.meterFraction(256) in 0.2f..0.35f)
+    check("meter: monotonic",
+        LevelStats.meterFraction(1000) < LevelStats.meterFraction(10000))
+}
+
 fun main() {
     wavTests()
+    levelTests()
     pendingRequestTests()
     stripControlsTests()
     payloadTests()

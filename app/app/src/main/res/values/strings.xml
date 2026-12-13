@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="accessibility_service_desc">有線イヤホンのセンターボタンの押下を検出します（Atom Gadget のイヤホンボタン実験）。画面内容は読み取りません。</string>
+</resources>

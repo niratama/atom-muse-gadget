@@ -19,6 +19,7 @@ import android.view.WindowManager
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 
@@ -38,7 +39,14 @@ class MainActivity : Activity() {
     private lateinit var batteryStateView: TextView
     private lateinit var wifiStateView: TextView
     private lateinit var pttStateView: TextView
+    private lateinit var headsetStateView: TextView
+    private lateinit var headsetClaimButton: Button
+    private lateinit var accessibilityStateView: TextView
+    private lateinit var a11yPromptView: TextView
+    private lateinit var a11yPromptButton: Button
     private lateinit var replyView: TextView
+    private lateinit var recordingView: TextView
+    private lateinit var levelBar: ProgressBar
     private lateinit var tokenInput: EditText
 
     private var runtime: GadgetRuntime? = null
@@ -58,6 +66,12 @@ class MainActivity : Activity() {
             micStateView.text = rt.micStateText
             wifiStateView.text = rt.wifiStateText
             pttStateView.text = rt.pttStateText
+            headsetStateView.text = rt.headsetStateText
+            if (rt.headsetDetailText.isNotEmpty()) {
+                accessibilityStateView.text = rt.headsetDetailText
+            }
+            setA11yPrompt(rt.headsetA11yPrompt)
+            updateHeadsetClaimButton()
             replyView.text = rt.lastReplyText
             setConfirmEnabled(rt.confirmEnabled)
         }
@@ -82,6 +96,24 @@ class MainActivity : Activity() {
         override fun onWifiState(text: String) = runOnUiThread { wifiStateView.text = text }
         override fun onReply(text: String) = runOnUiThread { replyView.text = text }
         override fun onPttState(text: String) = runOnUiThread { pttStateView.text = text }
+        override fun onHeadsetState(text: String) =
+            runOnUiThread { headsetStateView.text = text }
+        override fun onHeadsetDetail(text: String) =
+            runOnUiThread { accessibilityStateView.text = text }
+        override fun onHeadsetA11yPrompt(show: Boolean) =
+            runOnUiThread { setA11yPrompt(show) }
+        override fun onRecordingLevel(
+            active: Boolean, fraction: Float, elapsedMs: Long
+        ) = runOnUiThread {
+            val vis = if (active) View.VISIBLE else View.GONE
+            recordingView.visibility = vis
+            levelBar.visibility = vis
+            if (active) {
+                recordingView.text =
+                    "● 録音中 ${elapsedMs / 1000}.${(elapsedMs % 1000) / 100}s"
+                levelBar.progress = (fraction * 100).toInt()
+            }
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -118,6 +150,10 @@ class MainActivity : Activity() {
         refreshBatteryState()
         runtime?.refreshMicState()
         runtime?.refreshPttState()
+        // Re-check plug + accessibility (user may have just
+        // toggled either in Settings) and the wake lock.
+        runtime?.refreshHeadsetState()
+        refreshAccessibilityState()
     }
 
     override fun onDestroy() {
@@ -162,6 +198,14 @@ class MainActivity : Activity() {
         statusView.text = "service stopped"
     }
 
+    /** Accessibility-off prompt (0.11.4): main-screen notice. */
+    private fun setA11yPrompt(show: Boolean) {
+        if (!::a11yPromptView.isInitialized) return
+        val vis = if (show) View.VISIBLE else View.GONE
+        a11yPromptView.visibility = vis
+        a11yPromptButton.visibility = vis
+    }
+
     /** Confirm button only occupies the main view while armed. */
     private fun setConfirmEnabled(enabled: Boolean) {
         confirmButton.isEnabled = enabled
@@ -194,6 +238,43 @@ class MainActivity : Activity() {
         pttStateView = TextView(this).apply {
             textSize = 13f
             maxLines = 2
+        }
+        // Headset spike (0.10.2): last media-button event, one
+        // replace-style line under the PTT line.
+        headsetStateView = TextView(this).apply {
+            textSize = 13f
+            maxLines = 2
+            text = "イヤホンボタン: 未受信"
+        }
+        // Recording meter (0.11.1): visible only while
+        // recording, so the main view stays uncluttered.
+        recordingView = TextView(this).apply {
+            textSize = 15f
+            visibility = View.GONE
+        }
+        levelBar = ProgressBar(
+            this, null, android.R.attr.progressBarStyleHorizontal
+        ).apply {
+            max = 100
+            visibility = View.GONE
+        }
+        // Accessibility-off prompt (0.11.4): the setting turns
+        // OFF on app update; while a headset is plugged in and
+        // it is off, say so on the main screen, not just in
+        // the detail view.
+        a11yPromptView = TextView(this).apply {
+            text = "イヤホンボタンを使うにはユーザー補助をONに"
+            textSize = 15f
+            visibility = View.GONE
+        }
+        a11yPromptButton = Button(this).apply {
+            text = "ユーザー補助設定を開く"
+            visibility = View.GONE
+            setOnClickListener {
+                try {
+                    startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                } catch (e: Exception) { /* no settings app: ignore */ }
+            }
         }
         confirmButton = Button(this).apply {
             text = "ペアリングを承認（PTTの代替）"
@@ -251,6 +332,31 @@ class MainActivity : Activity() {
             text = "Wi-Fiセッション開始（Noise）"
             setOnClickListener { runtime?.startWifiSession("manual button") }
         })
+        // Headset spike 2 (0.10.3): A/B the MediaSession claim
+        // (PLAYING+audio focus vs PAUSED) without reinstalling.
+        headsetClaimButton = Button(this).apply {
+            setOnClickListener {
+                val rt = runtime ?: return@setOnClickListener
+                rt.setHeadsetPlayingClaim(!rt.headsetPlayingClaim)
+                updateHeadsetClaimButton()
+            }
+        }
+        updateHeadsetClaimButton()
+        detail.addView(headsetClaimButton)
+        // Headset spike 3 (0.10.4): AccessibilityService key
+        // capture. The user enables it manually in system
+        // settings; show state and link there.
+        accessibilityStateView = TextView(this).apply { textSize = 13f }
+        detail.addView(accessibilityStateView)
+        detail.addView(Button(this).apply {
+            text = "ユーザー補助設定を開く（イヤホンボタン）"
+            setOnClickListener {
+                try {
+                    startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                } catch (e: Exception) { /* no settings app: ignore */ }
+            }
+        })
+        refreshAccessibilityState()
         tokenInput = EditText(this).apply {
             hint = "SDK token (mgst_...)"
             textSize = 13f
@@ -284,6 +390,11 @@ class MainActivity : Activity() {
         main.addView(wifiStateView)
         main.addView(batteryStateView)
         main.addView(pttStateView)
+        main.addView(headsetStateView)
+        main.addView(a11yPromptView)
+        main.addView(a11yPromptButton)
+        main.addView(recordingView)
+        main.addView(levelBar)
         main.addView(confirmButton)
         main.addView(replyLabel)
         main.addView(
@@ -316,6 +427,36 @@ class MainActivity : Activity() {
         setContentView(root)
         statusView.text = "starting"
         refreshBatteryState()
+    }
+
+
+    private fun updateHeadsetClaimButton() {
+        val playing = runtime?.headsetPlayingClaim ?: false
+        headsetClaimButton.text =
+            "イヤホン申告: " + if (playing) "PLAYING+focus（タップでPAUSED）"
+            else "PAUSED（タップでPLAYING+focus）"
+    }
+
+    private fun refreshAccessibilityState() {
+        if (!::accessibilityStateView.isInitialized) return
+        // Runtime detail (plug / accessibility / wake lock)
+        // wins when available; local check covers pre-bind.
+        val detail = runtime?.headsetDetailText
+        if (!detail.isNullOrEmpty()) {
+            accessibilityStateView.text = detail
+            return
+        }
+        val enabled = AccessibilityState.isEnabled(
+            Settings.Secure.getString(
+                contentResolver,
+                Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+            ),
+            packageName,
+            ".HeadsetKeyService"
+        )
+        accessibilityStateView.text =
+            "イヤホンボタン（ユーザー補助）: " +
+                if (enabled) "有効" else "無効（設定でONにしてください）"
     }
 
     private fun refreshBatteryState() {

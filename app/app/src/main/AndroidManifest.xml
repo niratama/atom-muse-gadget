@@ -46,6 +46,38 @@
             android:name=".GadgetService"
             android:exported="false" />
 
+        <!-- Headset spike (0.10.2): media-button broadcast target for
+             MediaSession.setMediaButtonReceiver. Must be exported for
+             the system to deliver ACTION_MEDIA_BUTTON (exempt from
+             the implicit-broadcast ban). Observation only. -->
+        <receiver
+            android:name=".HeadsetButtonReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MEDIA_BUTTON" />
+            </intent-filter>
+        </receiver>
+
+        <!-- Headset spike 3 (0.10.4): AccessibilityService key
+             filter for the wired headset center button. The
+             MediaSession route delivered nothing on this device
+             (PAUSED and PLAYING+focus alike); onKeyEvent sees
+             raw events before the long-press = assist decision.
+             Center button only; volume keys pass through.
+             User enables it in Settings > Accessibility. -->
+        <service
+            android:name=".HeadsetKeyService"
+            android:exported="true"
+            android:label="Atom Gadget イヤホンボタン"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/accessibility_service_config" />
+        </service>
+
         <!-- W4: BOOT_COMPLETED is a protected system broadcast;
              exported=false still receives it and nothing else. -->
         <receiver

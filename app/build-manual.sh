@@ -37,16 +37,27 @@ mkdir -p "$BUILD/dex"
   "$APP_DIR/app/src/main/java/jp/poi/atomgadget/WebSocketClient.kt" \
   "$APP_DIR/app/src/main/java/jp/poi/atomgadget/WifiSession.kt" \
   "$APP_DIR/app/src/main/java/jp/poi/atomgadget/VoiceChat.kt" \
+  "$APP_DIR/app/src/main/java/jp/poi/atomgadget/AudioLevel.kt" \
+  "$APP_DIR/app/src/main/java/jp/poi/atomgadget/BeepTone.kt" \
   "$APP_DIR/app/src/main/java/jp/poi/atomgadget/Resilience.kt" \
   "$APP_DIR/app/src/main/java/jp/poi/atomgadget/BootReceiver.kt" \
+  "$APP_DIR/app/src/main/java/jp/poi/atomgadget/HeadsetSpike.kt" \
+  "$APP_DIR/app/src/main/java/jp/poi/atomgadget/HeadsetButtonReceiver.kt" \
+  "$APP_DIR/app/src/main/java/jp/poi/atomgadget/HeadsetKeyService.kt" \
   "$APP_DIR"/third_party/lc3-kotlin/src/com/musegadgets/lc3/*.kt
 
-# 2) aapt2 link (manifest + resources) -> base APK
+# 2) aapt2 compile resources (0.10.4: accessibility config +
+#    strings; before this the app had no res/ at all), then
+#    link (manifest + resources) -> base APK. No R class is
+#    generated or referenced: code never touches R.
+"$BT/aapt2" compile --dir "$APP_DIR/app/src/main/res" \
+  -o "$BUILD/res.zip"
 "$BT/aapt2" link -o "$BUILD/base.apk" \
   -I "$AJAR" \
   --manifest "$APP_DIR/app/src/main/AndroidManifest.xml" \
   --min-sdk-version 28 --target-sdk-version 28 \
-  --version-code 31 --version-name 0.10.1
+  --version-code 39 --version-name 0.11.4 \
+  "$BUILD/res.zip"
 
 # 3) dex
 "$BT/d8" --min-api 28 --lib "$AJAR" \

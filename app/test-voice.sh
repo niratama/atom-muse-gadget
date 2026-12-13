@@ -17,6 +17,7 @@ mkdir -p "$OUT"
   -d "$OUT/voice-test.jar" \
   "$SRC/Pairing.kt" \
   "$SRC/VoiceChat.kt" \
+  "$SRC/AudioLevel.kt" \
   "$SRC/X25519.kt" \
   "$SRC/NoiseXx.kt" \
   "$SRC/NoiseProto.kt" \

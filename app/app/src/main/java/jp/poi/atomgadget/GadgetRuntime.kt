@@ -16,25 +16,37 @@ import android.bluetooth.le.AdvertisingSet
 import android.bluetooth.le.AdvertisingSetCallback
 import android.bluetooth.le.AdvertisingSetParameters
 import android.bluetooth.le.BluetoothLeAdvertiser
+import android.app.PendingIntent
 import android.content.BroadcastReceiver
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioRecord
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.media.MediaRecorder
+import android.media.AudioTrack
+import android.media.session.MediaSession
+import android.media.session.PlaybackState
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.wifi.WifiManager
+import android.os.Handler
+import android.os.Looper
 import android.os.ParcelUuid
 import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.Settings
 import android.speech.tts.TextToSpeech
 import android.util.Log
+import android.view.KeyEvent
 import com.musegadgets.lc3.Lc3
 import com.musegadgets.lc3.Lc3Encoder
 import org.json.JSONArray
@@ -53,6 +65,7 @@ import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -222,7 +235,7 @@ class GadgetRuntime(private val appContext: Context) {
         private const val CHUNK_MAGIC = 0xFE
         private const val CHUNK_HEADER_BYTES = 3
         private const val MAX_NOTIFY_CHUNK = 160
-        const val VERSION = "0.10.1"
+        const val VERSION = "0.11.4"
         // Linux network.py CURRENT_CONNECTION_LABEL: the dummy
         // wifi_scan entry offered when already online.
         private const val WIFI_CURRENT_CONNECTION_LABEL = "Use current connection"
@@ -240,6 +253,8 @@ class GadgetRuntime(private val appContext: Context) {
             "error_pairing_unavailable", "error_pairing_decrypt"
         )
         private const val REQ_LOCATION = 1
+        // 0.11.4 accessibility-off prompt (service uses id 1).
+        private const val A11Y_PROMPT_NOTIFICATION_ID = 2
         private const val REQ_ENABLE_BT = 2
         // PTT voice capture (0.5.0): 16 kHz mono, LC3 10 ms frames.
         // Frame size is the shared LC3_FRAME_BYTES (20 B = 16 kb/s
@@ -329,6 +344,12 @@ class GadgetRuntime(private val appContext: Context) {
         fun onWifiState(text: String)
         fun onReply(text: String)
         fun onPttState(text: String)
+        fun onHeadsetState(text: String)
+        fun onHeadsetDetail(text: String)
+        /** Accessibility-off prompt (0.11.4): main-screen notice. */
+        fun onHeadsetA11yPrompt(show: Boolean)
+        /** Recording meter (0.11.1): active, 0..1 level, elapsed. */
+        fun onRecordingLevel(active: Boolean, fraction: Float, elapsedMs: Long)
     }
 
     @Volatile var uiListener: UiListener? = null
@@ -348,6 +369,15 @@ class GadgetRuntime(private val appContext: Context) {
         private set
     @Volatile var pttStateText: String = ""
         private set
+    @Volatile var headsetStateText: String = "イヤホンボタン: 未受信"
+        private set
+    /** Detail-view headset lines: plug / accessibility / wake lock. */
+    @Volatile var headsetDetailText: String = ""
+        private set
+    /** 0.11.4: plugged in but accessibility off -> prompt. */
+    @Volatile var headsetA11yPrompt: Boolean = false
+        private set
+    private val a11yPromptNotifier = AccessibilityPromptNotifier()
 
     fun logText(): String = synchronized(logLines) { logLines.joinToString("\n") }
     private val logLines = ArrayDeque<String>()
@@ -569,6 +599,7 @@ class GadgetRuntime(private val appContext: Context) {
         // sleeping out its backoff, and is marked down at once
         // when the network goes away.
         registerNetworkCallback()
+        startHeadsetSpike()
         log("app started; identity suffix=$suffix name=$deviceName node=$nodeId")
         log("device identity: device_id=$deviceId mac=$macAddress")
         log("device_info payload: ${buildDeviceInfo()}")
@@ -621,6 +652,7 @@ class GadgetRuntime(private val appContext: Context) {
         try { appContext.unregisterReceiver(pttReceiver) } catch (e: Exception) { /* ignore */ }
         try { appContext.unregisterReceiver(adapterStateReceiver) } catch (e: Exception) { /* ignore */ }
         unregisterNetworkCallback()
+        stopHeadsetSpike()
         stopAllAdvertising()
         advScheduler.shutdownNow()
         try { gattServer?.close() } catch (e: Exception) { /* ignore */ }
@@ -1055,39 +1087,110 @@ class GadgetRuntime(private val appContext: Context) {
                 "android.intent.action.PTT.down" -> {
                     log("PTT down broadcast received")
                     recordPttSeen()
-                    if (pairing.awaitingConfirmation) {
-                        worker.execute { doConfirm("PTT key") }
-                    } else if (isSetUp() && wifiSession.isUp() && hasMicPermission()) {
-                        // W3 routing: Wi-Fi session up -> voice memo;
-                        // otherwise the BLE LC3 path below, unchanged.
-                        worker.execute { startMemoCapture() }
-                    } else if (isSetUp()) {
-                        worker.execute {
-                            val conn = activeConn
-                            if (conn == null) {
-                                log("PTT down: no live connection; the press is not signalled")
-                            } else {
-                                conn.mg.pttDown()
-                            }
-                        }
-                    }
+                    onPttDown("PTT key")
                 }
                 "android.intent.action.PTT.up" -> {
                     log("PTT up broadcast received")
                     recordPttSeen()
-                    // Decide on the worker, serialized with the
-                    // PTT.down task (review #7): deciding here
-                    // raced a not-yet-started memo capture on a
-                    // short press, and the recording never stopped.
-                    worker.execute {
-                        if (memoCapture != null) {
-                            stopMemoCapture(send = true)
-                        } else if (!pairing.awaitingConfirmation && isSetUp()) {
-                            activeConn?.mg?.pttUp()
-                        }
-                    }
+                    onPttUp()
                 }
             }
+        }
+    }
+
+    // Turn ownership (0.11.2). The side PTT key is hold-to-talk;
+    // the headset center button is click-to-toggle because
+    // holding it mutes the headset mic (36-HEADSET-PTT.md).
+    // All three fields are touched only on the worker thread,
+    // serialized with turn start/stop (review #7 pattern).
+    private val headsetToggle = HeadsetToggleMachine()
+    /** Side-PTT hold turn in progress (down seen, up pending). */
+    private var pttTurnActive = false
+    /**
+     * A side-PTT press that ended a toggle recording must not
+     * also end a turn on its release: the matching PTT-up is
+     * swallowed once.
+     */
+    private var suppressNextPttUp = false
+
+    /**
+     * The side-PTT-down path. While a pairing prompt waits, a
+     * press confirms it. During a headset-toggle recording, a
+     * PTT press ends+sends that recording (and its release is
+     * swallowed, see [suppressNextPttUp]) — pressing the big
+     * red key is the instinctive "stop" and must not start a
+     * second turn over the toggle one. Otherwise it starts a
+     * hold-to-talk turn. recordPttSeen stays broadcast-only: a
+     * headset press must not mask a Unihertz PTT-setting
+     * rollback.
+     */
+    private fun onPttDown(confirmSource: String) {
+        if (pairing.awaitingConfirmation) {
+            worker.execute { doConfirm(confirmSource) }
+            return
+        }
+        worker.execute {
+            if (headsetToggle.recording) {
+                endToggleTurn("side PTT press", beep = true)
+                suppressNextPttUp = true
+            } else {
+                pttTurnActive = true
+                startTurn("PTT key")
+            }
+        }
+    }
+
+    /** The side-PTT-up path; see [onPttDown]. Worker-serialized. */
+    private fun onPttUp() {
+        worker.execute {
+            if (suppressNextPttUp) {
+                suppressNextPttUp = false
+                log("PTT up: swallowed (press ended a toggle recording)")
+                return@execute
+            }
+            val wasActive = pttTurnActive
+            pttTurnActive = false
+            // Only a down that started a turn ends one. An up
+            // whose down was a pairing confirm (or that arrives
+            // during a headset-toggle recording) must not stop
+            // a turn it does not own.
+            if (wasActive) endTurn()
+        }
+    }
+
+    /**
+     * Start one voice turn (worker thread): Wi-Fi voice memo
+     * when the session is up, otherwise the BLE LC3 turn.
+     * Returns whether a turn actually started, so the headset
+     * toggle can roll back on failure. Pairing confirmation
+     * is the callers' business, checked before this.
+     */
+    private fun startTurn(source: String): Boolean {
+        if (isSetUp() && wifiSession.isUp() && hasMicPermission()) {
+            // W3 routing: Wi-Fi session up -> voice memo;
+            // otherwise the BLE LC3 path below, unchanged.
+            startMemoCapture()
+            return memoCapture != null
+        }
+        if (isSetUp()) {
+            val conn = activeConn
+            if (conn == null) {
+                log("$source: no live connection; the press is not signalled")
+                return false
+            }
+            conn.mg.pttDown()
+            return true
+        }
+        log("$source: not set up; press ignored")
+        return false
+    }
+
+    /** End the running turn and send it (worker thread). */
+    private fun endTurn() {
+        if (memoCapture != null) {
+            stopMemoCapture(send = true)
+        } else if (isSetUp()) {
+            activeConn?.mg?.pttUp()
         }
     }
 
@@ -1139,6 +1242,640 @@ class GadgetRuntime(private val appContext: Context) {
             else -> "PTT: 未受信（起動後）"
         }
         uiListener?.onPttState(pttStateText)
+    }
+
+    // ------------------------------------------------- headset button (0.10.2-0.11.0)
+    //
+    // Can a wired headset button replace the side PTT key? That
+    // needs ACTION_DOWN/ACTION_UP to reach us. Spikes answered:
+    // MediaSession routing is dead on this device (0.10.2 PAUSED
+    // and 0.10.3 PLAYING+focus both received zero events; the
+    // foreground window got KEYCODE_HEADSETHOOK and long-press
+    // opened the system assist app-selection). The
+    // AccessibilityService key filter (0.10.4, HeadsetKeyService)
+    // captures clean DOWN/UP pairs screen-on and consumes them,
+    // blocking assist. Screen-off delivered nothing: CPU asleep,
+    // no wake lock held (5 presses, zero events).
+    //
+    // Production wiring (0.11.0): while a wired headset is
+    // plugged in AND the accessibility service is enabled, hold
+    // a dedicated PARTIAL_WAKE_LOCK so screen-off presses are
+    // delivered. 0.11.0 routed center-button DOWN/UP through
+    // the exact PTT path, but holding the button mutes the
+    // headset mic (measured 0.11.1: silentChunks=98% held, side
+    // PTT normal), so 0.11.2 makes it click-to-toggle instead:
+    // a click (decided on UP, mic unmuted) starts the turn,
+    // the next click ends+sends, with beeps for screen-off
+    // use. The MediaSession spike
+    // code below is kept (default PAUSED, toggle in detail view)
+    // as a documented dead route; the PTT gate ignores its
+    // events so it cannot double-fire. See 35-HEADSET-SPIKE.md
+    // and 36-HEADSET-PTT.md.
+
+    private var mediaSession: MediaSession? = null
+    private val headsetTracker = HeadsetPressTracker()
+    /** Serializes tracker + gate decision across event sources. */
+    private val headsetKeyLock = Any()
+
+    // Plug state + dedicated wake lock (0.11.0). Separate from
+    // the connection/turn wakeLock above: that one is released
+    // when idle, this one is held for exactly as long as a
+    // headset is plugged in and the button can be captured.
+    // Reference-counted=false with isHeld guards, like the
+    // connection lock; all transitions under headsetPlugLock.
+    private val headsetPlugLock = Any()
+    @Volatile private var headsetPlugged = false
+    @Volatile private var headsetMicPresent = false
+    private var headsetWakeLock: PowerManager.WakeLock? = null
+
+    /**
+     * ACTION_HEADSET_PLUG is sticky: registering immediately
+     * delivers the current state, and later plug/unplug events
+     * follow. Extras: state 1=plugged/0=unplugged,
+     * microphone 1=mic present.
+     */
+    private val headsetPlugReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != Intent.ACTION_HEADSET_PLUG) return
+            val plugged = HeadsetPlug.pluggedFromPlugState(
+                intent.getIntExtra("state", 0)
+            )
+            val mic = HeadsetPlug.micFromPlugExtra(
+                intent.getIntExtra("microphone", 0)
+            )
+            onHeadsetPlugChanged(plugged, mic, "plug broadcast")
+        }
+    }
+
+    /** Initial plug state from the audio device list (0.11.0). */
+    private fun detectHeadsetPlugged(): Pair<Boolean, Boolean> {
+        return try {
+            val am = appContext.getSystemService(Context.AUDIO_SERVICE)
+                as? AudioManager ?: return false to false
+            val devices = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+            val wired = devices.filter { HeadsetPlug.isWiredType(it.type) }
+            val plugged = wired.isNotEmpty()
+            val mic = wired.any { it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET }
+            plugged to mic
+        } catch (e: Exception) {
+            log("headset: device check failed: ${e.message}")
+            false to false
+        }
+    }
+
+    private fun onHeadsetPlugChanged(
+        plugged: Boolean,
+        micPresent: Boolean,
+        reason: String
+    ) {
+        synchronized(headsetPlugLock) {
+            if (plugged == headsetPlugged && micPresent == headsetMicPresent) {
+                // Sticky re-delivery / initial-check overlap:
+                // still re-evaluate the lock, but don't log a
+                // transition that didn't happen.
+                updateHeadsetWakeLockLocked(reason)
+                return
+            }
+            headsetPlugged = plugged
+            headsetMicPresent = micPresent
+            log(
+                if (plugged) {
+                    "headset: plugged (mic=${if (micPresent) "present" else "absent"})"
+                } else {
+                    "headset: unplugged"
+                }
+            )
+            updateHeadsetWakeLockLocked(reason)
+        }
+        refreshHeadsetDetail()
+        if (!plugged) {
+            // Unplug during a toggle recording ends+sends it:
+            // the mic just vanished, and the speech so far is
+            // worth keeping. No beep — the earphones are out.
+            // Worker-serialized with click handling; a no-op
+            // when no toggle recording is running.
+            try {
+                worker.execute { endToggleTurn("headset unplugged", beep = false) }
+            } catch (e: Exception) { /* worker shut down (stop racing) */ }
+        }
+    }
+
+    /**
+     * Accessibility capture available? Enabled in settings is
+     * the user-visible switch; connected means the service is
+     * actually bound. Either counts: enabled-but-not-yet-bound
+     * binds within moments, and holding the lock meanwhile
+     * keeps screen-off presses from being lost in the gap.
+     */
+    private fun accessibilityEnabled(): Boolean =
+        HeadsetSpikeState.accessibilityConnected ||
+            AccessibilityState.isEnabled(
+                Settings.Secure.getString(
+                    appContext.contentResolver,
+                    Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+                ),
+                appContext.packageName,
+                ".HeadsetKeyService"
+            )
+
+    /** Re-evaluate plug state + wake lock (Activity onResume). */
+    fun refreshHeadsetState() {
+        val (plugged, mic) = detectHeadsetPlugged()
+        // The device list is authoritative for "is something
+        // plugged in now"; the sticky broadcast covers changes
+        // while we run. Merge: either source saying plugged
+        // wins, so a stale unplug can't drop the lock early.
+        onHeadsetPlugChanged(
+            plugged || headsetPlugged,
+            mic || headsetMicPresent,
+            "refresh"
+        )
+        refreshHeadsetDetail()
+    }
+
+    /** Caller holds headsetPlugLock. */
+    private fun updateHeadsetWakeLockLocked(reason: String) {
+        val want = HeadsetWakePolicy.shouldHold(
+            headsetPlugged, accessibilityEnabled()
+        )
+        try {
+            if (want) {
+                if (headsetWakeLock == null) {
+                    val pm = appContext.getSystemService(Context.POWER_SERVICE)
+                        as PowerManager
+                    headsetWakeLock = pm.newWakeLock(
+                        PowerManager.PARTIAL_WAKE_LOCK, "AtomGadget:headset"
+                    ).apply { setReferenceCounted(false) }
+                }
+                if (headsetWakeLock?.isHeld != true) {
+                    headsetWakeLock?.acquire()
+                    log(
+                        "headset: wake lock acquired " +
+                            "(plugged, accessibility on; $reason)"
+                    )
+                }
+            } else if (headsetWakeLock?.isHeld == true) {
+                headsetWakeLock?.release()
+                log(
+                    "headset: wake lock released " +
+                        "(plugged=$headsetPlugged, " +
+                        "accessibility=${accessibilityEnabled()}; $reason)"
+                )
+            }
+        } catch (e: Exception) {
+            log("headset: wake lock update failed: ${e.message}")
+        }
+    }
+
+    private fun releaseHeadsetWakeLock(reason: String) {
+        synchronized(headsetPlugLock) {
+            try {
+                if (headsetWakeLock?.isHeld == true) {
+                    headsetWakeLock?.release()
+                    log("headset: wake lock released ($reason)")
+                }
+            } catch (e: Exception) { /* ignore */ }
+        }
+    }
+
+    /** Detail-view lines: plug / accessibility / wake lock. */
+    private fun refreshHeadsetDetail() {
+        val plugged = headsetPlugged
+        val mic = headsetMicPresent
+        val a11y = accessibilityEnabled()
+        val held = synchronized(headsetPlugLock) {
+            headsetWakeLock?.isHeld == true
+        }
+        headsetDetailText =
+            "イヤホン: " +
+                if (plugged) {
+                    "接続中（マイク${if (mic) "あり" else "なし"}）"
+                } else {
+                    "未接続"
+                } + "\n" +
+                "イヤホンボタン（ユーザー補助）: " +
+                (if (a11y) "有効" else "無効（設定でONにしてください）") + "\n" +
+                "イヤホン wake lock: " + (if (held) "保持中" else "なし") + "\n" +
+                "イヤホンボタン: クリックで録音開始／終了（トグル）"
+        uiListener?.onHeadsetDetail(headsetDetailText)
+        updateA11yPrompt(plugged, a11y)
+    }
+
+    /**
+     * 0.11.4: the accessibility setting turns OFF on app
+     * update, silently killing the headset button. While a
+     * headset is plugged in and accessibility is off, show a
+     * prominent main-screen notice and fire one notification
+     * per plug event (screen-off users see the notification;
+     * tapping it opens Accessibility Settings). Clears on
+     * enable or unplug. Re-evaluated wherever the detail text
+     * refreshes: plug change, accessibility bind/unbind,
+     * Activity resume, service start.
+     */
+    private fun updateA11yPrompt(plugged: Boolean, a11y: Boolean) {
+        val show = AccessibilityPromptPolicy.shouldShow(plugged, a11y)
+        if (show != headsetA11yPrompt) {
+            headsetA11yPrompt = show
+            log(
+                "headset: accessibility prompt " +
+                    if (show) "shown (plugged, accessibility off)" else "cleared"
+            )
+        }
+        uiListener?.onHeadsetA11yPrompt(show)
+        val mgr = appContext.getSystemService(Context.NOTIFICATION_SERVICE)
+            as? android.app.NotificationManager
+        if (a11yPromptNotifier.onState(plugged, a11y)) {
+            try {
+                val open = android.app.PendingIntent.getActivity(
+                    appContext, 1,
+                    Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS),
+                    android.app.PendingIntent.FLAG_UPDATE_CURRENT
+                )
+                val notification =
+                    android.app.Notification.Builder(appContext, GadgetService.CHANNEL_ID)
+                        .setSmallIcon(android.R.drawable.stat_sys_headset)
+                        .setContentTitle("イヤホンボタンを使うにはユーザー補助をONに")
+                        .setContentText(
+                            "「Atom Gadget イヤホンボタン」を有効にしてください"
+                        )
+                        .setContentIntent(open)
+                        .setAutoCancel(true)
+                        .build()
+                mgr?.notify(A11Y_PROMPT_NOTIFICATION_ID, notification)
+                log("headset: accessibility prompt notification fired")
+            } catch (e: Exception) {
+                log("headset: prompt notification failed: ${e.message}")
+            }
+        } else if (!show) {
+            try {
+                mgr?.cancel(A11Y_PROMPT_NOTIFICATION_ID)
+            } catch (e: Exception) { /* ignore */ }
+        }
+    }
+
+    /**
+     * Spike-2 claim: true = STATE_PLAYING + audio focus.
+     * Default back to PAUSED in spike 3 (0.10.4): the
+     * MediaSession route proved dead either way, so there is
+     * no reason to fight music apps for focus. Toggle remains.
+     */
+    @Volatile
+    var headsetPlayingClaim: Boolean = false
+        private set
+
+    private var audioFocusRequest: AudioFocusRequest? = null
+
+    private val audioFocusListener = AudioManager.OnAudioFocusChangeListener { change ->
+        // Log only. On LOSS we keep the session and do not
+        // re-request: another app (music, call) legitimately took
+        // focus, and fighting it would make the gadget hostile.
+        // Whether buttons still route to us after a LOSS is part
+        // of what the spike measures.
+        log("headset: audio focus ${HeadsetClaim.focusChangeName(change)}")
+    }
+
+    private fun startHeadsetSpike() {
+        // Production wiring first (0.11.0), independent of the
+        // dead-route MediaSession below: key listener, plug
+        // detection driving the headset wake lock (initial state
+        // from the device list, then the sticky
+        // ACTION_HEADSET_PLUG broadcast), and the accessibility
+        // bind/unbind hook re-evaluating the lock.
+        try {
+            HeadsetSpikeState.listener = { keyCode, action, repeat, eventTime, source ->
+                onHeadsetKey(keyCode, action, repeat, eventTime, source)
+            }
+            HeadsetSpikeState.onAccessibilityChanged = {
+                synchronized(headsetPlugLock) {
+                    updateHeadsetWakeLockLocked("accessibility changed")
+                }
+                refreshHeadsetDetail()
+            }
+            val (plugged, mic) = detectHeadsetPlugged()
+            onHeadsetPlugChanged(plugged, mic, "service start")
+            appContext.registerReceiver(
+                headsetPlugReceiver,
+                IntentFilter(Intent.ACTION_HEADSET_PLUG)
+            )
+            refreshHeadsetDetail()
+        } catch (e: Exception) {
+            log("headset: plug detection start failed: ${e.message}")
+        }
+        try {
+            headsetPlayingClaim = appContext
+                .getSharedPreferences("headset_spike", Context.MODE_PRIVATE)
+                .getBoolean("playing_claim", false)
+            val session = MediaSession(appContext, "AtomGadgetHeadsetSpike")
+            session.setFlags(
+                MediaSession.FLAG_HANDLES_MEDIA_BUTTONS or
+                    MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS
+            )
+            session.setCallback(object : MediaSession.Callback() {
+                override fun onMediaButtonEvent(mediaButtonIntent: Intent): Boolean {
+                    @Suppress("DEPRECATION")
+                    val event = mediaButtonIntent
+                        .getParcelableExtra<KeyEvent>(Intent.EXTRA_KEY_EVENT)
+                    if (event != null) {
+                        onHeadsetKey(
+                            event.keyCode, event.action,
+                            event.repeatCount, event.eventTime, "session"
+                        )
+                    } else {
+                        log("headset: session event without KeyEvent")
+                    }
+                    return true
+                }
+            }, Handler(Looper.getMainLooper()))
+            session.setPlaybackToLocal(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+            )
+            val receiverIntent = Intent(Intent.ACTION_MEDIA_BUTTON).apply {
+                component = ComponentName(appContext, HeadsetButtonReceiver::class.java)
+            }
+            session.setMediaButtonReceiver(
+                PendingIntent.getBroadcast(
+                    appContext, 0, receiverIntent, PendingIntent.FLAG_UPDATE_CURRENT
+                )
+            )
+            session.isActive = true
+            mediaSession = session
+            applyHeadsetClaim("service start")
+            log(
+                "headset: MediaSession active " +
+                    "(${HeadsetClaim.claimLabel(headsetPlayingClaim)}, " +
+                    "handles media buttons)"
+            )
+        } catch (e: Exception) {
+            log("headset: MediaSession start failed: ${e.message}")
+        }
+    }
+
+    /** UI toggle (detail view): switch claim without reinstalling. */
+    fun setHeadsetPlayingClaim(playing: Boolean) {
+        headsetPlayingClaim = playing
+        appContext.getSharedPreferences("headset_spike", Context.MODE_PRIVATE)
+            .edit().putBoolean("playing_claim", playing).apply()
+        applyHeadsetClaim("ui toggle")
+    }
+
+    private fun applyHeadsetClaim(reason: String) {
+        val session = mediaSession ?: return
+        val playing = headsetPlayingClaim
+        try {
+            session.setPlaybackState(
+                PlaybackState.Builder()
+                    .setState(
+                        if (playing) PlaybackState.STATE_PLAYING
+                        else PlaybackState.STATE_PAUSED,
+                        0L,
+                        if (playing) 1f else 0f
+                    )
+                    .setActions(
+                        PlaybackState.ACTION_PLAY or
+                            PlaybackState.ACTION_PAUSE or
+                            PlaybackState.ACTION_PLAY_PAUSE
+                    )
+                    .build()
+            )
+        } catch (e: Exception) {
+            log("headset: setPlaybackState failed: ${e.message}")
+        }
+        val am = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        if (am == null) {
+            log("headset: no AudioManager; claim=${HeadsetClaim.claimLabel(playing)} ($reason)")
+            return
+        }
+        if (playing) {
+            val request = audioFocusRequest ?: AudioFocusRequest.Builder(
+                AudioManager.AUDIOFOCUS_GAIN
+            )
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                )
+                .setOnAudioFocusChangeListener(
+                    audioFocusListener, Handler(Looper.getMainLooper())
+                )
+                .build()
+                .also { audioFocusRequest = it }
+            val result = am.requestAudioFocus(request)
+            log(
+                "headset: claim=PLAYING+focus ($reason), focus request " +
+                    if (result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) "GRANTED"
+                    else "result=$result"
+            )
+        } else {
+            audioFocusRequest?.let { am.abandonAudioFocusRequest(it) }
+            log("headset: claim=PAUSED ($reason), audio focus abandoned")
+        }
+    }
+
+    private fun stopHeadsetSpike() {
+        cancelToggleAutoStop()
+        HeadsetSpikeState.listener = null
+        HeadsetSpikeState.onAccessibilityChanged = null
+        try { appContext.unregisterReceiver(headsetPlugReceiver) }
+        catch (e: Exception) { /* ignore */ }
+        releaseHeadsetWakeLock("service stop")
+        try {
+            val am = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            audioFocusRequest?.let { am?.abandonAudioFocusRequest(it) }
+        } catch (e: Exception) { /* ignore */ }
+        audioFocusRequest = null
+        try {
+            mediaSession?.isActive = false
+            mediaSession?.release()
+        } catch (e: Exception) { /* ignore */ }
+        mediaSession = null
+    }
+
+    private fun onHeadsetKey(
+        keyCode: Int,
+        action: Int,
+        repeatCount: Int,
+        eventTimeMs: Long,
+        source: String
+    ) {
+        // Tracker + gate decision atomically: accessibility,
+        // session and receiver callbacks can land on different
+        // threads, and the gate reads pre-event press state.
+        // The two center keycodes are one logical button.
+        val decision: HeadsetPttGate.Action
+        val line: String
+        synchronized(headsetKeyLock) {
+            val alreadyPressed =
+                headsetTracker.isPressed(HeadsetKeys.KEYCODE_HEADSETHOOK) ||
+                    headsetTracker.isPressed(HeadsetKeys.KEYCODE_MEDIA_PLAY_PAUSE)
+            decision = HeadsetPttGate.decide(
+                keyCode, action, repeatCount, source, alreadyPressed
+            )
+            line = headsetTracker.onEvent(
+                keyCode, action, repeatCount, eventTimeMs, source
+            )
+            if (decision == HeadsetPttGate.Action.UP) {
+                // UP may carry the other center keycode; clear
+                // both so no stale DOWN survives the press.
+                headsetTracker.forget(HeadsetKeys.KEYCODE_HEADSETHOOK)
+                headsetTracker.forget(HeadsetKeys.KEYCODE_MEDIA_PLAY_PAUSE)
+            }
+        }
+        log("headset: $line")
+        headsetStateText = "イヤホンボタン: $line"
+        uiListener?.onHeadsetState(headsetStateText)
+        // Toggle wiring (0.11.2): act outside the lock. DOWN is
+        // observation only — holding the button mutes the mic,
+        // so nothing may start until the click completes. The
+        // gate's UP (a completed click) toggles the turn.
+        when (decision) {
+            HeadsetPttGate.Action.UP ->
+                worker.execute { onHeadsetClick() }
+            HeadsetPttGate.Action.DOWN,
+            HeadsetPttGate.Action.NONE -> { /* observation only */ }
+        }
+    }
+
+    // ------------------------------------------------- headset toggle (0.11.2)
+    //
+    // Click-to-toggle recording on the center button, because
+    // holding it mutes the headset mic. Both transitions fire
+    // on the click's UP: start must wait for release (mic
+    // unmuted), and ending on UP keeps the click's mute noise
+    // out of the tail symmetrically. Beeps give screen-off
+    // feedback through the earphones. Safety ends (60 s cap,
+    // unplug, side-PTT press) all end+send via endToggleTurn.
+
+    private var toggleAutoStop: ScheduledFuture<*>? = null
+    /** Invalidates a cap task that fires after stop+restart. */
+    private var toggleGeneration = 0
+
+    /** One completed center-button click. Worker thread. */
+    private fun onHeadsetClick() {
+        when (headsetToggle.onClick(pairing.awaitingConfirmation, pttTurnActive)) {
+            HeadsetToggleMachine.ClickAction.CONFIRM ->
+                doConfirm("headset button")
+            HeadsetToggleMachine.ClickAction.START -> {
+                if (startTurn("headset button")) {
+                    log("headset: toggle recording started (click again to send)")
+                    updateStatus("トグル録音中（イヤホンボタンで終了）")
+                    beep(BeepTone.Kind.START)
+                    scheduleToggleAutoStop()
+                } else {
+                    headsetToggle.onStartFailed()
+                    log("headset: toggle start failed; not recording")
+                    beep(BeepTone.Kind.NACK)
+                }
+            }
+            HeadsetToggleMachine.ClickAction.STOP -> {
+                cancelToggleAutoStop()
+                log("headset: toggle recording stopped by click; sending")
+                endTurn()
+                beep(BeepTone.Kind.STOP)
+            }
+            HeadsetToggleMachine.ClickAction.IGNORE_PTT_ACTIVE ->
+                log("headset: click ignored (side-PTT turn in progress)")
+        }
+    }
+
+    /**
+     * End a toggle recording from outside the click path
+     * (60 s cap, unplug, side-PTT press): end+send, idempotent
+     * via the machine. Worker thread.
+     */
+    private fun endToggleTurn(reason: String, beep: Boolean) {
+        if (headsetToggle.onExternalEnd() ==
+            HeadsetToggleMachine.EndAction.STOP_SEND
+        ) {
+            cancelToggleAutoStop()
+            log("headset: toggle recording ended ($reason); sending")
+            endTurn()
+            if (beep) beep(BeepTone.Kind.STOP)
+        }
+    }
+
+    /**
+     * Auto-stop at the memo cap (VoiceMemo.MAX_RECORD_MS,
+     * 60 s) so a forgotten toggle cannot record forever; the
+     * memo path already caps stored PCM there, and the BLE
+     * path gets the same bound. Generation-guarded: a cap
+     * task that was already firing when the user stopped and
+     * restarted must not end the new recording.
+     */
+    private fun scheduleToggleAutoStop() {
+        val gen = ++toggleGeneration
+        try {
+            toggleAutoStop = advScheduler.schedule({
+                try {
+                    worker.execute {
+                        if (gen == toggleGeneration) {
+                            endToggleTurn("60s cap", beep = true)
+                        }
+                    }
+                } catch (e: Exception) { /* worker shut down */ }
+            }, VoiceMemo.MAX_RECORD_MS, TimeUnit.MILLISECONDS)
+        } catch (e: Exception) {
+            log("headset: auto-stop schedule failed: ${e.message}")
+        }
+    }
+
+    private fun cancelToggleAutoStop() {
+        toggleGeneration++
+        try { toggleAutoStop?.cancel(false) } catch (e: Exception) { /* ignore */ }
+        toggleAutoStop = null
+    }
+
+    /**
+     * Short earphone beep for screen-off feedback: 880 Hz on
+     * start, 660 Hz double-beep on stop, 220 Hz NACK when a
+     * start failed. Rendered sine PCM via AudioTrack
+     * (USAGE_MEDIA, ~0.5 full scale) because ToneGenerator at
+     * volume 40 was inaudible in the earphones on device
+     * (0.11.3). Played on a short-lived thread so the worker
+     * is not blocked; the track is released after playback.
+     * The start beep overlaps the recording head — recording
+     * starts immediately (no onset latency) and the 150 ms
+     * beep leaking into the headset mic is minimal; speaking
+     * after the beep is the natural rhythm anyway.
+     */
+    private fun beep(kind: BeepTone.Kind) {
+        log("headset: beep ${kind.label}")
+        Thread {
+            var track: AudioTrack? = null
+            try {
+                val pcm = BeepTone.render(kind)
+                val bytes = pcm.size * 2
+                track = AudioTrack.Builder()
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                            .build()
+                    )
+                    .setAudioFormat(
+                        AudioFormat.Builder()
+                            .setSampleRate(BeepTone.SAMPLE_RATE)
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                            .build()
+                    )
+                    .setBufferSizeInBytes(bytes)
+                    .setTransferMode(AudioTrack.MODE_STATIC)
+                    .build()
+                track.write(pcm, 0, pcm.size)
+                track.play()
+                // Static mode: wait out the buffer, then release.
+                Thread.sleep(pcm.size * 1000L / BeepTone.SAMPLE_RATE + 100)
+            } catch (e: Exception) {
+                log("headset: beep failed: ${e.message}")
+            } finally {
+                try { track?.stop() } catch (e: Exception) { /* ignore */ }
+                try { track?.release() } catch (e: Exception) { /* ignore */ }
+            }
+        }.apply { isDaemon = true; name = "beep-${kind.label}" }.start()
     }
 
     private fun doConfirm(source: String) {
@@ -1409,6 +2146,64 @@ class GadgetRuntime(private val appContext: Context) {
         wifiSession.start(reason)
     }
 
+    // ------------------------------------------------- recording meter (0.11.1)
+    //
+    // Level meter + route logging so an empty-audio memo is
+    // diagnosable: the meter shows input while recording, and
+    // every turn logs peak/rms/silent/clipped plus which input
+    // device the recorder actually routed to. AudioSource.MIC
+    // normally routes to the wired headset mic when plugged,
+    // but that is policy, not a guarantee — so when a headset
+    // mic is present we setPreferredDevice explicitly (API 28)
+    // and log getRoutedDevice after start to verify.
+
+    private fun notifyRecording(active: Boolean, fraction: Float, startedMs: Long) {
+        uiListener?.onRecordingLevel(
+            active, fraction,
+            if (active) System.currentTimeMillis() - startedMs else 0L
+        )
+    }
+
+    private fun preferHeadsetMic(recorder: AudioRecord, tag: String) {
+        if (!headsetPlugged || !headsetMicPresent) return
+        try {
+            val am = appContext.getSystemService(Context.AUDIO_SERVICE)
+                as? AudioManager ?: return
+            val dev = am.getDevices(AudioManager.GET_DEVICES_INPUTS)
+                .firstOrNull { it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET }
+            if (dev == null) {
+                log("$tag: headset mic plugged but no wired input device listed")
+                return
+            }
+            val ok = recorder.setPreferredDevice(dev)
+            log("$tag: setPreferredDevice(wired headset mic)=$ok")
+        } catch (e: Exception) {
+            log("$tag: setPreferredDevice failed: ${e.message}")
+        }
+    }
+
+    private fun logAudioRoute(recorder: AudioRecord, tag: String) {
+        val routed = try {
+            recorder.routedDevice?.let { audioDeviceTypeName(it.type) } ?: "null"
+        } catch (e: Exception) {
+            "error:${e.message}"
+        }
+        log(
+            "$tag: route source=MIC routed=$routed " +
+                "headsetPlugged=$headsetPlugged headsetMic=$headsetMicPresent"
+        )
+    }
+
+    private fun audioDeviceTypeName(type: Int): String = when (type) {
+        AudioDeviceInfo.TYPE_BUILTIN_MIC -> "builtin-mic"
+        AudioDeviceInfo.TYPE_WIRED_HEADSET -> "wired-headset"
+        AudioDeviceInfo.TYPE_WIRED_HEADPHONES -> "wired-headphones"
+        AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> "bluetooth-sco"
+        AudioDeviceInfo.TYPE_USB_DEVICE -> "usb-device"
+        AudioDeviceInfo.TYPE_USB_HEADSET -> "usb-headset"
+        else -> "type$type"
+    }
+
     // ------------------------------------------------- voice memo (W3, 0.9.0)
     //
     // PTT while the Wi-Fi session is up records 16 kHz mono PCM16
@@ -1425,6 +2220,7 @@ class GadgetRuntime(private val appContext: Context) {
         var recorder: AudioRecord? = null
         var thread: Thread? = null
         val startedMs = System.currentTimeMillis()
+        val levels = LevelStats()
     }
 
     @Volatile private var memoCapture: MemoSession? = null
@@ -1466,6 +2262,7 @@ class GadgetRuntime(private val appContext: Context) {
             fail("AudioRecord not initialized (state=${recorder.state})")
             return
         }
+        preferHeadsetMic(recorder, "memo")
         try {
             recorder.startRecording()
         } catch (e: Exception) {
@@ -1476,11 +2273,13 @@ class GadgetRuntime(private val appContext: Context) {
             fail("not recording after startRecording (state=${recorder.recordingState})")
             return
         }
+        logAudioRoute(recorder, "memo")
         acquireWakeLock()
         session.thread = Thread({ memoCaptureLoop(session) }, "memo-capture")
             .apply { isDaemon = true; start() }
         log("memo: recording started (16 kHz mono PCM16, cap ${VoiceMemo.MAX_RECORD_MS / 1000}s)")
         updateStatus("録音中（Wi-Fiボイスメモ）")
+        notifyRecording(true, 0f, session.startedMs)
     }
 
     private fun memoCaptureLoop(session: MemoSession) {
@@ -1498,6 +2297,10 @@ class GadgetRuntime(private val appContext: Context) {
                 if (!session.stopRequested) log("memo: capture read error $n; stopping")
                 break
             }
+            val chunkPeak = session.levels.add(samples, n)
+            notifyRecording(
+                true, LevelStats.meterFraction(chunkPeak), session.startedMs
+            )
             synchronized(session.pcm) {
                 if (session.pcm.size() < maxBytes) {
                     val le = ByteArray(n * 2)
@@ -1520,15 +2323,16 @@ class GadgetRuntime(private val appContext: Context) {
         session.thread?.join(1000)
         try { session.recorder?.release() } catch (e: Exception) { /* ignore */ }
         session.recorder = null
+        notifyRecording(false, 0f, session.startedMs)
         val pcm = synchronized(session.pcm) { session.pcm.toByteArray() }
         val seconds = pcm.size / 2.0 / CAPTURE_RATE_HZ
         if (!send) {
-            log("memo: recording discarded (${pcm.size}B PCM)")
+            log("memo: recording discarded (${pcm.size}B PCM, ${session.levels.summary()})")
             releaseWakeLockIfIdle()
             return
         }
         if (pcm.size < CAPTURE_RATE_HZ / 2) { // under ~0.25 s: a tap, not speech
-            log("memo: recording too short (${pcm.size}B PCM); not posting")
+            log("memo: recording too short (${pcm.size}B PCM, ${session.levels.summary()}); not posting")
             updateStatus("録音が短すぎます")
             releaseWakeLockIfIdle()
             return
@@ -1539,7 +2343,8 @@ class GadgetRuntime(private val appContext: Context) {
         if (!posted) memoTurnInFlight = false
         log(
             "memo: recorded ${"%.1f".format(seconds)}s, wav=${wav.size}B, " +
-                "posted=$posted (held ${System.currentTimeMillis() - session.startedMs}ms)"
+                "posted=$posted (held ${System.currentTimeMillis() - session.startedMs}ms, " +
+                "${session.levels.summary()})"
         )
         updateStatus(if (posted) "ボイスメモ送信中…" else "Wi-Fiセッション切断で送信不可")
         if (!posted) releaseWakeLockIfIdle()
@@ -1937,6 +2742,8 @@ class GadgetRuntime(private val appContext: Context) {
         /** Slowest fire-to-ack wait of the turn, ms (0.5.5). */
         val maxAckMs = AtomicInteger(0)
         var recorder: AudioRecord? = null
+        val startedMs = System.currentTimeMillis()
+        val levels = LevelStats()
         var captureThread: Thread? = null
         var senderThread: Thread? = null
     }
@@ -2034,6 +2841,7 @@ class GadgetRuntime(private val appContext: Context) {
             fail("AudioRecord not initialized (state=${recorder.state})")
             return
         }
+        preferHeadsetMic(recorder, "mg")
         try {
             recorder.startRecording()
         } catch (e: Exception) {
@@ -2048,6 +2856,8 @@ class GadgetRuntime(private val appContext: Context) {
             .apply { isDaemon = true; start() }
         session.captureThread = Thread({ captureLoop(session) }, "ptt-audio-capture")
             .apply { isDaemon = true; start() }
+        logAudioRoute(recorder, "mg")
+        notifyRecording(true, 0f, session.startedMs)
         log("mg: capture started (LC3 ${CAPTURE_RATE_HZ} Hz mono, " +
             "${CAPTURE_FRAME_BYTES} B / 10 ms frames, buffer $bufBytes B)")
     }
@@ -2073,6 +2883,13 @@ class GadgetRuntime(private val appContext: Context) {
             }
             filled += n
             if (filled == CAPTURE_FRAME_SAMPLES) {
+                val chunkPeak = session.levels.add(pcm, CAPTURE_FRAME_SAMPLES)
+                if (session.levels.chunks % 10 == 0) {
+                    notifyRecording(
+                        true, LevelStats.meterFraction(chunkPeak),
+                        session.startedMs
+                    )
+                }
                 val frame = ByteArray(CAPTURE_FRAME_BYTES)
                 encoder.encode(pcm, 0, frame, 0, CAPTURE_FRAME_BYTES)
                 if (!session.queue.offer(frame)) {
@@ -2456,7 +3273,9 @@ class GadgetRuntime(private val appContext: Context) {
             "outstanding=${session.conn.notifyOutstanding.get()} " +
             "flushMs=$flushMs " +
             "ackTimeouts=${session.ackTimeouts.get()} " +
-            "lost=${session.lost.get()} maxAckMs=${session.maxAckMs.get()}")
+            "lost=${session.lost.get()} maxAckMs=${session.maxAckMs.get()} " +
+            session.levels.summary())
+        notifyRecording(false, 0f, session.startedMs)
     }
 
     // ------------------------------------------------------------------ identity
