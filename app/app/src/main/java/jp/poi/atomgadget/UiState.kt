@@ -191,6 +191,19 @@ object WakingPolicy {
 }
 
 /**
+ * Pairing-confirm prompt (0.13.8): while a pairing prompt waits
+ * for the physical PTT press, the main screen says so
+ * prominently instead of only showing the fallback confirm
+ * button (device feedback during re-pairing: the PTT wait was
+ * not obvious). Shown exactly while confirmation is armed.
+ */
+object PairingPrompt {
+    const val TEXT = "PTTボタンを押してください"
+
+    fun shouldShow(confirmEnabled: Boolean): Boolean = confirmEnabled
+}
+
+/**
  * Header back chevron geometry (0.13.3). The "‹" text glyph's
  * ink sits low in its em box, so centering its line box against
  * the 18sp title left it visibly below the title ink even with

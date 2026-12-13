@@ -232,7 +232,7 @@ class GadgetRuntime(private val appContext: Context) {
         private const val CHUNK_MAGIC = 0xFE
         private const val CHUNK_HEADER_BYTES = 3
         private const val MAX_NOTIFY_CHUNK = 160
-        const val VERSION = "0.13.7"
+        const val VERSION = "0.13.9"
         // Linux network.py CURRENT_CONNECTION_LABEL: the dummy
         // wifi_scan entry offered when already online.
         private const val WIFI_CURRENT_CONNECTION_LABEL = "Use current connection"

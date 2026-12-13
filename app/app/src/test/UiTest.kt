@@ -163,6 +163,16 @@ fun main() {
                 !SideChatId.isValidStored("nope"))
     }
 
+    // Pairing PTT prompt (0.13.8).
+    run {
+        check("pairing prompt text",
+            PairingPrompt.TEXT == "PTTボタンを押してください")
+        check("pairing prompt shown while armed",
+            PairingPrompt.shouldShow(true))
+        check("pairing prompt hidden otherwise",
+            !PairingPrompt.shouldShow(false))
+    }
+
     println("ui: $checks checks, failures=$failures")
     if (failures > 0) kotlin.system.exitProcess(1)
 }

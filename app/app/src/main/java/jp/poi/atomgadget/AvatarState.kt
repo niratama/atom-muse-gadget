@@ -8,13 +8,21 @@ import kotlin.math.sin
  *
  * The main screen shows one of four 240x240 images (resized from
  * the kiosk assets, ~11 KB each after palette quantization):
- *   idle     -> goma_idle.png   (connected, nothing happening)
- *   recording-> goma_waking.png (mic capture running)
- *   waiting  -> goma_base.png   (memo posted, reply pending)
- *   speaking -> goma_base.png   (reply presented / TTS)
- *   dark     -> goma_dark.png   (Wi-Fi session down)
- *   waking   -> goma_waking.png (0.13.0: just woke from sleep)
- *   working  -> goma_working.png(0.13.0: Wi-Fi connecting)
+ * Per-state assignment (0.13.9, placeholder art split so each
+ * state is visually distinct; dedicated art can replace any
+ * asset later without code changes beyond this table):
+ *   recording   -> goma_waking.png   (mic capture running)
+ *   waiting     -> goma_working.png  (thinking, reply pending)
+ *   speaking    -> goma_making.png   (reply presented / TTS)
+ *   idle        -> goma_idle.png     (connected, quiet)
+ *   dark        -> goma_dark.png     (disconnected)
+ *   waking      -> goma_waking.png   (screen return; shares
+ *                                     recording art for now)
+ *   working     -> goma_working.png  (Wi-Fi connecting; shares
+ *                                     thinking art for now)
+ *   pairing     -> goma_milestone.png(pairing confirm wait)
+ *   screensaver -> goma_idle.png     (dimmed clock backdrop)
+ *   (idle variant swap -> goma_base.png)
  *
  * Priority: recording > speaking > waiting > waking > working >
  * idle/dark, so a new PTT press during TTS immediately shows the
@@ -24,11 +32,13 @@ import kotlin.math.sin
 enum class AvatarState(val asset: String) {
     IDLE("goma_idle.png"),
     RECORDING("goma_waking.png"),
-    WAITING("goma_base.png"),
-    SPEAKING("goma_base.png"),
+    WAITING("goma_working.png"),
+    SPEAKING("goma_making.png"),
     DARK("goma_dark.png"),
     WAKING("goma_waking.png"),
-    WORKING("goma_working.png");
+    WORKING("goma_working.png"),
+    PAIRING("goma_milestone.png"),
+    SCREENSAVER("goma_idle.png");
 
     val label: String get() = name.lowercase()
 
@@ -37,13 +47,14 @@ enum class AvatarState(val asset: String) {
      * null means "show nothing".
      */
     val labelJa: String? get() = when (this) {
-        IDLE -> null
+        IDLE, SCREENSAVER -> null
         RECORDING -> "録音中"
         WAITING -> "考え中"
         SPEAKING -> "読み上げ中"
         DARK -> "未接続"
         WAKING -> "おはよう"
         WORKING -> "接続中…"
+        PAIRING -> "ペアリング待ち"
     }
 }
 
@@ -87,7 +98,7 @@ object AvatarZoom {
  *
  * - IDLE: slow bob (translationY sine, 2.6 s) + slight tilt
  *   sway (3.4 s), plus an occasional brief swap to a pool
- *   variant image (working/making/milestone) every 20-40 s
+ *   variant image (base) every 20-40 s
  *   for ~3.5 s — casual life, not a slideshow.
  * - RECORDING: no bob; tilt/nod driven by mic level (quiet =
  *   slight lean one way, loud = nod the other), on top of the
@@ -117,11 +128,10 @@ object AvatarMotion {
     const val SWAP_MIN_DELAY_MS = 20_000L
     const val SWAP_MAX_DELAY_MS = 40_000L
     const val SWAP_DURATION_MS = 3_500L
-    val IDLE_VARIANT_ASSETS = listOf(
-        "goma_working.png",
-        "goma_making.png",
-        "goma_milestone.png"
-    )
+    // 0.13.9: working/making/milestone became state faces, so
+    // the casual idle swap uses base only (a state face popping
+    // up while idle would read as a state change).
+    val IDLE_VARIANT_ASSETS = listOf("goma_base.png")
 
     private fun sine(tMs: Long, periodMs: Double): Float =
         sin(2.0 * PI * (tMs % periodMs.toLong()) / periodMs).toFloat()
@@ -131,9 +141,11 @@ object AvatarMotion {
         AvatarState.IDLE ->
             IDLE_BOB_AMPLITUDE_DP * sine(tMs, IDLE_BOB_PERIOD_MS)
         AvatarState.WAITING, AvatarState.SPEAKING,
-        AvatarState.WAKING, AvatarState.WORKING ->
+        AvatarState.WAKING, AvatarState.WORKING,
+        AvatarState.PAIRING ->
             MILD_BOB_AMPLITUDE_DP * sine(tMs, MILD_BOB_PERIOD_MS)
-        AvatarState.RECORDING, AvatarState.DARK -> 0f
+        AvatarState.RECORDING, AvatarState.DARK,
+        AvatarState.SCREENSAVER -> 0f
     }
 
     /** Idle sway rotation in degrees (recording uses nod). */

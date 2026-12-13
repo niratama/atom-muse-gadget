@@ -88,6 +88,7 @@ class MainActivity : Activity() {
     private lateinit var recordingView: TextView
     private lateinit var levelBar: ProgressBar
     private lateinit var confirmButton: Button
+    private lateinit var confirmPromptView: TextView
     private lateinit var a11yPromptView: TextView
     private lateinit var a11yPromptButton: Button
     private lateinit var ttsButtonIcon: TextView
@@ -121,6 +122,7 @@ class MainActivity : Activity() {
     private var avatarShown = false
     private var wakingUntilMs = 0L
     private var headsetPlugged = false
+    private var pairingConfirm = false
 
     // Avatar motion (0.12.3): ticker runs only while resumed.
     // 0.13.0: the same ticker drives waking expiry, the idle
@@ -484,12 +486,7 @@ class MainActivity : Activity() {
                 assets.open(asset).use { BitmapFactory.decodeStream(it) }
             } catch (e: Exception) { null }
         }
-        if (bmp != null) {
-            avatarView.setImageBitmap(bmp)
-            if (::screensaverAvatar.isInitialized) {
-                screensaverAvatar.setImageBitmap(bmp)
-            }
-        }
+        if (bmp != null) avatarView.setImageBitmap(bmp)
     }
 
     private fun setAvatar(state: AvatarState) {
@@ -514,9 +511,14 @@ class MainActivity : Activity() {
 
     private fun applyEffectiveAvatar() {
         if (!::avatarView.isInitialized) return
-        val effective = WakingPolicy.effectiveState(
-            runtimeAvatarState, SystemClock.uptimeMillis(), wakingUntilMs
-        )
+        val effective = if (pairingConfirm) {
+            AvatarState.PAIRING
+        } else {
+            WakingPolicy.effectiveState(
+                runtimeAvatarState, SystemClock.uptimeMillis(),
+                wakingUntilMs
+            )
+        }
         if (avatarShown && effective == avatarState &&
             idleVariantAsset == null
         ) {
@@ -591,7 +593,8 @@ class MainActivity : Activity() {
                         updateIdleVariant(now)
                     }
                     AvatarState.WAITING, AvatarState.SPEAKING,
-                    AvatarState.WAKING, AvatarState.WORKING -> {
+                    AvatarState.WAKING, AvatarState.WORKING,
+                    AvatarState.PAIRING -> {
                         avatarView.translationY =
                             AvatarMotion.bobDp(avatarState, now) * density
                         avatarView.rotation = 0f
@@ -602,7 +605,7 @@ class MainActivity : Activity() {
                         smoothedNodDeg += (target - smoothedNodDeg) * 0.35f
                         avatarView.rotation = smoothedNodDeg
                     }
-                    AvatarState.DARK -> {
+                    AvatarState.DARK, AvatarState.SCREENSAVER -> {
                         avatarView.translationY = 0f
                         avatarView.rotation = 0f
                     }
@@ -733,10 +736,29 @@ class MainActivity : Activity() {
         }
     }
 
-    /** Confirm button only occupies the main view while armed. */
+    /**
+     * Confirm prompt + button only occupy the main view while
+     * armed (0.13.8). Arming also surfaces the main screen and
+     * wakes the screensaver so the PTT request is seen.
+     */
     private fun setConfirmEnabled(enabled: Boolean) {
+        pairingConfirm = enabled
         confirmButton.isEnabled = enabled
         confirmButton.visibility = if (enabled) View.VISIBLE else View.GONE
+        if (::confirmPromptView.isInitialized) {
+            confirmPromptView.visibility =
+                if (PairingPrompt.shouldShow(enabled)) {
+                    View.VISIBLE
+                } else {
+                    View.GONE
+                }
+        }
+        if (enabled) {
+            noteInteraction()
+            hideScreensaver()
+            if (screen != Screen.MAIN) showScreen(Screen.MAIN)
+        }
+        applyEffectiveAvatar()
     }
 
     /** Long-press copy (0.13.4): clipboard + toast, log length only. */
@@ -1225,6 +1247,19 @@ class MainActivity : Activity() {
         main.addView(a11yPromptView)
         main.addView(a11yPromptButton)
 
+        // Pairing PTT prompt (0.13.8): prominent while a
+        // pairing confirmation waits for the physical press.
+        confirmPromptView = TextView(this).apply {
+            text = PairingPrompt.TEXT
+            textSize = 22f
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setTextColor(COLOR_WARN)
+            gravity = Gravity.CENTER
+            visibility = View.GONE
+            setPadding(dp(12), dp(8), dp(12), dp(4))
+        }
+        main.addView(confirmPromptView)
+
         confirmButton = darkButton("ペアリングを承認（PTTの代替）") {
             runtime?.confirmFromUi()
         }.apply {
@@ -1573,6 +1608,15 @@ class MainActivity : Activity() {
             scaleType = ImageView.ScaleType.CENTER_CROP
             alpha = 0.35f
         }
+        // Screensaver face is fixed (0.13.9), not a mirror of
+        // the main avatar state.
+        try {
+            assets.open(AvatarState.SCREENSAVER.asset).use {
+                screensaverAvatar.setImageBitmap(
+                    BitmapFactory.decodeStream(it)
+                )
+            }
+        } catch (e: Exception) { }
         frame.addView(screensaverAvatar, matchParent())
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL

@@ -20,11 +20,26 @@ fun main() {
     check("waiting over idle", r(true, false, true, false) == AvatarState.WAITING)
     check("waiting over dark", r(false, false, true, false) == AvatarState.WAITING)
     check("speaking over dark", r(false, false, false, true) == AvatarState.SPEAKING)
+    // 0.13.9 per-state placeholder assignment: thinking /
+    // speaking / idle / recording all distinct.
     check("assets", AvatarState.IDLE.asset == "goma_idle.png" &&
         AvatarState.RECORDING.asset == "goma_waking.png" &&
-        AvatarState.WAITING.asset == "goma_base.png" &&
-        AvatarState.SPEAKING.asset == "goma_base.png" &&
-        AvatarState.DARK.asset == "goma_dark.png")
+        AvatarState.WAITING.asset == "goma_working.png" &&
+        AvatarState.SPEAKING.asset == "goma_making.png" &&
+        AvatarState.DARK.asset == "goma_dark.png" &&
+        AvatarState.PAIRING.asset == "goma_milestone.png" &&
+        AvatarState.SCREENSAVER.asset == "goma_idle.png")
+    check("core states distinct assets",
+        setOf(AvatarState.RECORDING, AvatarState.WAITING,
+            AvatarState.SPEAKING, AvatarState.IDLE)
+            .map { it.asset }.toSet().size == 4)
+    check("pairing label", AvatarState.PAIRING.labelJa == "ペアリング待ち")
+    check("screensaver label hidden",
+        AvatarState.SCREENSAVER.labelJa == null)
+    check("pairing mild bob",
+        AvatarMotion.bobDp(AvatarState.PAIRING, 550) != 0f)
+    check("screensaver static",
+        AvatarMotion.bobDp(AvatarState.SCREENSAVER, 550) == 0f)
     check("labels", AvatarState.DARK.label == "dark")
     // 0.12.3 framing: recording upper-body 1.5x, idle full-body.
     check("zoom recording upper-body", AvatarZoom.targetScale(AvatarState.RECORDING) == 1.5f)
@@ -70,12 +85,10 @@ fun main() {
     check("swap delay max bounded",
         AvatarMotion.swapDelayMs(1f) in 39_000L..40_000L)
     check("swap delay mid", AvatarMotion.swapDelayMs(0.5f) == 30_000L)
-    check("variant assets", AvatarMotion.IDLE_VARIANT_ASSETS == listOf(
-        "goma_working.png", "goma_making.png", "goma_milestone.png"))
+    check("variant assets", AvatarMotion.IDLE_VARIANT_ASSETS ==
+        listOf("goma_base.png"))
     check("variant index range",
-        (0..10).all { AvatarMotion.variantIndex(it / 10f, -1) in 0..2 })
-    check("variant no repeat",
-        (0..20).all { AvatarMotion.variantIndex(it / 20f, 1) != 1 })
+        (0..10).all { AvatarMotion.variantIndex(it / 10f, -1) == 0 })
 
     // 0.13.0: waking (wake-from-sleep) + working (Wi-Fi
     // connecting) states and the state label.
