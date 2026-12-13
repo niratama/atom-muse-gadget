@@ -32,6 +32,7 @@ import android.net.wifi.WifiManager
 import android.os.ParcelUuid
 import android.os.PowerManager
 import android.os.SystemClock
+import android.provider.Settings
 import android.speech.tts.TextToSpeech
 import android.util.Log
 import com.musegadgets.lc3.Lc3
@@ -221,7 +222,7 @@ class GadgetRuntime(private val appContext: Context) {
         private const val CHUNK_MAGIC = 0xFE
         private const val CHUNK_HEADER_BYTES = 3
         private const val MAX_NOTIFY_CHUNK = 160
-        const val VERSION = "0.10.0-w4"
+        const val VERSION = "0.10.1"
         // Linux network.py CURRENT_CONNECTION_LABEL: the dummy
         // wifi_scan entry offered when already online.
         private const val WIFI_CURRENT_CONNECTION_LABEL = "Use current connection"
@@ -592,9 +593,13 @@ class GadgetRuntime(private val appContext: Context) {
         // when already provisioned and on a network; the supervisor
         // keeps it up from there. Provisioning later also starts it
         // (handleProvision), as does the manual button.
-        if (isSetUp() && currentWifiSsid() != null) {
+        if (isSetUp() && isOnWifiNetwork()) {
             wifiSession.start("service start")
         }
+        // Warm Android's scan cache so a later wifi_scan can
+        // answer with real SSIDs (0.10.1); throttling-safe, the
+        // result is only ever read from cache.
+        triggerWifiScan("service start")
         // Permission gating lives in the Activity (it owns the dialogs);
         // by the time the service starts they are granted, and on a
         // START_STICKY restart they persist. Advertising needs no
@@ -673,6 +678,30 @@ class GadgetRuntime(private val appContext: Context) {
         } catch (e: Exception) { /* ignore */ }
     }
 
+    /**
+     * Memo-path wake lock release (review #2): the lock is shared
+     * with the BLE connection hold, so only release when nothing
+     * else needs it — no live BLE connection, no memo recording,
+     * no memo turn awaiting its reply. Checked at execution time,
+     * not schedule time, so a turn/connection that started during
+     * the delay is never cut off.
+     */
+    private fun releaseWakeLockIfIdle() {
+        if (!isConnected() && memoCapture == null && !memoTurnInFlight) {
+            releaseWakeLock()
+        }
+    }
+
+    private fun scheduleWakeLockRelease() {
+        try {
+            advScheduler.schedule(
+                { releaseWakeLockIfIdle() }, 30, TimeUnit.SECONDS
+            )
+        } catch (e: Exception) {
+            releaseWakeLockIfIdle()
+        }
+    }
+
 
     // ------------------------------------------- adapter recovery (W4)
     //
@@ -722,6 +751,15 @@ class GadgetRuntime(private val appContext: Context) {
                     try {
                         worker.execute {
                             log("bluetooth adapter on; re-opening GATT + advertising (new run)")
+                            // STATE_OFF may have been missed: stale
+                            // objects would make startBle() return
+                            // at its guard and recovery would never
+                            // happen (review #9). Tear down first.
+                            if (gattServer != null) {
+                                log("bluetooth adapter on; stale GATT server present; tearing down first")
+                                teardownBleForAdapterOff()
+                                adapterWasOff = false
+                            }
                             startBle()
                         }
                     } catch (e: Exception) {
@@ -773,7 +811,8 @@ class GadgetRuntime(private val appContext: Context) {
         pairing.reset()
         plaintextBlocked = false
         refreshConfirmUi()
-        releaseWakeLock()
+        // Idle-checked: a Wi-Fi memo turn may still hold the lock.
+        releaseWakeLockIfIdle()
         onConnectionChanged?.invoke(false)
         updateStatus("bluetooth off")
         log(
@@ -1036,10 +1075,16 @@ class GadgetRuntime(private val appContext: Context) {
                 "android.intent.action.PTT.up" -> {
                     log("PTT up broadcast received")
                     recordPttSeen()
-                    if (memoCapture != null) {
-                        worker.execute { stopMemoCapture(send = true) }
-                    } else if (!pairing.awaitingConfirmation && isSetUp()) {
-                        worker.execute { activeConn?.mg?.pttUp() }
+                    // Decide on the worker, serialized with the
+                    // PTT.down task (review #7): deciding here
+                    // raced a not-yet-started memo capture on a
+                    // short press, and the recording never stopped.
+                    worker.execute {
+                        if (memoCapture != null) {
+                            stopMemoCapture(send = true)
+                        } else if (!pairing.awaitingConfirmation && isSetUp()) {
+                            activeConn?.mg?.pttUp()
+                        }
                     }
                 }
             }
@@ -1061,10 +1106,17 @@ class GadgetRuntime(private val appContext: Context) {
     // previous boot's value (W4Policy.pttSeenThisBoot). The main
     // screen shows it, with a warning while set up but unseen.
 
+    private fun currentBootCount(): Int = try {
+        Settings.Global.getInt(appContext.contentResolver, Settings.Global.BOOT_COUNT)
+    } catch (e: Exception) {
+        -1
+    }
+
     private fun recordPttSeen() {
         appContext.getSharedPreferences("ptt_state", Context.MODE_PRIVATE).edit()
             .putLong("last_ptt_elapsed_ms", SystemClock.elapsedRealtime())
             .putLong("last_ptt_wall_ms", System.currentTimeMillis())
+            .putInt("last_ptt_boot_count", currentBootCount())
             .apply()
         refreshPttState()
     }
@@ -1074,13 +1126,15 @@ class GadgetRuntime(private val appContext: Context) {
         val prefs = appContext.getSharedPreferences("ptt_state", Context.MODE_PRIVATE)
         val lastElapsed = prefs.getLong("last_ptt_elapsed_ms", 0L)
         val nowElapsed = SystemClock.elapsedRealtime()
+        val lastBoot = prefs.getInt("last_ptt_boot_count", -1)
+        val nowBoot = currentBootCount()
         pttStateText = when {
-            W4Policy.pttSeenThisBoot(lastElapsed, nowElapsed) -> {
+            W4Policy.pttSeenThisBoot(lastElapsed, nowElapsed, lastBoot, nowBoot) -> {
                 val wall = prefs.getLong("last_ptt_wall_ms", 0L)
                 val at = synchronized(logLines) { timeFmt.format(Date(wall)) }
                 "PTT: 最終受信 $at"
             }
-            W4Policy.pttWarning(isSetUp(), lastElapsed, nowElapsed) ->
+            W4Policy.pttWarning(isSetUp(), lastElapsed, nowElapsed, lastBoot, nowBoot) ->
                 "⚠ PTT未受信（起動後）: PTTキー設定を確認"
             else -> "PTT: 未受信（起動後）"
         }
@@ -1336,12 +1390,19 @@ class GadgetRuntime(private val appContext: Context) {
             uiListener?.onWifiState(wifiStateText)
         },
         onReply = { text -> presentReply(text) },
+        onTurnEnded = {
+            // Every memo-turn ending lands here exactly once
+            // (review #2); the delayed, re-checked release lets
+            // TTS finish without leaking the lock on failures.
+            memoTurnInFlight = false
+            scheduleWakeLockRelease()
+        },
         log = { msg -> log(msg) }
     )
 
     /** Manual/UI trigger for the Wi-Fi Noise session. */
     fun startWifiSession(reason: String) {
-        if (currentWifiSsid() == null) {
+        if (!isOnWifiNetwork()) {
             log("wifi-session: not on a Wi-Fi network; start skipped ($reason)")
             return
         }
@@ -1367,7 +1428,9 @@ class GadgetRuntime(private val appContext: Context) {
     }
 
     @Volatile private var memoCapture: MemoSession? = null
-    private var tts: TextToSpeech? = null
+    /** A posted memo turn awaiting its ending (wake lock hold). */
+    @Volatile private var memoTurnInFlight = false
+    @Volatile private var tts: TextToSpeech? = null
     @Volatile private var ttsReady = false
 
     private fun startMemoCapture() {
@@ -1461,21 +1524,25 @@ class GadgetRuntime(private val appContext: Context) {
         val seconds = pcm.size / 2.0 / CAPTURE_RATE_HZ
         if (!send) {
             log("memo: recording discarded (${pcm.size}B PCM)")
+            releaseWakeLockIfIdle()
             return
         }
         if (pcm.size < CAPTURE_RATE_HZ / 2) { // under ~0.25 s: a tap, not speech
             log("memo: recording too short (${pcm.size}B PCM); not posting")
             updateStatus("録音が短すぎます")
+            releaseWakeLockIfIdle()
             return
         }
         val wav = VoiceMemo.wrapWav(pcm, CAPTURE_RATE_HZ)
+        memoTurnInFlight = true
         val posted = wifiSession.postVoiceMemo(wav)
+        if (!posted) memoTurnInFlight = false
         log(
             "memo: recorded ${"%.1f".format(seconds)}s, wav=${wav.size}B, " +
                 "posted=$posted (held ${System.currentTimeMillis() - session.startedMs}ms)"
         )
         updateStatus(if (posted) "ボイスメモ送信中…" else "Wi-Fiセッション切断で送信不可")
-        if (!posted && !isConnected()) releaseWakeLock()
+        if (!posted) releaseWakeLockIfIdle()
     }
 
     /** Reply presentation: bounded screen text + Android TTS. */
@@ -1485,11 +1552,10 @@ class GadgetRuntime(private val appContext: Context) {
         updateStatus("返信受信")
         wakeScreenBriefly()
         speakReply(text)
-        if (!isConnected()) {
-            // The memo wake lock's job ends with the reply; a live
-            // BLE connection keeps its own hold.
-            advScheduler.schedule({ releaseWakeLock() }, 30, TimeUnit.SECONDS)
-        }
+        // Wake lock release is owned by WifiSession.onTurnEnded
+        // (fires right after this on the turn path, re-checked
+        // against live connection/capture/turn state). Scheduling
+        // here too could release mid-next-turn (review #2).
     }
 
     @Suppress("DEPRECATION")
@@ -1520,21 +1586,44 @@ class GadgetRuntime(private val appContext: Context) {
         }
         // First reply creates the engine; speak from onInit so the
         // first turn is not silent. Japanese preferred, default kept
-        // (and logged) when unavailable.
-        tts = TextToSpeech(appContext) { status ->
+        // (and logged) when unavailable. A failed init clears the
+        // reference so the next reply retries instead of skipping
+        // forever (review, low).
+        lateinit var created: TextToSpeech
+        created = TextToSpeech(appContext) { status ->
             if (status != TextToSpeech.SUCCESS) {
-                log("memo: TTS init failed (status=$status); replies shown only")
+                log("memo: TTS init failed (status=$status); will retry on next reply")
+                try { created.shutdown() } catch (e: Exception) { /* ignore */ }
+                if (tts === created) {
+                    tts = null
+                    ttsReady = false
+                }
                 return@TextToSpeech
             }
-            val lang = tts?.setLanguage(Locale.JAPANESE)
+            val lang = created.setLanguage(Locale.JAPANESE)
             ttsReady = true
             log(
-                "memo: TTS ready (engine=${tts?.defaultEngine}, " +
+                "memo: TTS ready (engine=${created.defaultEngine}, " +
                     "ja setLanguage=$lang)"
             )
-            val r = tts?.speak(spoken, TextToSpeech.QUEUE_FLUSH, null, "atom-reply")
+            val r = created.speak(spoken, TextToSpeech.QUEUE_FLUSH, null, "atom-reply")
             log("memo: TTS speak queued (len=${spoken.length}, result=$r)")
         }
+        tts = created
+    }
+
+    /**
+     * Forget/unpair ends the Wi-Fi session too (W4; unpair was
+     * missing it — review #5): credentials are gone, and the
+     * network callback will not restart it (isSetUp() is false).
+     * Shared by BLE forget and pairing-v5 unpair so the two paths
+     * cannot drift again.
+     */
+    private fun stopWifiSessionAfterForget() {
+        wifiSession.stop()
+        wifiStateText = "Wi-Fiセッション: 未開始"
+        uiListener?.onWifiState(wifiStateText)
+        refreshPttState()
     }
 
     private fun newMgConnection(conn: ConnState): MgConnection = MgConnection(
@@ -1546,13 +1635,7 @@ class GadgetRuntime(private val appContext: Context) {
         storeCreds = { c -> storeMgCreds(c) },
         clearCreds = {
             clearStoredCredentials()
-            // W4: a forget also ends the Wi-Fi session; its
-            // credentials are gone and the network callback will
-            // not restart it (isSetUp() is false now).
-            wifiSession.stop()
-            wifiStateText = "Wi-Fiセッション: 未開始"
-            uiListener?.onWifiState(wifiStateText)
-            refreshPttState()
+            stopWifiSessionAfterForget()
             refreshAdvertising()
             updateStatus("credentials cleared (forget)")
         },
@@ -2892,7 +2975,9 @@ class GadgetRuntime(private val appContext: Context) {
                     refreshConfirmUi()
                 }
                 if (!isConnected()) {
-                    releaseWakeLock()
+                    // Idle-checked: a Wi-Fi memo turn may still
+                    // hold the lock (review #2).
+                    releaseWakeLockIfIdle()
                     onConnectionChanged?.invoke(false)
                 }
                 if (activeConn == null) updateStatus("advertising")
@@ -3267,6 +3352,7 @@ class GadgetRuntime(private val appContext: Context) {
             action == "unpair" -> {
                 log("pairing: unpair received; clearing stored credentials")
                 clearStoredCredentials()
+                stopWifiSessionAfterForget()
                 invalidateProofsOnAllConns("unpair")
                 pairing.reset()
                 plaintextBlocked = false
@@ -3279,27 +3365,32 @@ class GadgetRuntime(private val appContext: Context) {
     }
 
     /**
-     * wifi_scan (W0): answer with the single dummy entry the Linux
-     * client offers when already online (network.py
-     * current_connection_entry: ssid label, rssi -40, secure false).
-     * An empty networks list stalls the app's Wi-Fi picker (iOS
-     * community implementation's field report, 25-REF-IOS-LINUX.md), and
-     * a real scan is W1+ work; the user can still type an SSID.
-     * Shape mirrors esp32/main/app.c send_cached_scan_to_client:
-     * {"type":"wifi_scan_result","networks":[{ssid,rssi,secure}]} as an
-     * encrypted record.
+     * wifi_scan: the dummy current-connection entry first (Linux
+     * network.py current_connection_entry; an empty list stalls
+     * the app's Wi-Fi picker, 25-REF-IOS-LINUX.md), then real
+     * SSIDs from Android's cached scan results (0.10.1 user
+     * request), shaped like esp32 send_cached_scan_to_client
+     * {ssid,rssi,secure} and capped at its MAX_SCAN_RESULTS.
+     * Cached results only — no startScan on the pairing path
+     * (throttling, latency); a refresh is triggered after the
+     * reply and at service start. Without location permission /
+     * location services the cache is empty and this degrades to
+     * the dummy-only answer. Counts only in the log, never SSID
+     * values (they are the user's home network names).
      */
     private fun handleWifiScan(conn: ConnState) {
+        val raw = cachedWifiScanResults()
+        val entries = WifiScanPolicy.shape(WIFI_CURRENT_CONNECTION_LABEL, raw)
         val reply = MiniJson.stringify(
             linkedMapOf<String, Any?>(
                 "type" to "wifi_scan_result",
-                "networks" to listOf(
+                "networks" to entries.map { e ->
                     linkedMapOf<String, Any?>(
-                        "ssid" to WIFI_CURRENT_CONNECTION_LABEL,
-                        "rssi" to -40,
-                        "secure" to false
+                        "ssid" to e.ssid,
+                        "rssi" to e.rssi,
+                        "secure" to e.secure
                     )
-                )
+                }
             )
         )
         val envelope = pairing.encryptJson(reply)
@@ -3308,8 +3399,70 @@ class GadgetRuntime(private val appContext: Context) {
             sendStatus(conn, "error_encryption_required")
             return
         }
-        log("TX wifi_scan_result (dummy current-connection entry)")
+        log(
+            "TX wifi_scan_result (cached=${raw.size}, " +
+                "returned=${entries.size} incl. dummy)"
+        )
         sendChunked(conn, envelope.toByteArray(Charsets.UTF_8))
+        triggerWifiScan("wifi_scan reply")
+    }
+
+    /** Android's cached scan results; empty when unavailable. */
+    private fun cachedWifiScanResults(): List<WifiScanPolicy.Raw> {
+        return try {
+            val wm = appContext.applicationContext
+                .getSystemService(Context.WIFI_SERVICE) as WifiManager
+            @Suppress("DEPRECATION")
+            val results = wm.scanResults ?: return emptyList()
+            results.map {
+                WifiScanPolicy.Raw(
+                    ssid = it.SSID ?: "",
+                    rssi = it.level,
+                    capabilities = it.capabilities ?: ""
+                )
+            }
+        } catch (e: Exception) {
+            // SecurityException without location permission, etc.
+            log("wifi_scan: cached results unavailable (${e.javaClass.simpleName})")
+            emptyList()
+        }
+    }
+
+    /**
+     * Ask Android to refresh its scan cache (results are read
+     * later, from cache). Best-effort: startScan is throttled
+     * and needs CHANGE_WIFI_STATE + location permission.
+     */
+    private fun triggerWifiScan(reason: String) {
+        try {
+            val wm = appContext.applicationContext
+                .getSystemService(Context.WIFI_SERVICE) as WifiManager
+            @Suppress("DEPRECATION")
+            val started = wm.startScan()
+            log("wifi_scan: cache refresh requested ($reason, accepted=$started)")
+        } catch (e: Exception) {
+            log("wifi_scan: cache refresh failed ($reason, ${e.javaClass.simpleName})")
+        }
+    }
+
+    /**
+     * Is Android on a Wi-Fi network? ConnectivityManager, not the
+     * SSID string (review #10): with location services off,
+     * connectionInfo.ssid reads "<unknown ssid>" on Android 9 and
+     * the session start was refused while plainly online. The
+     * SSID string is still what wifiJoinAcceptable compares.
+     */
+    private fun isOnWifiNetwork(): Boolean {
+        if (synchronized(wifiNetworks) { wifiNetworks.isNotEmpty() }) return true
+        return try {
+            val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE)
+                as ConnectivityManager
+            val network = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(network) ?: return false
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+        } catch (e: Exception) {
+            false
+        }
     }
 
     /** SSID of the Wi-Fi network Android is on now, or null. */
@@ -3353,6 +3506,19 @@ class GadgetRuntime(private val appContext: Context) {
             !pairing.markProvisioning() -> {
                 log("provision_v2 refused: session not confirmed (state=${pairing.state})")
                 sendStatus(conn, "error_pairing_confirm_required")
+            }
+            ssid.isNullOrEmpty() && !password.isNullOrEmpty() -> {
+                // Password without an SSID names no network; the
+                // old shape fell into wifiJoinAcceptable(ssid!!)
+                // and threw NPE (review #11). Retryable, like a
+                // wifi_failed join.
+                log(
+                    "provision_v2 Wi-Fi flow: password without ssid " +
+                        "(password len=${password.length}); wifi_failed"
+                )
+                sendStatus(conn, "wifi_connecting")
+                sendStatus(conn, "wifi_failed")
+                updateStatus("setup: Wi-Fi join failed; waiting for retry")
             }
             !tokenOnly && !wifiJoinAcceptable(conn, ssid!!, password ?: "", auth) -> {
                 // wifi_connecting/wifi_failed already sent; nothing is

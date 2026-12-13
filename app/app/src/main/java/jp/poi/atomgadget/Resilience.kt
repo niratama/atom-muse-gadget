@@ -8,6 +8,10 @@ package jp.poi.atomgadget
  * are the BluetoothAdapter.STATE_* ints) so every rule is unit
  * tested in W4Test.kt. GadgetRuntime / BootReceiver own the
  * Android side effects. See 31-PHASE2-W4.md.
+ *
+ * 0.10.1 adds the pure policy pieces of the Gemini review fixes
+ * (33-gemini-review-0.10.0-w4.md): refresh-failure classification,
+ * wifi_scan list shaping, and the BOOT_COUNT-strict PTT check.
  */
 object W4Policy {
 
@@ -119,9 +123,34 @@ object W4Policy {
     fun pttSeenThisBoot(lastPttElapsedMs: Long, nowElapsedMs: Long): Boolean =
         lastPttElapsedMs in 1..nowElapsedMs
 
+    /**
+     * BOOT_COUNT-strict variant (review, low): elapsedRealtime
+     * alone false-positives when this boot has run longer than
+     * the previous boot's last-PTT uptime. When both boot counts
+     * are known (>= 0; Settings.Global.BOOT_COUNT, API 24+), the
+     * counts decide; otherwise fall back to the elapsed check.
+     */
+    fun pttSeenThisBoot(
+        lastPttElapsedMs: Long, nowElapsedMs: Long,
+        lastBootCount: Int, nowBootCount: Int
+    ): Boolean =
+        if (lastBootCount >= 0 && nowBootCount >= 0) {
+            lastPttElapsedMs > 0 && lastBootCount == nowBootCount
+        } else {
+            pttSeenThisBoot(lastPttElapsedMs, nowElapsedMs)
+        }
+
     /** Warn only when set up: before setup, no PTT is expected yet. */
     fun pttWarning(setUp: Boolean, lastPttElapsedMs: Long, nowElapsedMs: Long): Boolean =
         setUp && !pttSeenThisBoot(lastPttElapsedMs, nowElapsedMs)
+
+    fun pttWarning(
+        setUp: Boolean, lastPttElapsedMs: Long, nowElapsedMs: Long,
+        lastBootCount: Int, nowBootCount: Int
+    ): Boolean =
+        setUp && !pttSeenThisBoot(
+            lastPttElapsedMs, nowElapsedMs, lastBootCount, nowBootCount
+        )
 
     /**
      * Prefs keys holding the Wi-Fi path's rotated token pair
@@ -133,4 +162,61 @@ object W4Policy {
      * account) or keep a forgotten gadget's session credentialed.
      */
     val WIFI_TOKEN_KEYS = listOf("wifi_access_token", "wifi_refresh_token")
+}
+
+/**
+ * Wi-Fi session failure classification (review #4). A token
+ * refresh that fails transiently (transport error, HTTP 5xx,
+ * unparseable body) must stay retryable under the supervisor
+ * backoff; only an explicit auth refusal (401/403) means the
+ * refresh token itself is dead and re-pairing may be required.
+ * Mirrors muse_api.py returning (tokens, status).
+ */
+object WifiSessionPolicy {
+    fun refreshFailureIsAuth(httpStatus: Int?): Boolean =
+        httpStatus == 401 || httpStatus == 403
+}
+
+/**
+ * wifi_scan list shaping (0.10.1 user request): real SSIDs from
+ * Android's cached scan results behind the mandatory
+ * "Use current connection" dummy (25-REF-IOS-LINUX.md — an empty
+ * list stalls the app's picker; the dummy stays first). Shape
+ * mirrors esp32 send_cached_scan_to_client: {ssid, rssi, secure},
+ * capped at the ESP32's MAX_SCAN_RESULTS (25) entries total.
+ * Pure JVM: GadgetRuntime maps ScanResult to [Raw] and logs
+ * counts only, never SSID values.
+ */
+object WifiScanPolicy {
+    const val MAX_ENTRIES = 25
+
+    data class Raw(val ssid: String, val rssi: Int, val capabilities: String)
+    data class Entry(val ssid: String, val rssi: Int, val secure: Boolean)
+
+    /** ScanResult.capabilities asks for a password (ESP32 wifi_mgr_authmode_asks_password). */
+    fun asksPassword(capabilities: String): Boolean {
+        val caps = capabilities.uppercase()
+        return "WPA" in caps || "WEP" in caps || "EAP" in caps ||
+            "SAE" in caps || "OWE" in caps
+    }
+
+    /**
+     * Dummy first, then deduped real networks strongest-first.
+     * Hidden networks (empty SSID) and a real network colliding
+     * with the dummy label are dropped; per SSID the strongest
+     * BSS wins.
+     */
+    fun shape(dummyLabel: String, raw: List<Raw>): List<Entry> {
+        val best = LinkedHashMap<String, Raw>()
+        for (r in raw) {
+            if (r.ssid.isEmpty() || r.ssid == dummyLabel) continue
+            val prev = best[r.ssid]
+            if (prev == null || r.rssi > prev.rssi) best[r.ssid] = r
+        }
+        val real = best.values
+            .sortedByDescending { it.rssi }
+            .take(MAX_ENTRIES - 1)
+            .map { Entry(it.ssid, it.rssi, asksPassword(it.capabilities)) }
+        return listOf(Entry(dummyLabel, -40, false)) + real
+    }
 }

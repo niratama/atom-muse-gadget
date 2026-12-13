@@ -5,10 +5,15 @@ import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.InetSocketAddress
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Base64
+import javax.net.ssl.HttpsURLConnection
+import javax.net.ssl.SNIHostName
+import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 
 /**
@@ -23,7 +28,7 @@ import javax.net.ssl.SSLSocketFactory
  */
 class WebSocketException(message: String, val httpStatus: Int = -1) : IOException(message)
 
-class WebSocketClient private constructor(
+class WebSocketClient internal constructor(
     private val socket: Socket,
     private val input: BufferedInputStream,
     private val output: OutputStream
@@ -32,6 +37,17 @@ class WebSocketClient private constructor(
     private val writeLock = Object()
     @Volatile private var closed = false
 
+    // PONG watchdog (0.10.1, review #6): a ping is outstanding from
+    // sendPing() until any frame arrives. receiveBinary() turns an
+    // idle timeout into a disconnect when the outstanding ping is
+    // older than PONG_TIMEOUT_MS, so a half-open connection (NAT /
+    // AP silent drop, no TCP RST) reconnects instead of sitting
+    // "up" forever. PONG_TIMEOUT_MS must stay below the socket
+    // read timeout (20 s in WifiSession): the first idle timeout
+    // after a ping is what enforces it. clockMs is test-injectable.
+    @Volatile private var pingSentAtMs = -1L
+    internal var clockMs: () -> Long = { System.currentTimeMillis() }
+
     /** Send one binary message. */
     fun sendBinary(data: ByteArray) {
         writeFrame(OP_BINARY, data)
@@ -39,16 +55,39 @@ class WebSocketClient private constructor(
 
     fun sendPing() {
         writeFrame(OP_PING, ByteArray(0))
+        pingSentAtMs = clockMs()
     }
 
     /**
      * Block for the next complete binary message. Pings are answered
      * inline. Throws WebSocketException/IOException on close or error.
+     * A SocketTimeoutException escapes only for a clean idle timeout
+     * at a frame boundary with no fragment assembly in flight (the
+     * caller pings and retries); a timeout mid-frame or
+     * mid-fragment is a WebSocketException disconnect, because the
+     * stream position is no longer a frame boundary (review #6).
      */
     fun receiveBinary(): ByteArray {
         var assembled: ByteArrayOutputStream? = null
         while (true) {
-            val frame = readFrame(input)
+            val frame = try {
+                readFrame(input)
+            } catch (e: SocketTimeoutException) {
+                if (assembled != null) {
+                    throw WebSocketException(
+                        "websocket timeout mid-fragment; disconnecting"
+                    )
+                }
+                val pingAt = pingSentAtMs
+                if (pingAt >= 0 && clockMs() - pingAt > PONG_TIMEOUT_MS) {
+                    throw WebSocketException(
+                        "websocket pong timeout (${clockMs() - pingAt}ms); disconnecting"
+                    )
+                }
+                throw e
+            }
+            // Any frame proves the peer is alive (PONG included).
+            pingSentAtMs = -1L
             when (frame.opcode) {
                 OP_BINARY, OP_TEXT -> {
                     if (frame.fin) {
@@ -99,6 +138,9 @@ class WebSocketClient private constructor(
         const val OP_PONG = 10
         private const val MAX_MESSAGE_BYTES = 1024 * 1024
         private const val MAX_FRAME_BYTES = 256 * 1024
+        // See pingSentAtMs: enforced at the first idle read timeout
+        // after a ping, so it must be under that timeout (20 s).
+        internal const val PONG_TIMEOUT_MS = 15_000L
 
         data class Frame(val fin: Boolean, val opcode: Int, val payload: ByteArray)
 
@@ -127,10 +169,27 @@ class WebSocketClient private constructor(
             return out.toByteArray()
         }
 
-        /** Read one frame (server frames are unmasked; masked ones are unmasked anyway). */
+        /**
+         * Read one frame (server frames are unmasked; masked ones
+         * are unmasked anyway). A SocketTimeoutException on the
+         * very first byte propagates as-is (clean idle timeout at
+         * a frame boundary); a timeout anywhere later becomes a
+         * WebSocketException, since the stream is mid-frame and
+         * cannot be resynchronized (review #6).
+         */
         fun readFrame(input: InputStream): Frame {
             val b0 = input.read()
             if (b0 < 0) throw WebSocketException("websocket EOF")
+            try {
+                return readFrameRest(input, b0)
+            } catch (e: SocketTimeoutException) {
+                throw WebSocketException(
+                    "websocket timeout mid-frame; disconnecting"
+                )
+            }
+        }
+
+        private fun readFrameRest(input: InputStream, b0: Int): Frame {
             val b1 = input.read()
             if (b1 < 0) throw WebSocketException("websocket EOF")
             val fin = (b0 and 0x80) != 0
@@ -187,52 +246,78 @@ class WebSocketClient private constructor(
             timeoutMs: Int = 20_000
         ): WebSocketClient {
             val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
-            val socket = factory.createSocket(host, port)
-            socket.soTimeout = timeoutMs
-            val input = BufferedInputStream(socket.getInputStream())
-            val output = socket.getOutputStream()
-            val random = SecureRandom()
-            val keyBytes = ByteArray(16).also { random.nextBytes(it) }
-            val key = Base64.getEncoder().encodeToString(keyBytes)
-            val req = StringBuilder()
-            req.append("GET $path HTTP/1.1\r\n")
-            req.append("Host: $host\r\n")
-            req.append("Upgrade: websocket\r\n")
-            req.append("Connection: Upgrade\r\n")
-            req.append("Sec-WebSocket-Key: $key\r\n")
-            req.append("Sec-WebSocket-Version: 13\r\n")
-            for ((k, v) in headers) req.append("$k: $v\r\n")
-            req.append("\r\n")
-            output.write(req.toString().toByteArray(Charsets.US_ASCII))
-            output.flush()
-
-            val statusLine = readHttpLine(input)
-            val status = statusLine.split(" ").getOrNull(1)?.toIntOrNull() ?: -1
-            var accept: String? = null
-            while (true) {
-                val line = readHttpLine(input)
-                if (line.isEmpty()) break
-                val idx = line.indexOf(':')
-                if (idx > 0 && line.substring(0, idx).trim()
-                        .equals("Sec-WebSocket-Accept", ignoreCase = true)
-                ) {
-                    accept = line.substring(idx + 1).trim()
+            val socket = factory.createSocket() as SSLSocket
+            try {
+                // Hostname verification is NOT on by default for a
+                // raw SSLSocket (review #1): without it any CA-signed
+                // cert passes, and the Noise XX initiator pins no
+                // server static key, so TLS + the per-VM bearer are
+                // the identity. Ask JSSE for HTTPS endpoint
+                // identification (with SNI) and still verify
+                // explicitly after the handshake.
+                socket.sslParameters = socket.sslParameters.apply {
+                    endpointIdentificationAlgorithm = "HTTPS"
+                    if (host.firstOrNull()?.isDigit() != true) {
+                        serverNames = listOf(SNIHostName(host))
+                    }
                 }
-            }
-            if (status != 101) {
+                socket.connect(InetSocketAddress(host, port), timeoutMs)
+                socket.soTimeout = timeoutMs
+                socket.startHandshake()
+                if (!HttpsURLConnection.getDefaultHostnameVerifier()
+                        .verify(host, socket.session)
+                ) {
+                    throw WebSocketException("TLS hostname verification failed")
+                }
+                val input = BufferedInputStream(socket.getInputStream())
+                val output = socket.getOutputStream()
+                val random = SecureRandom()
+                val keyBytes = ByteArray(16).also { random.nextBytes(it) }
+                val key = Base64.getEncoder().encodeToString(keyBytes)
+                val req = StringBuilder()
+                req.append("GET $path HTTP/1.1\r\n")
+                req.append("Host: $host\r\n")
+                req.append("Upgrade: websocket\r\n")
+                req.append("Connection: Upgrade\r\n")
+                req.append("Sec-WebSocket-Key: $key\r\n")
+                req.append("Sec-WebSocket-Version: 13\r\n")
+                for ((k, v) in headers) req.append("$k: $v\r\n")
+                req.append("\r\n")
+                output.write(req.toString().toByteArray(Charsets.US_ASCII))
+                output.flush()
+
+                val statusLine = readHttpLine(input)
+                val status = statusLine.split(" ").getOrNull(1)?.toIntOrNull() ?: -1
+                var accept: String? = null
+                while (true) {
+                    val line = readHttpLine(input)
+                    if (line.isEmpty()) break
+                    val idx = line.indexOf(':')
+                    if (idx > 0 && line.substring(0, idx).trim()
+                            .equals("Sec-WebSocket-Accept", ignoreCase = true)
+                    ) {
+                        accept = line.substring(idx + 1).trim()
+                    }
+                }
+                if (status != 101) {
+                    throw WebSocketException(
+                        "websocket upgrade refused: HTTP $status", status
+                    )
+                }
+                val expected = Base64.getEncoder().encodeToString(
+                    MessageDigest.getInstance("SHA-1")
+                        .digest((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+                            .toByteArray(Charsets.US_ASCII))
+                )
+                if (accept != expected) {
+                    throw WebSocketException("websocket accept key mismatch")
+                }
+                return WebSocketClient(socket, input, output)
+            } catch (e: Exception) {
+                // No FD leak on connect/handshake/upgrade failure.
                 try { socket.close() } catch (_: Exception) {}
-                throw WebSocketException("websocket upgrade refused: HTTP $status", status)
+                throw e
             }
-            val expected = Base64.getEncoder().encodeToString(
-                MessageDigest.getInstance("SHA-1")
-                    .digest((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
-                        .toByteArray(Charsets.US_ASCII))
-            )
-            if (accept != expected) {
-                try { socket.close() } catch (_: Exception) {}
-                throw WebSocketException("websocket accept key mismatch")
-            }
-            return WebSocketClient(socket, input, output)
         }
 
         private fun readHttpLine(input: InputStream): String {

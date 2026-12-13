@@ -253,9 +253,15 @@ object NoiseEnvelope {
     }
 
     private fun decodeServiceFrame(data: ByteArray): Frame? {
+        // Protobuf field order is not guaranteed (review #12):
+        // collect stream_id and the oneof payload first, decode
+        // the payload only once the whole frame has been read, so
+        // a response/body_chunk/reset that precedes stream_id
+        // still gets its real stream id instead of 0.
         val r = ProtoWire.Reader(data)
         var streamId = 0L
-        var frame: Frame? = null
+        var payloadField = 0
+        var payload = ByteArray(0)
         while (!r.atEnd()) {
             val (field, wire) = r.readKey()
             when (field) {
@@ -268,22 +274,20 @@ object NoiseEnvelope {
                     r.readDelimited()
                     throw NoiseException("NoiseTransport: unexpected request frame from server")
                 }
-                3 -> {
-                    r.expectWire(wire, ProtoWire.DELIMITED, "ServiceFrame.response")
-                    frame = decodeResponse(streamId, r.readDelimited())
-                }
-                4 -> {
-                    r.expectWire(wire, ProtoWire.DELIMITED, "ServiceFrame.body_chunk")
-                    frame = decodeBodyChunk(streamId, r.readDelimited())
-                }
-                5 -> {
-                    r.expectWire(wire, ProtoWire.DELIMITED, "ServiceFrame.reset")
-                    frame = decodeReset(streamId, r.readDelimited())
+                3, 4, 5 -> {
+                    r.expectWire(wire, ProtoWire.DELIMITED, "ServiceFrame.payload")
+                    payloadField = field
+                    payload = r.readDelimited()
                 }
                 else -> r.skip(wire)
             }
         }
-        return frame
+        return when (payloadField) {
+            3 -> decodeResponse(streamId, payload)
+            4 -> decodeBodyChunk(streamId, payload)
+            5 -> decodeReset(streamId, payload)
+            else -> null
+        }
     }
 
     private fun decodeResponse(streamId: Long, data: ByteArray): Response {
@@ -457,7 +461,9 @@ class NoiseTransport(
 ) {
     private val decoder = NoiseFraming.Decoder()
     private var nextStreamId = 1L
-    private var dead = false
+    // Written by whichever thread hits a failure first (read loop
+    // decrypt, voice-send encrypt), read by both (review #12).
+    @Volatile private var dead = false
 
     data class Encrypted(val streamId: Long, val frames: List<ByteArray>)
 

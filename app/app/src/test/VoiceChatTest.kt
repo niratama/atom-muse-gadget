@@ -363,8 +363,39 @@ private fun trackerTests() {
     t.endTurn()
 }
 
+private fun stripControlsTests() {
+    // Review #8: valid surrogate pairs (emoji) survive; lone
+    // surrogates and C0/C1 controls drop; tab/newline stay.
+    check("strip: emoji pair kept",
+        stripControls("a\uD83D\uDE00b") == "a\uD83D\uDE00b")
+    check("strip: lone high surrogate dropped",
+        stripControls("a\uD83Db") == "ab")
+    check("strip: lone low surrogate dropped",
+        stripControls("a\uDE00b") == "ab")
+    check("strip: controls dropped, tab/newline kept",
+        stripControls("a\u0001\u007fb\tc\nd") == "ab\tc\nd")
+    check("strip: japanese untouched",
+        stripControls("こんにちは") == "こんにちは")
+}
+
+private fun pendingRequestTests() {
+    // Review #12: response body accumulation is capped.
+    val pending = WifiSession.PendingRequest()
+    val chunk = ByteArray(600 * 1024) { 0x61 }
+    pending.onFrame(NoiseEnvelope.BodyChunk(1, chunk, false))
+    check("pending: under cap not overflow", !pending.overflow)
+    pending.onFrame(NoiseEnvelope.BodyChunk(1, chunk, false))
+    check("pending: over cap overflows", pending.overflow)
+    check("pending: overflow completes wait", pending.await(0))
+    val ok = WifiSession.PendingRequest()
+    ok.onFrame(NoiseEnvelope.Response(1, 200, emptyList(), "ok".toByteArray(), true))
+    check("pending: normal response", ok.status == 200 && ok.bodyText() == "ok" && !ok.overflow)
+}
+
 fun main() {
     wavTests()
+    pendingRequestTests()
+    stripControlsTests()
     payloadTests()
     trackerTests()
     println("checks=$checks failures=$failures")

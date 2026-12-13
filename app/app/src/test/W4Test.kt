@@ -165,8 +165,61 @@ private fun tokenKeyTests() {
             listOf("wifi_access_token", "wifi_refresh_token"))
 }
 
+private fun reviewFixTests() {
+    // BOOT_COUNT-strict PTT check (review, low): previous boot's
+    // small elapsed must not read as seen after a long uptime.
+    check("ptt bootcount: same boot seen",
+        W4Policy.pttSeenThisBoot(60_000, 3_600_000, lastBootCount = 5, nowBootCount = 5))
+    check("ptt bootcount: previous boot not seen despite uptime",
+        !W4Policy.pttSeenThisBoot(60_000, 3_600_000, lastBootCount = 4, nowBootCount = 5))
+    check("ptt bootcount: unknown counts fall back to elapsed",
+        W4Policy.pttSeenThisBoot(60_000, 120_000, lastBootCount = -1, nowBootCount = -1))
+    check("ptt bootcount: warning after reboot",
+        W4Policy.pttWarning(true, 60_000, 3_600_000, lastBootCount = 4, nowBootCount = 5))
+
+    // Refresh failure classification (review #4).
+    check("refresh: 401 is auth", WifiSessionPolicy.refreshFailureIsAuth(401))
+    check("refresh: 403 is auth", WifiSessionPolicy.refreshFailureIsAuth(403))
+    check("refresh: 500 is transient", !WifiSessionPolicy.refreshFailureIsAuth(500))
+    check("refresh: transport failure is transient",
+        !WifiSessionPolicy.refreshFailureIsAuth(null))
+    check("refresh: 200 is not auth failure",
+        !WifiSessionPolicy.refreshFailureIsAuth(200))
+
+    // wifi_scan shaping: dummy first, dedupe strongest, sort,
+    // hidden/label collision dropped, secure from capabilities.
+    val shaped = WifiScanPolicy.shape(
+        "Use current connection",
+        listOf(
+            WifiScanPolicy.Raw("home", -70, "[WPA2-PSK-CCMP][ESS]"),
+            WifiScanPolicy.Raw("home", -50, "[WPA2-PSK-CCMP][ESS]"),
+            WifiScanPolicy.Raw("cafe", -60, "[ESS]"),
+            WifiScanPolicy.Raw("", -40, "[WPA2-PSK-CCMP][ESS]"),
+            WifiScanPolicy.Raw("Use current connection", -30, "[ESS]"),
+            WifiScanPolicy.Raw("office", -80, "[WPA2-EAP-CCMP][ESS]")
+        )
+    )
+    check("scan: dummy first",
+        shaped.first().ssid == "Use current connection" &&
+            shaped.first().rssi == -40 && !shaped.first().secure)
+    check("scan: dedupe+sort+drop",
+        shaped.map { it.ssid } ==
+            listOf("Use current connection", "home", "cafe", "office"))
+    check("scan: strongest BSS wins", shaped[1].rssi == -50)
+    check("scan: secure flags",
+        shaped[1].secure && !shaped[2].secure && shaped[3].secure)
+    val many = WifiScanPolicy.shape(
+        "Use current connection",
+        (1..40).map { WifiScanPolicy.Raw("net$it", -it, "[ESS]") }
+    )
+    check("scan: capped at ESP32 max", many.size == WifiScanPolicy.MAX_ENTRIES)
+    check("scan: empty cache is dummy only",
+        WifiScanPolicy.shape("Use current connection", emptyList()).size == 1)
+}
+
 fun main() {
     bootTests()
+    reviewFixTests()
     adapterTests()
     captureAbortTests()
     networkTests()

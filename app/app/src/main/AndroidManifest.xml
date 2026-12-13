@@ -18,6 +18,8 @@
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <!-- W0 Wi-Fi provisioning (0.7.0): read current SSID for the setup flow -->
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <!-- 0.10.1 wifi_scan: refresh Android's scan cache (results read from cache) -->
+    <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- W1 Wi-Fi Noise session (0.8.0): fetch_vms HTTPS + WSS to the VM -->
     <uses-permission android:name="android.permission.INTERNET" />

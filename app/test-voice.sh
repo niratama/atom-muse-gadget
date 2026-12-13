@@ -17,6 +17,12 @@ mkdir -p "$OUT"
   -d "$OUT/voice-test.jar" \
   "$SRC/Pairing.kt" \
   "$SRC/VoiceChat.kt" \
+  "$SRC/X25519.kt" \
+  "$SRC/NoiseXx.kt" \
+  "$SRC/NoiseProto.kt" \
+  "$SRC/WebSocketClient.kt" \
+  "$SRC/Resilience.kt" \
+  "$SRC/WifiSession.kt" \
   "$APP_DIR/app/src/test/VoiceChatTest.kt"
 
 java -cp "$OUT/voice-test.jar:$HOME/tools/kotlinc/lib/kotlin-stdlib.jar" \

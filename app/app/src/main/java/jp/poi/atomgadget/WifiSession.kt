@@ -43,6 +43,12 @@ class WifiSession(
     private val storeWifiTokens: (access: String, refresh: String) -> Unit,
     private val onState: (up: Boolean, detail: String) -> Unit,
     private val onReply: (String) -> Unit,
+    // 0.10.1 (review #2): fired exactly once per posted voice
+    // turn, on every ending (reply presented, empty, ack
+    // timeout/non-2xx/unparseable/unbound, send failure, session
+    // teardown mid-turn), so the runtime can release the memo
+    // wake lock on paths where onReply never runs.
+    private val onTurnEnded: () -> Unit = {},
     private val log: (String) -> Unit
 ) {
     data class Config(
@@ -81,6 +87,8 @@ class WifiSession(
     private val tracker = ChatTurnTracker()
     private val trackerLock = Any()
     @Volatile private var turnPresented = true
+    /** Guarded by trackerLock: onTurnEnded still owed for this turn. */
+    private var turnCallbackPending = false
 
     fun isUp(): Boolean = up
     fun isRunning(): Boolean = supervisorRunning
@@ -95,22 +103,32 @@ class WifiSession(
             log("wifi-session: reconnect requested ($reason); waking supervisor")
             // A start racing a stop (supervisor still winding down)
             // cancels the stop instead of being swallowed by it.
+            // wakeRequested doubles as the restart request if the
+            // supervisor is already on its way out (review #3):
+            // supervise()'s finally re-checks it under this same
+            // lock and respawns instead of exiting supervisorless.
             stopRequested = false
             wakeRequested = true
             synchronized(wakeLock) { wakeLock.notifyAll() }
             return false
         }
         stopRequested = false
+        spawnSupervisorLocked(reason)
+        return true
+    }
+
+    /** Caller holds this object's lock (start / supervise finally). */
+    private fun spawnSupervisorLocked(reason: String) {
         supervisorRunning = true
         Thread({ supervise(reason) }, "wifi-session").also {
             it.isDaemon = true
             it.start()
         }
-        return true
     }
 
     fun stop() {
         stopRequested = true
+        wakeRequested = false
         synchronized(wakeLock) { wakeLock.notifyAll() }
         try { ws?.close() } catch (_: Exception) {}
     }
@@ -206,9 +224,27 @@ class WifiSession(
                 backoffMs = minOf(backoffMs * 2, MAX_BACKOFF_MS)
             }
         } finally {
-            supervisorRunning = false
-            setUp(false, "stopped")
-            log("wifi-session: supervisor stopped")
+            // Exit decision atomic with start() (review #3): a
+            // start/wake that landed while this supervisor was
+            // winding down (stop cancelled, or an auth/no-creds/
+            // give-up return racing a manual start) respawns a
+            // fresh supervisor instead of being lost.
+            val respawn = synchronized(this) {
+                if (wakeRequested && !stopRequested) {
+                    wakeRequested = false
+                    spawnSupervisorLocked("restart after supervisor exit")
+                    true
+                } else {
+                    supervisorRunning = false
+                    false
+                }
+            }
+            if (respawn) {
+                log("wifi-session: supervisor restarting (start raced exit)")
+            } else {
+                setUp(false, "stopped")
+                log("wifi-session: supervisor stopped")
+            }
         }
     }
 
@@ -240,8 +276,21 @@ class WifiSession(
         var (vms, status) = fetchVms(apiRoot, access)
         if (status == 401) {
             log("wifi-session: fetch_vms 401; refreshing device token")
-            val tokens = refreshTokens(apiRoot, refresh, cfg)
-                ?: return AttemptResult.AUTH_FAILED
+            val refreshed = refreshTokens(apiRoot, refresh, cfg)
+            // Only an explicit auth refusal kills the supervisor;
+            // a transient refresh failure (Wi-Fi blip, 5xx) stays
+            // on the backoff retry path (review #4).
+            val tokens = refreshed.tokens ?: return if (
+                WifiSessionPolicy.refreshFailureIsAuth(refreshed.httpStatus)
+            ) {
+                AttemptResult.AUTH_FAILED
+            } else {
+                log(
+                    "wifi-session: token refresh failed transiently " +
+                        "(status=${refreshed.httpStatus}); will retry"
+                )
+                AttemptResult.FAILED
+            }
             access = tokens.first
             refresh = tokens.second
             storeWifiTokens(access, refresh)
@@ -284,17 +333,23 @@ class WifiSession(
             transport = tp
             log("wifi-session: Noise handshake OK")
 
-            val control = synchronized(sendLock) {
-                tp.startStreamRequest(
-                    "POST", CONTROL_PATH, service = NoiseEnvelope.SERVICE_GADGET
-                ).also { enc -> enc.frames.forEach { client.sendBinary(it) } }
-            }
-            controlStreamId = control.streamId
             val registerId = UUID.randomUUID().toString()
             val decoder = ControlMessageDecoder()
-            handlers[control.streamId] = { frame ->
-                onControlFrame(client, tp, control.streamId, registerId, decoder, frame)
+            // Handler needs the stream id, which encryption
+            // allocates; a one-element holder breaks the cycle
+            // while still registering before the send.
+            val controlId = longArrayOf(-1L)
+            val control = sendWithHandler(
+                client,
+                { frame ->
+                    onControlFrame(client, tp, controlId[0], registerId, decoder, frame)
+                }
+            ) {
+                tp.startStreamRequest(
+                    "POST", CONTROL_PATH, service = NoiseEnvelope.SERVICE_GADGET
+                ).also { controlId[0] = it.streamId }
             }
+            controlStreamId = control.streamId
             val registerJson = MiniJson.stringify(registerMessage(registerId))
             sendControlMessage(client, tp, control.streamId, registerJson)
             log("wifi-session: link.register sent (id=$registerId, ${registerJson.length} chars)")
@@ -318,7 +373,7 @@ class WifiSession(
             subscribeStreamId = -1
             subscribeOpen = false
             handlers.clear()
-            synchronized(trackerLock) { tracker.endTurn() }
+            finishTurn()
             try { client.close() } catch (_: Exception) {}
             if (ws === client) ws = null
         }
@@ -359,6 +414,30 @@ class WifiSession(
             NoiseEnvelope.Header("x-app-id", "musegadget")
         )
 
+    /**
+     * Encrypt, register the response handler, then send — all
+     * under sendLock (review #3). Registering after sendBinary
+     * raced the read loop: a fast response found no handler and
+     * was dropped, leaving the sender to time out. The handler
+     * is in place before any frame reaches the wire; a send
+     * failure unregisters it again.
+     */
+    private fun sendWithHandler(
+        client: WebSocketClient,
+        handler: (NoiseEnvelope.Frame) -> Unit,
+        encrypt: () -> NoiseTransport.Encrypted
+    ): NoiseTransport.Encrypted = synchronized(sendLock) {
+        val enc = encrypt()
+        handlers[enc.streamId] = handler
+        try {
+            for (frame in enc.frames) client.sendBinary(frame)
+        } catch (e: Exception) {
+            handlers.remove(enc.streamId)
+            throw e
+        }
+        enc
+    }
+
     /** Encrypt + send atomically: nonce order must match wire order. */
     private fun sendEncrypted(client: WebSocketClient, frames: () -> List<ByteArray>) {
         synchronized(sendLock) {
@@ -391,20 +470,8 @@ class WifiSession(
 
     private fun openSubscribe(client: WebSocketClient, tp: NoiseTransport) {
         val body = "{}".toByteArray(Charsets.UTF_8)
-        val enc = synchronized(sendLock) {
-            tp.encryptHttpRequest(
-                "POST", SUBSCRIBE_PATH, body,
-                headers = httpHeaders(
-                    listOf(
-                        NoiseEnvelope.Header("Content-Type", "application/json"),
-                        NoiseEnvelope.Header("Accept", "application/x-ndjson")
-                    )
-                )
-            ).also { e -> e.frames.forEach { client.sendBinary(it) } }
-        }
-        subscribeStreamId = enc.streamId
         val ndjson = NdjsonDecoder()
-        handlers[enc.streamId] = { frame ->
+        val enc = sendWithHandler(client, { frame ->
             when (frame) {
                 is NoiseEnvelope.Response -> {
                     if (frame.status in 200..299) {
@@ -420,8 +487,21 @@ class WifiSession(
                         )
                     }
                     if (frame.body.isNotEmpty()) onChatBytes(ndjson, frame.body)
+                    if (frame.endBody) {
+                        // Server ended the subscription cleanly;
+                        // without this the next memo never
+                        // re-subscribes (review #12).
+                        subscribeOpen = false
+                        log("wifi-session: chat subscribe ended (endBody)")
+                    }
                 }
-                is NoiseEnvelope.BodyChunk -> onChatBytes(ndjson, frame.data)
+                is NoiseEnvelope.BodyChunk -> {
+                    onChatBytes(ndjson, frame.data)
+                    if (frame.endBody) {
+                        subscribeOpen = false
+                        log("wifi-session: chat subscribe ended (endBody)")
+                    }
+                }
                 is NoiseEnvelope.Reset -> {
                     subscribeOpen = false
                     log(
@@ -430,7 +510,18 @@ class WifiSession(
                     )
                 }
             }
+        }) {
+            tp.encryptHttpRequest(
+                "POST", SUBSCRIBE_PATH, body,
+                headers = httpHeaders(
+                    listOf(
+                        NoiseEnvelope.Header("Content-Type", "application/json"),
+                        NoiseEnvelope.Header("Accept", "application/x-ndjson")
+                    )
+                )
+            )
         }
+        subscribeStreamId = enc.streamId
         log("wifi-session: chat subscribe requested (stream=${enc.streamId})")
     }
 
@@ -531,6 +622,27 @@ class WifiSession(
      * bounded wait expires. 0.9.0 discarded empty turns on
      * complete() alone (~3 s quiet), before replies arrived.
      */
+    /**
+     * End the current turn and fire onTurnEnded exactly once
+     * (review #2). Every sendVoiceMemo exit and the session
+     * teardown funnel through here; checkTurnComplete presents
+     * first, then calls this. Safe to call redundantly.
+     */
+    private fun finishTurn() {
+        val notify = synchronized(trackerLock) {
+            tracker.endTurn()
+            turnPresented = true
+            val owed = turnCallbackPending
+            turnCallbackPending = false
+            owed
+        }
+        if (notify) {
+            try { onTurnEnded() } catch (e: Exception) {
+                log("wifi-session: onTurnEnded threw: ${e.message}")
+            }
+        }
+    }
+
     private fun checkTurnComplete() {
         val text: String?
         val reason: String
@@ -542,19 +654,25 @@ class WifiSession(
                 tracker.timedOut() -> "timeout"
                 else -> return
             }
+            // Claim presentation under the lock so ticker and
+            // event paths cannot both present; finishTurn (after
+            // onReply) fires onTurnEnded exactly once.
             turnPresented = true
             text = tracker.replyText()
             log(
                 "wifi-session: voice turn ending reason=$reason " +
                     tracker.debugState()
             )
-            tracker.endTurn()
         }
-        if (text.isNullOrEmpty()) {
-            log("wifi-session: voice turn complete, no reply text ($reason)")
-        } else {
-            log("wifi-session: voice reply presented (len=${text.length}, $reason)")
-            onReply(text)
+        try {
+            if (text.isNullOrEmpty()) {
+                log("wifi-session: voice turn complete, no reply text ($reason)")
+            } else {
+                log("wifi-session: voice reply presented (len=${text.length}, $reason)")
+                onReply(text)
+            }
+        } finally {
+            finishTurn()
         }
     }
 
@@ -586,6 +704,7 @@ class WifiSession(
             }
             tracker.beginTurn()
             turnPresented = false
+            turnCallbackPending = true
         }
         Thread({ sendVoiceMemo(client, tp, wav) }, "wifi-voice-send").also {
             it.isDaemon = true
@@ -609,16 +728,17 @@ class WifiSession(
             if (body.size > MAX_INLINE_REQUEST_BYTES) {
                 // Chunked upload (link_client.py _request): stream
                 // request, then 16 KiB body chunks, end on the last.
-                val enc = synchronized(sendLock) {
+                // Handler registered before the request frame is
+                // sent (review #3).
+                val enc = sendWithHandler(client, pending::onFrame) {
                     tp.startStreamRequest(
                         "POST", CHAT_PATH,
                         headers = httpHeaders(
                             listOf(NoiseEnvelope.Header("Content-Type", "application/json"))
                         )
-                    ).also { e -> e.frames.forEach { client.sendBinary(it) } }
+                    )
                 }
                 streamId = enc.streamId
-                handlers[streamId] = pending::onFrame
                 var offset = 0
                 while (offset < body.size) {
                     val end = minOf(offset + REQUEST_CHUNK_BYTES, body.size)
@@ -629,23 +749,26 @@ class WifiSession(
                     offset = end
                 }
             } else {
-                val enc = synchronized(sendLock) {
+                val enc = sendWithHandler(client, pending::onFrame) {
                     tp.encryptHttpRequest(
                         "POST", CHAT_PATH, body,
                         headers = httpHeaders(
                             listOf(NoiseEnvelope.Header("Content-Type", "application/json"))
                         )
-                    ).also { e -> e.frames.forEach { client.sendBinary(it) } }
+                    )
                 }
                 streamId = enc.streamId
-                handlers[streamId] = pending::onFrame
             }
             val acked = pending.await(REQUEST_TIMEOUT_MS)
             handlers.remove(streamId)
             if (!acked) {
                 log("wifi-session: voice memo ack timeout (${REQUEST_TIMEOUT_MS}ms)")
-                synchronized(trackerLock) { tracker.endTurn() }
-                turnPresented = true
+                finishTurn()
+                return
+            }
+            if (pending.overflow) {
+                log("wifi-session: voice memo ack body exceeded cap; dropping turn")
+                finishTurn()
                 return
             }
             val status = pending.status
@@ -656,16 +779,14 @@ class WifiSession(
                     "in ${System.currentTimeMillis() - startedMs}ms"
             )
             if (status !in 200..299) {
-                synchronized(trackerLock) { tracker.endTurn() }
-                turnPresented = true
+                finishTurn()
                 return
             }
             val response = try {
                 MiniJson.parseObject(responseText)
             } catch (e: Exception) {
                 log("wifi-session: voice memo ack unparseable")
-                synchronized(trackerLock) { tracker.endTurn() }
-                turnPresented = true
+                finishTurn()
                 return
             }
             val bound = synchronized(trackerLock) { tracker.acknowledge(response) }
@@ -681,8 +802,7 @@ class WifiSession(
                     "sessionLen=${ackIdLen("session_id")})"
             )
             if (!bound) {
-                synchronized(trackerLock) { tracker.endTurn() }
-                turnPresented = true
+                finishTurn()
                 return
             }
             // 404-ordering recovery: subscription refused before the
@@ -697,27 +817,45 @@ class WifiSession(
                 "wifi-session: voice memo failed " +
                     "(${e.javaClass.simpleName}: ${e.message})"
             )
-            synchronized(trackerLock) { tracker.endTurn() }
-            turnPresented = true
+            finishTurn()
         }
     }
 
-    /** Collects one request's response until endBody (or reset). */
-    private class PendingRequest {
+    /**
+     * Collects one request's response until endBody (or reset).
+     * Body accumulation is capped (review #12): past the cap the
+     * request completes as overflow instead of OOMing on a
+     * pathological response.
+     */
+    internal class PendingRequest {
         private val latch = CountDownLatch(1)
         @Volatile var status: Int = -1
             private set
+        @Volatile var overflow: Boolean = false
+            private set
         private val body = ByteArrayOutputStream()
+
+        private fun append(data: ByteArray) {
+            synchronized(body) {
+                if (overflow) return
+                if (body.size() + data.size > MAX_PENDING_BODY_BYTES) {
+                    overflow = true
+                    latch.countDown()
+                    return
+                }
+                body.write(data)
+            }
+        }
 
         fun onFrame(frame: NoiseEnvelope.Frame) {
             when (frame) {
                 is NoiseEnvelope.Response -> {
                     status = frame.status
-                    synchronized(body) { body.write(frame.body) }
+                    append(frame.body)
                     if (frame.endBody) latch.countDown()
                 }
                 is NoiseEnvelope.BodyChunk -> {
-                    synchronized(body) { body.write(frame.data) }
+                    append(frame.data)
                     if (frame.endBody) latch.countDown()
                 }
                 is NoiseEnvelope.Reset -> latch.countDown()
@@ -934,8 +1072,14 @@ class WifiSession(
         return vms to status
     }
 
-    /** Rotate via refresh token; returns (access, refresh) or null. */
-    private fun refreshTokens(root: String, refreshToken: String, cfg: Config): Pair<String, String>? {
+    /** Refresh outcome: tokens, or the HTTP status that failed (null = transport). */
+    private class RefreshResult(
+        val tokens: Pair<String, String>?,
+        val httpStatus: Int?
+    )
+
+    /** Rotate via refresh token; status distinguishes auth death from a blip. */
+    private fun refreshTokens(root: String, refreshToken: String, cfg: Config): RefreshResult {
         // Apps may hand over refresh tokens already carrying the
         // hatch_refresh: prefix; doubling it is rejected (muse_api.py).
         val raw = refreshToken.substringAfterLast(':')
@@ -953,17 +1097,17 @@ class WifiSession(
             )
         } catch (e: Exception) {
             log("wifi-session: token refresh transport failure: ${e.message}")
-            return null
+            return RefreshResult(null, null)
         }
         if (status != 200) {
             log("wifi-session: token refresh HTTP $status")
-            return null
+            return RefreshResult(null, status)
         }
         val data = try {
             MiniJson.parseObject(body)
         } catch (e: Exception) {
             log("wifi-session: token refresh unparseable response")
-            return null
+            return RefreshResult(null, status)
         }
         @Suppress("UNCHECKED_CAST")
         val payload = (data["payload"] as? Map<String, Any?>) ?: data
@@ -971,13 +1115,13 @@ class WifiSession(
         val refresh = payload["refresh_token"] as? String
         if (access.isNullOrEmpty() || refresh.isNullOrEmpty()) {
             log("wifi-session: token refresh response missing tokens")
-            return null
+            return RefreshResult(null, status)
         }
         log(
             "wifi-session: token refresh OK (access len=${access.length}, " +
                 "refresh len=${refresh.length}; stored to wifi_* keys only)"
         )
-        return access to refresh
+        return RefreshResult(access to refresh, status)
     }
 
     /**
@@ -1044,7 +1188,7 @@ class WifiSession(
         private const val SUBSCRIBE_PATH = "/chat/subscribe"
         // Kept in step with GadgetRuntime.VERSION by hand (this
         // file stays Android-free for the JVM tests).
-        private const val USER_AGENT = "atomgadget/0.10.0-w4 (Unihertz Atom; Android 9)"
+        private const val USER_AGENT = "atomgadget/0.10.1 (Unihertz Atom; Android 9)"
         private const val PING_INTERVAL_MS = 20_000L
         private const val MAX_REDIRECTS = 5
         private const val MAX_CONTROL_MESSAGE_BYTES = 256 * 1024
@@ -1053,6 +1197,7 @@ class WifiSession(
         private const val MAX_INLINE_REQUEST_BYTES = 64 * 1024
         private const val REQUEST_CHUNK_BYTES = 16 * 1024
         private const val REQUEST_TIMEOUT_MS = 60_000L
+        internal const val MAX_PENDING_BODY_BYTES = 1024 * 1024
         // Supervisor backoff (W2-lite): 5 s doubling to 60 s, give
         // up after 20 consecutive failures without a stable session.
         private const val INITIAL_BACKOFF_MS = 5_000L

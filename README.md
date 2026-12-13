@@ -4,10 +4,19 @@
 Android アプリです。公式の Muse Gadget SDK（ESP32 / Linux 向け）のプロトコルを
 調査し、Android アプリとして再実装しました。
 
-側面の PTT ボタンを押して話しかける、電話中継型（Atom ⇄ スマートフォンの
-Muse アプリ）のガジェットです。
+側面の PTT ボタンを押して話しかけるガジェットです。Phase 1 は電話中継型
+（Atom ⇄ スマートフォンの Muse アプリ、BLE）、Phase 2 で Atom 自身の
+Wi-Fi から直接 Noise セッションを張る直結型になりました（BLE は
+フォールバックとして併存）。
 
-## 状態（2026-12-12、v0.5.0-m2）
+## 状態（2026-12-13、v0.10.1）
+
+- Phase 2 Wi-Fi 直結: wifi 申告（W0）、X25519 + Noise XX セッションと
+  link.register（W1）、ボイスメモ往復＋返信表示・日本語 TTS（W3）、
+  ブート自動開始・BT/Wi-Fi 復旧などの実用化（W4）まで実機確認済み
+- BLE 経路の実効上限は約 420 B/s（DLE 未交渉・接続間隔 48.75 ms、
+  HCI スヌープで確定）。リアルタイム音声は Wi-Fi 経路が本命
+- 以下は Phase 1 時点の記録（2026-12-12、v0.5.0-m2）
 
 - ペアリング v5（ECDH + AES-256-GCM、PTT 押下による確認）: 実機で完走
 - provision_v2 による資格情報の受け取り・保存: 完了
@@ -45,7 +54,9 @@ Gradle は使わず、`app/build-manual.sh` が kotlinc → d8 → aapt2 → apk
 
 ベクトル検証は `app/test-pairing.sh` / `app/test-mg.sh` で、公式 SDK の
 テストベクトルを参照します（SDK のクローンが別途必要です）。
-LC3 エンコーダのスモーク検証は `app/test-lc3.sh` です。
+LC3 は `app/test-lc3.sh`、Noise 相互運用は `app/test-noise.sh`、
+ボイスメモ／返信追跡は `app/test-voice.sh`、W4 判定ロジックは
+`app/test-w4.sh` です。
 
 ## ライセンスと出典
 

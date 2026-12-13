@@ -102,14 +102,27 @@ object VoiceMemo {
     }
 }
 
-/** muse_turn.py _strip_controls: C0/C1 except tab/newline, lone surrogates. */
+/**
+ * muse_turn.py _strip_controls: C0/C1 except tab/newline, lone
+ * surrogates. Valid surrogate pairs (emoji etc.) are kept — the
+ * 0.10.0 version dropped every surrogate code unit, silently
+ * deleting all astral characters (review #8).
+ */
 internal fun stripControls(text: String): String {
     val sb = StringBuilder(text.length)
-    for (c in text) {
+    var i = 0
+    while (i < text.length) {
+        val c = text[i]
         val code = c.code
-        val drop = (code < 0x20 && c != '\t' && c != '\n') ||
-            code in 0x7f..0x9f || code in 0xd800..0xdfff
-        if (!drop) sb.append(c)
+        when {
+            Character.isHighSurrogate(c) &&
+                i + 1 < text.length && Character.isLowSurrogate(text[i + 1]) -> {
+                sb.append(c); sb.append(text[i + 1]); i += 2
+            }
+            (code < 0x20 && c != '\t' && c != '\n') ||
+                code in 0x7f..0x9f || code in 0xd800..0xdfff -> i++
+            else -> { sb.append(c); i++ }
+        }
     }
     return sb.toString()
 }

@@ -1,6 +1,11 @@
 package jp.poi.atomgadget
 
+import java.io.BufferedInputStream
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
+import java.net.Socket
+import java.net.SocketTimeoutException
 import kotlin.system.exitProcess
 
 /**
@@ -105,6 +110,98 @@ private fun protoTests() {
     )
     val bigRead = WebSocketClient.readFrame(ByteArrayInputStream(bigFrame))
     check("ws big frame roundtrip", bigRead.payload.contentEquals(bigPayload))
+
+    // Review #12: response field before stream_id still decodes
+    // with the real stream id (protobuf order is not guaranteed).
+    var reordered = ProtoWire.bytesField(3, inner)
+    reordered += ProtoWire.int64Field(1, 7)
+    val decodedReordered =
+        NoiseEnvelope.decodeServiceResponse(ProtoWire.bytesField(1, reordered))
+    check(
+        "response decode field order",
+        decodedReordered is NoiseEnvelope.Response &&
+            decodedReordered.streamId == 7L && decodedReordered.status == 200
+    )
+}
+
+/** InputStream that serves [bytes] then times out like a socket. */
+private class TimeoutAfterInputStream(private val bytes: ByteArray) : InputStream() {
+    private var pos = 0
+    override fun read(): Int {
+        if (pos >= bytes.size) throw SocketTimeoutException("read timed out")
+        return bytes[pos++].toInt() and 0xff
+    }
+    override fun read(b: ByteArray, off: Int, len: Int): Int {
+        if (pos >= bytes.size) throw SocketTimeoutException("read timed out")
+        val n = minOf(len, bytes.size - pos)
+        bytes.copyInto(b, off, pos, pos + n)
+        pos += n
+        return n
+    }
+}
+
+private fun wsTimeoutTests() {
+    // Review #6: timeout at a frame boundary stays an idle
+    // SocketTimeoutException; mid-frame it becomes a disconnect.
+    val idle = try {
+        WebSocketClient.readFrame(TimeoutAfterInputStream(ByteArray(0)))
+        "none"
+    } catch (e: SocketTimeoutException) {
+        "idle"
+    } catch (e: WebSocketException) {
+        "disconnect"
+    }
+    check("ws idle timeout propagates", idle == "idle")
+    val midFrame = try {
+        // FIN+binary, len=5, then timeout inside the payload.
+        WebSocketClient.readFrame(
+            TimeoutAfterInputStream(byteArrayOf(0x82.toByte(), 5, 1, 2))
+        )
+        "none"
+    } catch (e: SocketTimeoutException) {
+        "idle"
+    } catch (e: WebSocketException) {
+        "disconnect"
+    }
+    check("ws mid-frame timeout disconnects", midFrame == "disconnect")
+
+    // PONG watchdog: ping outstanding + idle timeout past the
+    // deadline disconnects; within the deadline it stays idle.
+    fun clientWithClock(now: LongArray): WebSocketClient {
+        val c = WebSocketClient(
+            Socket(),
+            BufferedInputStream(TimeoutAfterInputStream(ByteArray(0))),
+            ByteArrayOutputStream()
+        )
+        c.clockMs = { now[0] }
+        return c
+    }
+    val now = longArrayOf(1_000_000L)
+    val client = clientWithClock(now)
+    client.sendPing()
+    now[0] += WebSocketClient.PONG_TIMEOUT_MS + 1
+    val pongDead = try {
+        client.receiveBinary()
+        "none"
+    } catch (e: SocketTimeoutException) {
+        "idle"
+    } catch (e: WebSocketException) {
+        "disconnect"
+    }
+    check("ws pong timeout disconnects", pongDead == "disconnect")
+    val now2 = longArrayOf(2_000_000L)
+    val client2 = clientWithClock(now2)
+    client2.sendPing()
+    now2[0] += 1_000
+    val pongAlive = try {
+        client2.receiveBinary()
+        "none"
+    } catch (e: SocketTimeoutException) {
+        "idle"
+    } catch (e: WebSocketException) {
+        "disconnect"
+    }
+    check("ws ping within deadline stays idle", pongAlive == "idle")
 }
 
 private fun interopTest(python: String, responderScript: String, sdkLinuxSrc: String) {
@@ -196,6 +293,7 @@ private fun interopTest(python: String, responderScript: String, sdkLinuxSrc: St
 fun main(args: Array<String>) {
     x25519Tests()
     protoTests()
+    wsTimeoutTests()
     if (args.size >= 3) {
         interopTest(args[0], args[1], args[2])
     } else {
