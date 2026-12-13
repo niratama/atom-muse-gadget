@@ -22,7 +22,7 @@ import android.os.IBinder
  * independent of the Activity, with a persistent low-importance
  * notification. START_STICKY so the system restarts it after process
  * death; a restart is a fresh advertising run, exactly like an app
- * restart was before. See M4-RESIDENT.md.
+ * restart was before. See 22-M4-RESIDENT.md.
  */
 class GadgetService : Service() {
 

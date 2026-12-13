@@ -518,6 +518,7 @@ class PairingSession(
     private var txCounter = 0L
     private var deadlineMs = 0L
     private var confirmationArmed = false
+    private var provisionCommitted = false
     private var generation = 0
 
     val sessionIdB64: String? get() = keys?.sessionIdB64
@@ -535,6 +536,7 @@ class PairingSession(
         txCounter = 0
         deadlineMs = 0
         confirmationArmed = false
+        provisionCommitted = false
         state = State.IDLE
     }
 
@@ -725,11 +727,22 @@ class PairingSession(
 
     @Synchronized
     fun markProvisioning(): Boolean {
-        if (expireLocked() || state != State.READY) return false
+        // PROVISIONING is accepted again so a session whose Wi-Fi join
+        // failed (wifi_failed) may retry with another network, as
+        // protocols/README.md allows. Once a setup commits, the session
+        // is consumed: re-setup needs a fresh hello + press.
+        if (expireLocked() || provisionCommitted ||
+            (state != State.READY && state != State.PROVISIONING)) return false
         generation++
         state = State.PROVISIONING
         deadlineMs = clockMs() + PROVISIONING_TIMEOUT_MS
         return true
+    }
+
+    /** Mark this session consumed by a committed provision_v2. */
+    @Synchronized
+    fun markProvisionCommitted() {
+        provisionCommitted = true
     }
 
     /** Seal a device-to-mobile record; null when there is no live session. */
@@ -758,10 +771,12 @@ class PairingSession(
      * pairing_confirmed status carries the device-held sdk_token when one is
      * configured, exactly as the reference firmware does.
      */
-    fun encryptStatus(status: String): String? {
+    fun encryptStatus(status: String, reason: String? = null): String? {
         val message = LinkedHashMap<String, Any?>()
         message["type"] = "status"
         message["status"] = status
+        // wifi_failed may carry a reason (protocols/README.md).
+        if (reason != null) message["reason"] = reason
         if (status == "pairing_confirmed") {
             val token = sdkTokenProvider()
             if (!token.isNullOrEmpty()) message["sdk_token"] = token

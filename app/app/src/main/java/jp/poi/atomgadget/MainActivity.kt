@@ -24,7 +24,7 @@ import android.widget.TextView
  * UI only (0.6.0-m4): status/log display, SDK token entry, permission
  * requests, service start/stop, battery-optimization exemption. The
  * gadget runtime itself lives in GadgetService/GadgetRuntime so it
- * survives this Activity. See M4-RESIDENT.md.
+ * survives this Activity. See 22-M4-RESIDENT.md.
  */
 class MainActivity : Activity() {
 

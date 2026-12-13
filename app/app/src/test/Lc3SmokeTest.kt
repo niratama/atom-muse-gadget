@@ -15,7 +15,7 @@ import kotlin.system.exitProcess
  * at 40 B (the codec default), 20 B, and 24 B (19.2 kb/s, the
  * proposal's plan B). The codec's bit-exactness against liblc3 is
  * covered by the SDK's own conformance suite (run during the LC3
- * route verification, M2-LC3-PLAN.md §3); this guards the vendored
+ * route verification, 19-M2-LC3-PLAN.md §3); this guards the vendored
  * copy against corruption and API drift.
  */
 private var checks = 0

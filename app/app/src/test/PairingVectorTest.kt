@@ -198,6 +198,32 @@ fun main(args: Array<String>) {
                 "got $openedText"
             )
         }
+
+        // W0: provisioning may be retried after wifi_failed on the same
+        // confirmed session, and wifi_failed carries its reason.
+        check("markProvisioning", session.markProvisioning())
+        check("markProvisioning retry after wifi_failed", session.markProvisioning())
+        session.markProvisionCommitted()
+        check("markProvisioning refused once committed", !session.markProvisioning())
+        val sealedFailed = session.encryptStatus("wifi_failed", "unsupported_security")
+        check("encryptStatus wifi_failed produced a record", sealedFailed != null)
+        if (sealedFailed != null) {
+            val env = MiniJson.parseObject(sealedFailed)
+            val counter = (env["counter"] as String).toLong()
+            val opened = PairingCrypto.gcmDecrypt(
+                keys.txKey,
+                B64Url.decode(env["ciphertext"] as String),
+                B64Url.decode(env["tag"] as String),
+                PairingCrypto.DIR_FROM_DEVICE, counter, keys.sessionIdB64
+            )
+            check(
+                "wifi_failed reason roundtrip",
+                String(opened, Charsets.UTF_8) ==
+                    "{\"type\":\"status\",\"status\":\"wifi_failed\"," +
+                    "\"reason\":\"unsupported_security\"}",
+                "got ${String(opened, Charsets.UTF_8)}"
+            )
+        }
     }
 
     println("----")

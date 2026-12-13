@@ -465,7 +465,7 @@ private fun statusSuite() {
     val out = h.write(byteArrayOf(10)) // mg_command_request_status
     // 6 frames since the LC3 probe (0.4.3-m2-probe): the start_mic codec
     // list and the capture formats list were added between the session
-    // caps and the settings list (M2-LC3-PROBE.md).
+    // caps and the settings list (20-M2-LC3-PROBE.md).
     check("status frame count", out.size == 6, "got ${out.size}: ${out.map { hex(it) }}")
     if (out.size != 6) return
     check(

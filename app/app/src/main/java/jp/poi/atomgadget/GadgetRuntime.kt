@@ -24,11 +24,13 @@ import android.content.pm.PackageManager
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.net.wifi.WifiManager
 import android.os.ParcelUuid
 import android.os.PowerManager
 import android.util.Log
 import com.musegadgets.lc3.Lc3
 import com.musegadgets.lc3.Lc3Encoder
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.math.BigInteger
@@ -52,7 +54,8 @@ import java.util.concurrent.atomic.AtomicInteger
  * GATT service, and run the community pairing v5 handshake (Pairing.kt):
  * pairing_client_hello -> pairing_ready, encrypted pairing_client_finished,
  * a physical PTT-key press (or screen tap) as the confirmation, encrypted
- * pairing_confirmed, then token-only provision_v2 -> auth_ok.
+ * pairing_confirmed, then provision_v2 -> auth_ok (token-only until 0.6.1; W0 spike
+ * 0.7.0 declares wifi "optional" and accepts SSID provisioning).
  *
  * M2 (front half): once set up, advertise the musegadgets service and
  * serve it (Control / Data + Battery + Device Information + Nordic
@@ -74,7 +77,7 @@ import java.util.concurrent.atomic.AtomicInteger
  * per-set random address that stays fixed while the set lives, unlike
  * the legacy path's rotating RPA. Whether that holds on this stack is
  * an empirical question, judged by external scans over time; see
- * M2-ADDR.md.
+ * 07-M2-ADDR.md.
  *
  * M2 fast run (0.3.4): the empirical answer came back negative — the
  * AdvertisingSet path ALSO rotates on a ~15-minute timer (observed
@@ -89,7 +92,7 @@ import java.util.concurrent.atomic.AtomicInteger
  * the address it had just recorded. Now that flip leaves the running
  * Link set completely untouched (its payload keeps the 0x02 byte for
  * the rest of the run; the 0x03 switch happens at the next app start,
- * which re-reads isSetUp()). See M2-FAST.md.
+ * which re-reads isSetUp()). See 09-M2-FAST.md.
  *
  * M2 advertising freeze (0.3.6): even ADDING the musegadgets set as an
  * additional AdvertisingSet at the flip (the 0.3.4/0.3.5 behaviour)
@@ -102,7 +105,7 @@ import java.util.concurrent.atomic.AtomicInteger
  * provisioning flips setUp; the musegadgets set and the 0x03 payload
  * only appear at the next app start, which begins with the full
  * Link(0x03) + musegadgets configuration and likewise never changes
- * it during that run. See M2-FREEZE.md.
+ * it during that run. See 11-M2-FREEZE.md.
  *
  * M2 Link-over-MG tunnel (0.3.5): the current Muse app no longer speaks
  * the Link setup protocol on the Link service. Observed on air
@@ -118,19 +121,19 @@ import java.util.concurrent.atomic.AtomicInteger
  * conversations keep answering on Link TX (always chunk-framed, as
  * before); MG conversations answer on Data — the raw JSON in a single
  * notification when it fits, [0xFE] chunk framing only as a fallback.
- * Binary mg commands on Control are untouched. See M2-TUNNEL.md.
+ * Binary mg commands on Control are untouched. See 10-M2-TUNNEL.md.
  *
  * M4 residency (0.6.0): this runtime is owned by GadgetService (a
  * foreground service), not the Activity, so the connection survives
  * screen-off and Activity death. MainActivity is UI only. See
- * M4-RESIDENT.md.
+ * 22-M4-RESIDENT.md.
  *
  * M2 back half (0.4.0): the VM session payload runs end to end
  * (MgProtocol.kt: POST /link-control + link.register on state open,
  * link.invoke answered with link.result), the PTT key opens a session
  * and signals its turn ([gesture] + change_data_type; the SBC audio
  * frames themselves are not encoded yet — no SBC encoder is available
- * to this build, see M2-SESSION.md), and all per-connection state
+ * to this build, see 14-M2-SESSION.md), and all per-connection state
  * (subscriptions, MTU, the mg session object, the tunnel latch and
  * reassemblers) now lives in a ConnState keyed by device address. In
  * the 22:02 run the setup connection's late DISCONNECTED callback
@@ -139,7 +142,7 @@ import java.util.concurrent.atomic.AtomicInteger
  * "Device session hello" Control writes died with "no connection
  * state"; a disconnect now removes only its own connection's state,
  * and a write for a device whose CONNECTED callback was missed still
- * gets a state on demand instead of being dropped. See M2-SESSION.md.
+ * gets a state on demand instead of being dropped. See 14-M2-SESSION.md.
  *
  * M2 sequential GATT add (0.3.7): in the 20:53 run the phone connected,
  * discovered all seven services, then failed to subscribe the MG Control
@@ -153,7 +156,7 @@ import java.util.concurrent.atomic.AtomicInteger
  * to end up with an inconsistent handle table on vendor stacks. 0.3.7
  * adds the services strictly one at a time, chained from onServiceAdded,
  * and starts advertising only once the whole table is in. Service order
- * and contents are unchanged. See M2-GATT.md.
+ * and contents are unchanged. See 12-M2-GATT.md.
  *
  * M2 advertising fix (0.3.1): the ESP32 reference (ble_server.c) advertises
  * ONE 128-bit UUID per turn from a single advertiser and, when both are
@@ -203,7 +206,10 @@ class GadgetRuntime(private val appContext: Context) {
         private const val CHUNK_MAGIC = 0xFE
         private const val CHUNK_HEADER_BYTES = 3
         private const val MAX_NOTIFY_CHUNK = 160
-        const val VERSION = "0.6.1-m4"
+        const val VERSION = "0.7.0-w0"
+        // Linux network.py CURRENT_CONNECTION_LABEL: the dummy
+        // wifi_scan entry offered when already online.
+        private const val WIFI_CURRENT_CONNECTION_LABEL = "Use current connection"
         // ESP32 ble_server.c ADV_TURN_MS: how long each advertising payload
         // stays on air before the other payload's turn.
         private const val ADV_TURN_MS = 1500L
@@ -223,7 +229,7 @@ class GadgetRuntime(private val appContext: Context) {
         // Frame size is the shared LC3_FRAME_BYTES (20 B = 16 kb/s
         // since 0.6.1-m4; was 40 B / 32 kb/s, which exceeded the
         // measured ~3,280 B/s link ceiling and backlogged — Gemini
-        // proposal 1, gemini-audio-speedup-proposal-0.6.0-m4.md §2).
+        // proposal 1, 27-gemini-audio-speedup-proposal-0.6.0-m4.md §2).
         private const val CAPTURE_RATE_HZ = 16000
         private const val CAPTURE_FRAME_SAMPLES = 160
         private const val CAPTURE_FRAME_BYTES = LC3_FRAME_BYTES
@@ -332,7 +338,7 @@ class GadgetRuntime(private val appContext: Context) {
     // Sequential GATT table build (0.3.7): services are queued here in
     // order and added one at a time, chained from onServiceAdded; the
     // table is final (and advertising may start) only when the queue
-    // drains. See M2-GATT.md.
+    // drains. See 12-M2-GATT.md.
     private var gattServiceQueue: List<Pair<String, BluetoothGattService>> = emptyList()
     @Volatile private var gattServiceIndex = 0
     @Volatile private var gattTableReady = false
@@ -435,7 +441,7 @@ class GadgetRuntime(private val appContext: Context) {
     // against AdvertisingSetParameters.OWN_ADDRESS_PUBLIC/RANDOM: those
     // constants and Builder.setOwnAddressType do not exist in the public
     // Android SDK at any API level — the advertising address type is
-    // chosen by the Bluetooth stack, not by apps. See M2-ADDR.md.)
+    // chosen by the Bluetooth stack, not by apps. See 07-M2-ADDR.md.)
 
     // TX flow control: sendChunked waits for onNotificationSent per chunk so
     // a fast burst cannot silently overrun the stack's notification queue
@@ -483,7 +489,7 @@ class GadgetRuntime(private val appContext: Context) {
     // esp32 identity.c formats s_mac with %02x). An earlier build used
     // uppercase ("02:00:5A:F1:11:26"), which no reference ever emits; the
     // Muse app plausibly rejects it when validating pairing_ready
-    // (see M1-DEBUG2.md). The last three bytes are the identity suffix, so
+    // (see 03-M1-DEBUG2.md). The last three bytes are the identity suffix, so
     // mac-without-colons ends with the six hex digits of node_id, digit for
     // digit including case, as the apps expect (linux/AGENTS.md, "Pairing").
     private val macAddress: String
@@ -1718,7 +1724,7 @@ class GadgetRuntime(private val appContext: Context) {
         //   device_id = hatch-link:02:00:5a:xx:xx:xx
         // (Through 0.4.0 a pinned constant was used instead, so a forced
         // reinstall after the signing key was lost kept the original
-        // identity; see M2-IDENTITY.md.)
+        // identity; see 15-M2-IDENTITY.md.)
         val bytes = ByteArray(3).also { SecureRandom().nextBytes(it) }
         val s = bytes.joinToString("") { "%02X".format(it) }
         prefs.edit().putString("suffix", s).apply()
@@ -1864,7 +1870,7 @@ class GadgetRuntime(private val appContext: Context) {
         // a time — each addService is issued only from the previous
         // service's onServiceAdded. Firing all five at once is the prime
         // suspect for the inconsistent handle table behind the dropped
-        // MG Control CCCD write ("no desc for handle 49"); see M2-GATT.md.
+        // MG Control CCCD write ("no desc for handle 49"); see 12-M2-GATT.md.
         gattServiceQueue = listOf(
             "link setup" to svc,
             "musegadgets" to mgSvc,
@@ -1918,7 +1924,7 @@ class GadgetRuntime(private val appContext: Context) {
     // whether an advertising set can start at all in legacy mode (and
     // with what result) is only visible here. The on-air address itself
     // cannot be read back through any public API on API 28; it has to be
-    // observed externally (nRF Connect) — see M2-ADDR.md.
+    // observed externally (nRF Connect) — see 07-M2-ADDR.md.
     private fun makeAdvSetCallback(label: String, isLink: Boolean) =
         object : AdvertisingSetCallback() {
             override fun onAdvertisingSetStarted(
@@ -2576,6 +2582,7 @@ class GadgetRuntime(private val appContext: Context) {
             // a provision_v2 must not reach payload validation first.
             action in SENSITIVE_ACTIONS && !pairing.confirmed ->
                 sendStatus(conn, "error_pairing_confirm_required")
+            action == "wifi_scan" -> handleWifiScan(conn)
             action == "provision_v2" && obj != null -> handleProvision(conn, obj)
             action == "unpair" -> {
                 log("pairing: unpair received; clearing stored credentials")
@@ -2591,22 +2598,70 @@ class GadgetRuntime(private val appContext: Context) {
         }
     }
 
+    /**
+     * wifi_scan (W0): answer with the single dummy entry the Linux
+     * client offers when already online (network.py
+     * current_connection_entry: ssid label, rssi -40, secure false).
+     * An empty networks list stalls the app's Wi-Fi picker (iOS
+     * community implementation's field report, 25-REF-IOS-LINUX.md), and
+     * a real scan is W1+ work; the user can still type an SSID.
+     * Shape mirrors esp32/main/app.c send_cached_scan_to_client:
+     * {"type":"wifi_scan_result","networks":[{ssid,rssi,secure}]} as an
+     * encrypted record.
+     */
+    private fun handleWifiScan(conn: ConnState) {
+        val reply = MiniJson.stringify(
+            linkedMapOf<String, Any?>(
+                "type" to "wifi_scan_result",
+                "networks" to listOf(
+                    linkedMapOf<String, Any?>(
+                        "ssid" to WIFI_CURRENT_CONNECTION_LABEL,
+                        "rssi" to -40,
+                        "secure" to false
+                    )
+                )
+            )
+        )
+        val envelope = pairing.encryptJson(reply)
+        if (envelope == null) {
+            log("wifi_scan refused: no live pairing session")
+            sendStatus(conn, "error_encryption_required")
+            return
+        }
+        log("TX wifi_scan_result (dummy current-connection entry)")
+        sendChunked(conn, envelope.toByteArray(Charsets.UTF_8))
+    }
+
+    /** SSID of the Wi-Fi network Android is on now, or null. */
+    private fun currentWifiSsid(): String? {
+        return try {
+            val wm = appContext.applicationContext
+                .getSystemService(Context.WIFI_SERVICE) as WifiManager
+            val info = wm.connectionInfo ?: return null
+            if (info.networkId == -1) return null
+            val ssid = info.ssid?.trim('"') ?: return null
+            ssid.takeIf { it.isNotEmpty() && it != "<unknown ssid>" }
+        } catch (e: Exception) {
+            log("wifi: current SSID unreadable (${e.message})")
+            null
+        }
+    }
+
     private fun handleProvision(conn: ConnState, obj: Map<String, Any?>) {
         val ssid = obj["ssid"] as? String
         val password = obj["password"] as? String
+        val auth = obj["auth"] as? String
         val accessToken = obj["access_token"] as? String
         val refreshToken = obj["refresh_token"] as? String
         val tokenType = obj["token_type"] as? String
         val tokensOk = !accessToken.isNullOrEmpty() && !refreshToken.isNullOrEmpty() &&
             tokenType == "device"
-        // wifi is "none" for this gadget: provisioning must be token-only
-        // (ssid and password both absent or empty), per protocols/README.md.
+        // wifi is "optional" since W0 (0.7.0): both ssid and password
+        // absent/empty is token-only provisioning; a nonempty ssid runs
+        // the Wi-Fi flow (protocols/README.md). Values are never
+        // logged, only presence/lengths and the auth kind name.
         val tokenOnly = (ssid == null || ssid.isEmpty()) && (password == null || password.isEmpty())
         when {
-            tokensOk && !tokenOnly -> {
-                log("provision_v2 refused: Wi-Fi credentials sent to a wifi=none gadget")
-                sendStatus(conn, "error_wifi_unsupported")
-            }
             !tokensOk -> {
                 log(
                     "provision_v2 refused: credentials missing/invalid " +
@@ -2619,8 +2674,15 @@ class GadgetRuntime(private val appContext: Context) {
                 log("provision_v2 refused: session not confirmed (state=${pairing.state})")
                 sendStatus(conn, "error_pairing_confirm_required")
             }
+            !tokenOnly && !wifiJoinAcceptable(conn, ssid!!, password ?: "", auth) -> {
+                // wifi_connecting/wifi_failed already sent; nothing is
+                // stored and the session may retry (markProvisioning
+                // accepts PROVISIONING again until a commit).
+                updateStatus("setup: Wi-Fi join failed; waiting for retry")
+            }
             else -> {
                 storeCredentials(obj)
+                pairing.markProvisionCommitted()
                 // The commit replaced the token pair and K: proofs made
                 // with the old K on live connections stop counting
                 // (protocols/README), so every live connection forgets
@@ -2635,6 +2697,8 @@ class GadgetRuntime(private val appContext: Context) {
                     "provision_v2 accepted: credentials stored " +
                         "(access_token len=${accessToken!!.length}, " +
                         "refresh_token len=${refreshToken!!.length}, " +
+                        "ssid len=${ssid?.length ?: 0}, " +
+                        "password len=${password?.length ?: 0}, auth=$auth, " +
                         "device_key fields present=${obj.containsKey("device_key")})"
                 )
                 sendStatus(conn, "auth_ok")
@@ -2649,6 +2713,52 @@ class GadgetRuntime(private val appContext: Context) {
         }
     }
 
+    /**
+     * W0 Wi-Fi flow: wifi_connecting, then wifi_connected only when
+     * Android is already on the provisioned SSID (or the dummy
+     * current-connection label was picked while online); otherwise
+     * wifi_failed. Deliberately no WifiManager join attempt in the
+     * spike: re-associating the user's phone-grade Wi-Fi stack from a
+     * setup handler is the risky part, and W0 only has to prove the
+     * app offers SSID entry and delivers the fields. Auth-kind
+     * mismatches answer wifi_failed/unsupported_security per
+     * protocols/README.md; a not-currently-joined SSID answers plain
+     * wifi_failed (no reason: none of the spec's reasons honestly
+     * describes "not joined, join not attempted").
+     */
+    private fun wifiJoinAcceptable(
+        conn: ConnState, ssid: String, password: String, auth: String?
+    ): Boolean {
+        log(
+            "provision_v2 Wi-Fi flow: ssid len=${ssid.length}, " +
+                "password len=${password.length}, auth=$auth"
+        )
+        sendStatus(conn, "wifi_connecting")
+        val authOk = when (auth) {
+            null -> true
+            "open" -> password.isEmpty()
+            "psk", "sae" -> password.isNotEmpty()
+            else -> false
+        }
+        if (!authOk) {
+            log("wifi: auth kind/password mismatch; wifi_failed")
+            sendStatus(conn, "wifi_failed", "unsupported_security")
+            return false
+        }
+        val current = currentWifiSsid()
+        val joined = current != null &&
+            (ssid == current || ssid == WIFI_CURRENT_CONNECTION_LABEL)
+        return if (joined) {
+            log("wifi: already on the provisioned network; wifi_connected")
+            sendStatus(conn, "wifi_connected")
+            true
+        } else {
+            log("wifi: not on the provisioned network (current present=${current != null}); wifi_failed")
+            sendStatus(conn, "wifi_failed")
+            false
+        }
+    }
+
     private fun storeCredentials(obj: Map<String, Any?>) {
         val edit = pairingPrefs().edit()
         edit.putString("access_token", obj["access_token"] as? String)
@@ -2658,6 +2768,19 @@ class GadgetRuntime(private val appContext: Context) {
         edit.putString("api_url_v2", obj["api_url_v2"] as? String ?: "")
         edit.putString("noise_host", obj["noise_host"] as? String ?: "")
         edit.putString("preferred_vm_id", obj["preferred_vm_id"] as? String ?: "")
+        // W0: Wi-Fi credentials for W1, stored with the token pair.
+        // Token-only provisioning clears any earlier network (the
+        // setup skipped Wi-Fi; a stale SSID must not survive it).
+        val wifiSsid = obj["ssid"] as? String
+        if (!wifiSsid.isNullOrEmpty()) {
+            edit.putString("wifi_ssid", wifiSsid)
+            edit.putString("wifi_password", obj["password"] as? String ?: "")
+            edit.putString("wifi_auth", obj["auth"] as? String ?: "")
+        } else {
+            edit.remove("wifi_ssid")
+            edit.remove("wifi_password")
+            edit.remove("wifi_auth")
+        }
         edit.remove("access_expires_at")
         // A setup commit derives the token proof key K from the access
         // token it provisioned and freezes it (mgcommands.h, Token proof);
@@ -2699,7 +2822,8 @@ class GadgetRuntime(private val appContext: Context) {
         for (key in listOf(
             "access_token", "refresh_token", "username", "api_url",
             "api_url_v2", "noise_host", "preferred_vm_id", "paired", "paired_at_ms",
-            "access_expires_at", "proof_key_b64"
+            "access_expires_at", "proof_key_b64",
+            "wifi_ssid", "wifi_password", "wifi_auth"
         )) {
             edit.remove(key)
         }
@@ -2712,8 +2836,8 @@ class GadgetRuntime(private val appContext: Context) {
      * for the small plaintext set while no session has started; otherwise
      * suppressed (the phone then learns from the disconnect that follows).
      */
-    private fun sendStatus(conn: ConnState, status: String) {
-        val envelope = pairing.encryptStatus(status)
+    private fun sendStatus(conn: ConnState, status: String, reason: String? = null) {
+        val envelope = pairing.encryptStatus(status, reason)
         if (envelope != null) {
             log("TX encrypted status: $status")
             sendChunked(conn, envelope.toByteArray(Charsets.UTF_8))
@@ -2754,7 +2878,7 @@ class GadgetRuntime(private val appContext: Context) {
         // M0's first build sent "pairing_version" / "pairing_model" /
         // "pairing_suite" and omitted device_id, mac, pairing_auth_epoch and
         // firmware_version; the Muse app then never advanced past
-        // get_device_info (see M1-DEBUG.md). The correct pairing-version
+        // get_device_info (see 02-M1-DEBUG.md). The correct pairing-version
         // field is "pairing_protocol".
         val obj = JSONObject()
         obj.put("type", "device_info")
@@ -2768,7 +2892,12 @@ class GadgetRuntime(private val appContext: Context) {
         obj.put("pairing_auth_epoch", 0)
         obj.put("pairing_policy", "confirm_press")
         obj.put("firmware_version", VERSION)
-        obj.put("wifi", "none")
+        // W0 spike (0.7.0): declare Wi-Fi so the app offers SSID
+        // entry during setup (protocols/README.md device_info;
+        // ESP32 Wi-Fi boards with musegadgets send "optional" plus
+        // the wifi_auth kinds provision_v2's auth may take).
+        obj.put("wifi", "optional")
+        obj.put("wifi_auth", JSONArray(listOf("open", "psk", "sae")))
         obj.put("mgcommands", 1)
         obj.put("build_sha", "")
         return obj.toString()

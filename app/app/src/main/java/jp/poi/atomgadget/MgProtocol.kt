@@ -164,7 +164,7 @@ object MgCrypto {
  * LC3 frame size for PTT capture: 20 bytes per 10 ms frame =
  * 16 kb/s, the mgcommands.h minimum (MG_LC3_MIN_FRAME_BYTES).
  * Lowered from 40 B / 32 kb/s in 0.6.1-m4 (Gemini proposal 1,
- * gemini-audio-speedup-proposal-0.6.0-m4.md §2): the measured link
+ * 27-gemini-audio-speedup-proposal-0.6.0-m4.md §2): the measured link
  * ceiling is ~73 ms per LL PDU (~3,280 B/s), so 32 kb/s
  * (4,000 B/s) backlogged ~22 frames/s no matter the pacing, while
  * 16 kb/s (2,000 B/s) leaves 1.64x headroom. Shared by the
@@ -280,7 +280,7 @@ class MgConnection(
         const val CTRL_STREAM_ID = 1
         // mgcommands.h: mg_command_get_settings = 63, mg_command_set_settings
         // = 65. (0.3.7 and earlier had these two swapped in dispatch; the
-        // enumeration bytes never changed — see M2-PROOF.md.)
+        // enumeration bytes never changed — see 13-M2-PROOF.md.)
         const val CMD_GET_SETTINGS = 63
         const val CMD_SET_SETTINGS = 65
         const val CMD_TOKEN_PROOF = 34
@@ -339,7 +339,7 @@ class MgConnection(
         // Capture rate / bitrate settings (mgcommands.h): u16 values.
         // NOT offered by this build — the planned LC3 encoder
         // (lc3-kotlin) is 16 kHz mono only, so there is no 24 kHz or
-        // bitrate choice to accept (see M2-LC3-PLAN.md §2-6). The ids
+        // bitrate choice to accept (see 19-M2-LC3-PLAN.md §2-6). The ids
         // exist so settingWidth() can state their true widths.
         const val SET_CAPTURE_RATE = 13
         const val SET_CAPTURE_BITRATE = 14
@@ -612,7 +612,7 @@ class MgConnection(
      *
      * This frame must start with CMD_CHANGE_DATA_TYPE (8): a leading
      * supported_features byte (16) makes the client take the frame for the
-     * command list itself (see M2-PROOF.md).
+     * command list itself (see 13-M2-PROOF.md).
      */
     private fun sendDataType() {
         val codec = settingValue(SET_AUDIO_CODEC) ?: AUDIO_CODEC_DEFAULT
@@ -656,7 +656,7 @@ class MgConnection(
         // start_mic capture codecs, typed (mgcommands.h): the codecs a
         // start_mic could capture, SBC first then LC3 — the reference's
         // mg_codec_list() order. NOTE: command 1 itself is still
-        // unimplemented and answers ERR_UNSUPPORTED (M2-LC3-PLAN.md
+        // unimplemented and answers ERR_UNSUPPORTED (19-M2-LC3-PLAN.md
         // §2-5); PTT turns are the capture path this build implements
         // (LC3 audio since 0.5.0; SBC stays declared for the reference
         // list shape but has no encoder here — see pttDown).
@@ -680,7 +680,7 @@ class MgConnection(
         // what tells the client this gadget holds a link mode at all
         // (mgcommands.h, Link modes); without it the client keeps the
         // link slow and PTT audio arrives in ~1.1 s bursts (0.5.3
-        // on-device evidence, M2-AUDIO.md).
+        // on-device evidence, 21-M2-AUDIO.md).
         send(
             byteArrayOf(
                 16, 0xFE.toByte(), 65,
@@ -695,7 +695,7 @@ class MgConnection(
      * Byte width of a setting's value (mgcommands.h); 0 for an id this
      * build does not know. 13/14 are u16 by spec but are NOT offered:
      * settingValue() returns null for them, so a set stops as
-     * unsupported (the plan's chosen handling, M2-LC3-PLAN.md §2-6).
+     * unsupported (the plan's chosen handling, 19-M2-LC3-PLAN.md §2-6).
      * Their true widths are recorded here defensively, so the table
      * stays spec-correct if they are ever accepted.
      */
@@ -1356,7 +1356,7 @@ class MgConnection(
      * when none is open), then the turn's own frames — [gesture,
      * button_down], then the change_data_type for the capture codec —
      * then the audio frames on Data until the key goes up. Capture is
-     * LC3-only in this build (lc3-kotlin, vendored; M2-AUDIO.md): if
+     * LC3-only in this build (lc3-kotlin, vendored; 21-M2-AUDIO.md): if
      * the persisted audio_codec is SBC the turn is signalled exactly
      * as specified but carries no audio, since there is no SBC
      * encoder. No pre-roll (optional per spec; not implemented).

@@ -38,7 +38,7 @@ mkdir -p "$BUILD/dex"
   -I "$AJAR" \
   --manifest "$APP_DIR/app/src/main/AndroidManifest.xml" \
   --min-sdk-version 28 --target-sdk-version 28 \
-  --version-code 24 --version-name 0.6.1-m4
+  --version-code 25 --version-name 0.7.0-w0
 
 # 3) dex
 "$BT/d8" --min-api 28 --lib "$AJAR" \
@@ -48,7 +48,7 @@ mkdir -p "$BUILD/dex"
 # 4) package + align + sign. The debug keystore lives NEXT TO THIS SCRIPT
 # (app/debug.keystore), not in /tmp: /tmp is per-environment and losing the
 # key makes every later install fail with INSTALL_FAILED_UPDATE_INCOMPATIBLE
-# (it cost us the 0.3.0 -> 0.3.1 update; see M2-ADV.md). Keep it stable.
+# (it cost us the 0.3.0 -> 0.3.1 update; see 06-M2-ADV.md). Keep it stable.
 cp "$BUILD/base.apk" "$BUILD/app-unsigned.apk"
 (cd "$BUILD" && zip -q -j app-unsigned.apk dex/classes.dex)
 "$BT/zipalign" -f -p 4 "$BUILD/app-unsigned.apk" "$BUILD/app-aligned.apk"
