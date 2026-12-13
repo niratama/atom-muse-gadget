@@ -142,6 +142,15 @@ class MainActivity : Activity() {
     private var screensaverShowing = false
     private var swallowUntilUp = false
     private var screensaverClockText = ""
+    // Cached (0.13.10, review #7): the motion tick used to
+    // allocate a SimpleDateFormat every 50 ms while the
+    // screensaver showed. Main-thread only, like the tick.
+    private val screensaverClockFmt =
+        SimpleDateFormat("HH:mm", Locale.JAPAN)
+    private val screensaverDateFmt =
+        SimpleDateFormat("M月d日（E）", Locale.JAPAN)
+    /** True while motionTick.run is on the stack. */
+    private var inMotionTick = false
 
     private var runtime: GadgetRuntime? = null
     private var bound = false
@@ -576,6 +585,15 @@ class MainActivity : Activity() {
     private val motionTick = object : Runnable {
         override fun run() {
             if (!motionRunning) return
+            inMotionTick = true
+            try {
+                runTick()
+            } finally {
+                inMotionTick = false
+            }
+        }
+
+        private fun runTick() {
             val now = SystemClock.uptimeMillis()
             // Waking face expires back to the runtime state.
             if (avatarState == AvatarState.WAKING && now >= wakingUntilMs) {
@@ -611,7 +629,14 @@ class MainActivity : Activity() {
                     }
                 }
             }
-            motionHandler.postDelayed(this, AvatarMotion.TICK_MS)
+            // Screensaver: no avatar animation runs, only the
+            // clock needs refreshing — 1 s instead of 20 Hz
+            // wakeups (0.13.10, review #7). hideScreensaver()
+            // reposts immediately so motion resumes without lag.
+            motionHandler.postDelayed(
+                this,
+                if (screensaverShowing) 1000L else AvatarMotion.TICK_MS
+            )
         }
     }
 
@@ -692,14 +717,11 @@ class MainActivity : Activity() {
             hideScreensaver()
         }
         if (screensaverShowing) {
-            val clock = SimpleDateFormat("HH:mm", Locale.JAPAN)
-                .format(Date())
+            val clock = screensaverClockFmt.format(Date())
             if (clock != screensaverClockText) {
                 screensaverClockText = clock
                 screensaverClock.text = clock
-                screensaverDate.text = SimpleDateFormat(
-                    "M月d日（E）", Locale.JAPAN
-                ).format(Date())
+                screensaverDate.text = screensaverDateFmt.format(Date())
             }
         }
     }
@@ -712,6 +734,15 @@ class MainActivity : Activity() {
         }
         Log.i("AtomGadget", "ui: screensaver off")
         applyBrightness()
+        // The tick slowed to 1 s under the screensaver
+        // (0.13.10, review #7): wake it now so avatar motion
+        // resumes at once. Skipped from within the tick itself,
+        // whose own repost already uses the fast interval —
+        // posting here too would fork a second ticker chain.
+        if (motionRunning && !inMotionTick) {
+            motionHandler.removeCallbacks(motionTick)
+            motionHandler.post(motionTick)
+        }
     }
 
     private fun applyBrightness() {
@@ -1281,32 +1312,42 @@ class MainActivity : Activity() {
         // (small move, short press) on the scroll surface
         // itself; real scroll drags still scroll.
         var downX = 0f; var downY = 0f; var downAt = 0L
+        // Registered on the ScrollView only, in raw (screen)
+        // coordinates (0.13.10): the old dual registration on
+        // scroll + child mixed two coordinate systems once
+        // scrolled, and could see one gesture twice. The
+        // TextView is not clickable, so touches fall through
+        // to the ScrollView's listener; returning false keeps
+        // real scroll drags scrolling.
         val tapToHistory = View.OnTouchListener { _, ev ->
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    downX = ev.x; downY = ev.y
+                    downX = ev.rawX; downY = ev.rawY
                     downAt = SystemClock.uptimeMillis()
                 }
                 MotionEvent.ACTION_UP -> {
-                    val moved = kotlin.math.hypot(
-                        ev.x - downX, ev.y - downY
-                    )
-                    val heldMs =
-                        SystemClock.uptimeMillis() - downAt
-                    if (moved < dp(12) && heldMs >= 500) {
-                        // Long-press copies the reply (0.13.4);
-                        // tap still opens history.
-                        copyText(replyView.text.toString())
-                    } else if (moved < dp(12) && heldMs < 400) {
-                        Log.i("AtomGadget", "ui: history open")
-                        showScreen(Screen.HISTORY)
+                    if (downAt != 0L) {
+                        val moved = kotlin.math.hypot(
+                            ev.rawX - downX, ev.rawY - downY
+                        )
+                        val heldMs =
+                            SystemClock.uptimeMillis() - downAt
+                        if (moved < dp(12) && heldMs >= 500) {
+                            // Long-press copies the reply
+                            // (0.13.4); tap still opens history.
+                            copyText(replyView.text.toString())
+                        } else if (moved < dp(12) && heldMs < 400) {
+                            Log.i("AtomGadget", "ui: history open")
+                            showScreen(Screen.HISTORY)
+                        }
                     }
+                    downAt = 0L
                 }
+                MotionEvent.ACTION_CANCEL -> downAt = 0L
             }
             false
         }
         replyScroll.setOnTouchListener(tapToHistory)
-        replyView.setOnTouchListener(tapToHistory)
         replyBubble = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = roundedBg(COLOR_BUBBLE, 18f)
@@ -1334,7 +1375,6 @@ class MainActivity : Activity() {
                 topMargin = dp(4); bottomMargin = dp(4)
             }
         )
-        applyReplyFrameSize()
         // Spacer absorbs what a small bubble does not use, so
         // changing the frame size never resizes the avatar.
         bubbleSpacer = View(this)
@@ -1344,6 +1384,11 @@ class MainActivity : Activity() {
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 0.01f
             )
         )
+        // After the spacer exists (0.13.10, review #6): calling
+        // this before bubbleSpacer was added left its weight at
+        // the 0.01f placeholder until the size was first
+        // changed in settings, so the avatar started oversized.
+        applyReplyFrameSize()
 
         // Bottom round buttons: settings / camera / TTS.
         val bottom = LinearLayout(this).apply {

@@ -5,6 +5,7 @@ import java.net.URL
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.HttpsURLConnection
 
@@ -93,7 +94,9 @@ class WifiSession(
     /** Bumped per openSubscribe; stale handlers (replaced
      *  subscription after a side-chat change) must not flip
      *  subscribeOpen for the current one. */
-    @Volatile private var subscribeGeneration = 0
+    // Atomic (0.13.10, review #8): bumped from the session,
+    // voice-send and side-chat-switch threads alike.
+    private val subscribeGeneration = AtomicInteger(0)
     @Volatile private var registerOk = false
 
     private val sendLock = Any()
@@ -278,6 +281,9 @@ class WifiSession(
         registerOk = false
         subscribeOpen = false
         handlers.clear()
+        // New session = new subscribe stream with fresh seq
+        // numbering (0.13.10, review #2).
+        synchronized(trackerLock) { tracker.resetStreamSeq() }
         val cfg = config() ?: run {
             log("wifi-session: no provisioned credentials; not starting")
             return AttemptResult.NO_CREDENTIALS
@@ -430,6 +436,24 @@ class WifiSession(
         )
 
     /**
+     * An encrypt/send failure after encryption has begun may
+     * have advanced the Noise send nonce without the frame
+     * reaching the wire; client and server nonces then diverge
+     * permanently and every later send fails decryption
+     * (0.13.10, review #1). The only safe recovery is to close
+     * the socket and let the supervisor reconnect with a fresh
+     * handshake.
+     */
+    private fun closeAfterSendFailure(client: WebSocketClient, e: Exception) {
+        log(
+            "wifi-session: send failed after encrypt " +
+                "(${e.javaClass.simpleName}: ${e.message}); " +
+                "closing socket for reconnect (nonce safety)"
+        )
+        try { client.close() } catch (_: Exception) { /* ignore */ }
+    }
+
+    /**
      * Encrypt, register the response handler, then send — all
      * under sendLock (review #3). Registering after sendBinary
      * raced the read loop: a fast response found no handler and
@@ -442,21 +466,50 @@ class WifiSession(
         handler: (NoiseEnvelope.Frame) -> Unit,
         encrypt: () -> NoiseTransport.Encrypted
     ): NoiseTransport.Encrypted = synchronized(sendLock) {
-        val enc = encrypt()
-        handlers[enc.streamId] = handler
+        var enc: NoiseTransport.Encrypted? = null
         try {
+            enc = encrypt()
+            handlers[enc.streamId] = handler
             for (frame in enc.frames) client.sendBinary(frame)
         } catch (e: Exception) {
-            handlers.remove(enc.streamId)
+            enc?.let { handlers.remove(it.streamId) }
+            closeAfterSendFailure(client, e)
             throw e
         }
-        enc
+        enc!!
     }
 
     /** Encrypt + send atomically: nonce order must match wire order. */
     private fun sendEncrypted(client: WebSocketClient, frames: () -> List<ByteArray>) {
         synchronized(sendLock) {
-            for (frame in frames()) client.sendBinary(frame)
+            try {
+                for (frame in frames()) client.sendBinary(frame)
+            } catch (e: Exception) {
+                closeAfterSendFailure(client, e)
+                throw e
+            }
+        }
+    }
+
+    /**
+     * Best-effort stream reset (0.13.10, review #8): tell the
+     * server to stop sending on a stream nobody reads any more
+     * (history timeout/overflow), instead of letting a late
+     * large response stream into the void. Failure is logged
+     * only — sendEncrypted already closed the socket if the
+     * nonce may have diverged.
+     */
+    private fun resetStreamQuietly(
+        client: WebSocketClient, tp: NoiseTransport,
+        streamId: Long, why: String
+    ) {
+        try {
+            sendEncrypted(client) { tp.encryptReset(streamId) }
+        } catch (e: Exception) {
+            log(
+                "wifi-session: stream reset failed ($why, " +
+                    "${e.javaClass.simpleName}: ${e.message})"
+            )
         }
     }
 
@@ -472,10 +525,15 @@ class WifiSession(
         framed[3] = (data.size ushr 24).toByte()
         data.copyInto(framed, 4)
         synchronized(sendLock) {
-            val frames = tp.encryptBodyChunk(
-                streamId, framed, service = NoiseEnvelope.SERVICE_GADGET
-            )
-            for (frame in frames) client.sendBinary(frame)
+            try {
+                val frames = tp.encryptBodyChunk(
+                    streamId, framed, service = NoiseEnvelope.SERVICE_GADGET
+                )
+                for (frame in frames) client.sendBinary(frame)
+            } catch (e: Exception) {
+                closeAfterSendFailure(client, e)
+                throw e
+            }
         }
     }
 
@@ -487,10 +545,10 @@ class WifiSession(
         val sessionId = chatSessionId()
         val body = ChatSubscribe.bodyJson(sessionId)
             .toByteArray(Charsets.UTF_8)
-        val generation = ++subscribeGeneration
+        val generation = subscribeGeneration.incrementAndGet()
         val ndjson = NdjsonDecoder()
         val enc = sendWithHandler(client, { frame ->
-            if (generation != subscribeGeneration) {
+            if (generation != subscribeGeneration.get()) {
                 // Replaced subscription (side-chat change): its
                 // late frames/end must not touch current state.
                 return@sendWithHandler
@@ -570,6 +628,11 @@ class WifiSession(
         }
         val oldStream = subscribeStreamId
         subscribeOpen = false
+        // The new subscription is a new stream for a (possibly)
+        // different chat: seq dedup restarts with it, or
+        // out-of-turn replies are dropped until the next turn
+        // (0.13.10, review #2).
+        synchronized(trackerLock) { tracker.resetStreamSeq() }
         if (oldStream >= 0) {
             handlers.remove(oldStream)
             try {
@@ -839,6 +902,9 @@ class WifiSession(
                     "wifi-session: chat history timeout " +
                         "limit=$limit; stepping down"
                 )
+                // Stop the late response at the source
+                // (0.13.10, review #8).
+                resetStreamQuietly(client, tp, streamId, "history timeout")
                 continue
             }
             if (pending.overflow) {
@@ -846,6 +912,7 @@ class WifiSession(
                     "wifi-session: chat history overflow limit=$limit; " +
                         "stepping down"
                 )
+                resetStreamQuietly(client, tp, streamId, "history overflow")
                 continue
             }
             val status = pending.status
@@ -1361,7 +1428,7 @@ class WifiSession(
         private const val HISTORY_TIMEOUT_MS = 30_000L
         // Kept in step with GadgetRuntime.VERSION by hand (this
         // file stays Android-free for the JVM tests).
-        private const val USER_AGENT = "atomgadget/0.10.1 (Unihertz Atom; Android 9)"
+        private const val USER_AGENT = "atomgadget/0.13.10 (Unihertz Atom; Android 9)"
         private const val PING_INTERVAL_MS = 20_000L
         private const val MAX_REDIRECTS = 5
         private const val MAX_CONTROL_MESSAGE_BYTES = 256 * 1024

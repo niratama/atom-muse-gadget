@@ -605,6 +605,17 @@ private fun historyFetchTests() {
     )))
     check("history: timestamp carried",
         stamped.size == 1 && stamped[0].timestampMs == 123456789L)
+
+    // Embed tokens stripped from fetched history too, like the
+    // live bubble (0.13.10, review #4); a token-only reply
+    // drops out entirely.
+    val token = "[[hatch_widget:widget-02f04574-749a-472c-8cf4-2787c7e18b23]]"
+    val widget = ChatHistoryFetch.parseTurns(response(listOf(
+        entry("assistant", "w1", "選んでください。\n\n$token"),
+        entry("assistant", "w2", token)
+    )))
+    check("history: widget token stripped",
+        widget.size == 1 && widget[0].reply == "選んでください。")
 }
 
 private fun speakAllTests() {
@@ -708,6 +719,48 @@ private fun speakAllTests() {
         mapOf("message_id" to "r2", "display_text" to "次の返信"),
         seq = 4
     )) == "次の返信")
+
+    // Stream restart (reconnect / side-chat switch, 0.13.10
+    // review #2): seq numbering restarts low, so without a
+    // reset the new stream's replies drop as seq duplicates.
+    val t3 = ChatTurnTracker(speakAll = { true })
+    check("seq high-water presents", t3.feed(event(
+        "message.assistant",
+        mapOf("message_id" to "a1", "display_text" to "メインの返信"),
+        seq = 5000
+    )) == "メインの返信")
+    check("seq restart dropped before reset", t3.feed(event(
+        "message.assistant",
+        mapOf("message_id" to "b1", "display_text" to "サイドの返信"),
+        seq = 3
+    )) == null)
+    t3.resetStreamSeq()
+    check("seq restart presents after reset", t3.feed(event(
+        "message.assistant",
+        mapOf("message_id" to "b1", "display_text" to "サイドの返信"),
+        seq = 3
+    )) == "サイドの返信")
+    // Presented-id dedup survives the reset: the same message
+    // re-delivered on the new stream does not present twice.
+    t3.resetStreamSeq()
+    check("presented id still deduped after reset", t3.feed(event(
+        "message.assistant",
+        mapOf("message_id" to "b1", "display_text" to "サイドの返信"),
+        seq = 3
+    )) == null)
+    // Non-row seq resets too.
+    val t4 = ChatTurnTracker(speakAll = { true })
+    t4.feed(event(
+        "delta.message_done",
+        mapOf("message_id" to "d1", "display_text" to "一件目"),
+        seq = 900
+    ))
+    t4.resetStreamSeq()
+    check("delta seq restart presents after reset", t4.feed(event(
+        "delta.message_done",
+        mapOf("message_id" to "d2", "display_text" to "二件目"),
+        seq = 2
+    )) == "二件目")
 }
 
 private fun spokenTextTests() {
@@ -747,6 +800,16 @@ private fun spokenTextTests() {
         capped == "あ".repeat(500) + "。以下省略")
     check("spoken under cap untouched",
         SpokenText.format("短い返信。") == "短い返信。")
+    // Single "_" is emphasis only at a word edge (0.13.10):
+    // identifiers keep underscores, _強調_ still strips.
+    check("spoken identifier underscore kept",
+        SpokenText.format("foo_bar を開く") == "foo_bar を開く")
+    check("spoken underscore emphasis stripped",
+        SpokenText.format("_強調_ です") == "強調 です")
+    check("spoken wrapped identifier",
+        SpokenText.format("_foo_bar_ です") == "foo_bar です")
+    check("spoken double underscore stripped",
+        SpokenText.format("__太字__です") == "太字です")
 }
 
 private fun speechQueueTests() {

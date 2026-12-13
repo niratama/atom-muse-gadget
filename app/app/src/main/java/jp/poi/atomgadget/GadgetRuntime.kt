@@ -62,6 +62,7 @@ import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -232,7 +233,7 @@ class GadgetRuntime(private val appContext: Context) {
         private const val CHUNK_MAGIC = 0xFE
         private const val CHUNK_HEADER_BYTES = 3
         private const val MAX_NOTIFY_CHUNK = 160
-        const val VERSION = "0.13.9"
+        const val VERSION = "0.13.10"
         // Linux network.py CURRENT_CONNECTION_LABEL: the dummy
         // wifi_scan entry offered when already online.
         private const val WIFI_CURRENT_CONNECTION_LABEL = "Use current connection"
@@ -595,6 +596,20 @@ class GadgetRuntime(private val appContext: Context) {
 
     private val worker = Executors.newSingleThreadExecutor()
 
+    /**
+     * Queue work on the worker, tolerating a stop() that shut
+     * it down first (0.13.10): binder/receiver/UI entry points
+     * racing service stop must drop the task, not throw
+     * RejectedExecutionException into the caller.
+     */
+    private fun executeWorker(task: () -> Unit) {
+        try {
+            worker.execute(task)
+        } catch (e: RejectedExecutionException) {
+            log("worker: task dropped (executor shut down)")
+        }
+    }
+
     // ------------------------------------------------------------------ lifecycle (0.6.0-m4)
     //
     // The runtime lives in the foreground service (GadgetService), not
@@ -651,7 +666,7 @@ class GadgetRuntime(private val appContext: Context) {
         refreshMicState()
         refreshPttState()
         log("PTT receiver registered (PTT.down confirms a pairing prompt)")
-        worker.execute {
+        executeWorker {
             cryptoSelfTest()
             // lc3-kotlin: warm the encoder's JIT/tables off the audio
             // path (no baseline profile in the manual build), so the
@@ -694,10 +709,14 @@ class GadgetRuntime(private val appContext: Context) {
         stopCapture(flush = false)
         stopMemoCapture(send = false)
         wifiSession.stop()
-        speechQueue.clear()
-        speechWatchdog?.let { avatarHandler.removeCallbacks(it) }
-        try { tts?.shutdown() } catch (e: Exception) { /* ignore */ }
-        tts = null
+        synchronized(ttsLock) {
+            speechQueue.clear()
+            speechWatchdog?.let { avatarHandler.removeCallbacks(it) }
+            speechWatchdog = null
+            try { tts?.shutdown() } catch (e: Exception) { /* ignore */ }
+            tts = null
+            ttsReady = false
+        }
         try { appContext.unregisterReceiver(pttReceiver) } catch (e: Exception) { /* ignore */ }
         try { appContext.unregisterReceiver(adapterStateReceiver) } catch (e: Exception) { /* ignore */ }
         unregisterNetworkCallback()
@@ -715,12 +734,12 @@ class GadgetRuntime(private val appContext: Context) {
         // and sleeps between chunks); it must not run on the UI
         // thread, and it must not race the PTT path's use of the
         // shared notify latch — hence the worker, like the PTT path.
-        worker.execute { doConfirm("screen tap") }
+        executeWorker { doConfirm("screen tap") }
     }
 
     /** Re-check BLE after the user enabled Bluetooth from the Activity. */
     fun retryBle() {
-        worker.execute { startBle() }
+        executeWorker { startBle() }
     }
 
     fun isConnected(): Boolean = synchronized(conns) { conns.isNotEmpty() }
@@ -869,7 +888,19 @@ class GadgetRuntime(private val appContext: Context) {
      */
     private fun teardownBleForAdapterOff() {
         adapterWasOff = true
+        val dying = capture
         abortCapture(null, "bluetooth adapter off")
+        // Cleanup joins + toggle reset on the worker, like the
+        // BLE-disconnect path (0.13.10, review #5): without the
+        // queued stop, capture stayed non-null forever (recorder
+        // unreleased, avatar stuck RECORDING, later BLE capture
+        // refused), and a toggle recording left headsetToggle
+        // recording=true so the next click was swallowed as a
+        // STOP. Reset only, no send: the connection is dead.
+        executeWorker {
+            resetToggleAfterBleLoss("bluetooth adapter off")
+            if (dying != null) stopCaptureSession(dying, flush = false)
+        }
         val dropped = synchronized(conns) {
             val n = conns.size
             conns.clear()
@@ -1175,10 +1206,10 @@ class GadgetRuntime(private val appContext: Context) {
      */
     private fun onPttDown(confirmSource: String) {
         if (pairing.awaitingConfirmation) {
-            worker.execute { doConfirm(confirmSource) }
+            executeWorker { doConfirm(confirmSource) }
             return
         }
-        worker.execute {
+        executeWorker {
             if (headsetToggle.recording) {
                 endToggleTurn("side PTT press", beep = true)
                 suppressNextPttUp = true
@@ -1191,11 +1222,11 @@ class GadgetRuntime(private val appContext: Context) {
 
     /** The side-PTT-up path; see [onPttDown]. Worker-serialized. */
     private fun onPttUp() {
-        worker.execute {
+        executeWorker {
             if (suppressNextPttUp) {
                 suppressNextPttUp = false
                 log("PTT up: swallowed (press ended a toggle recording)")
-                return@execute
+                return@executeWorker
             }
             val wasActive = pttTurnActive
             pttTurnActive = false
@@ -1360,11 +1391,15 @@ class GadgetRuntime(private val appContext: Context) {
         }
     }
 
-    /** Initial plug state from the audio device list (0.11.0). */
-    private fun detectHeadsetPlugged(): Pair<Boolean, Boolean> {
+    /**
+     * Plug state from the audio device list (0.11.0); null when
+     * the check itself failed, so callers can tell "unplugged"
+     * from "unknown" and not act on the latter (0.13.10).
+     */
+    private fun detectHeadsetPlugged(): Pair<Boolean, Boolean>? {
         return try {
             val am = appContext.getSystemService(Context.AUDIO_SERVICE)
-                as? AudioManager ?: return false to false
+                as? AudioManager ?: return null
             val devices = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
             val wired = devices.filter { HeadsetPlug.isWiredType(it.type) }
             val plugged = wired.isNotEmpty()
@@ -1372,7 +1407,7 @@ class GadgetRuntime(private val appContext: Context) {
             plugged to mic
         } catch (e: Exception) {
             log("headset: device check failed: ${e.message}")
-            false to false
+            null
         }
     }
 
@@ -1433,16 +1468,15 @@ class GadgetRuntime(private val appContext: Context) {
 
     /** Re-evaluate plug state + wake lock (Activity onResume). */
     fun refreshHeadsetState() {
-        val (plugged, mic) = detectHeadsetPlugged()
-        // The device list is authoritative for "is something
-        // plugged in now"; the sticky broadcast covers changes
-        // while we run. Merge: either source saying plugged
-        // wins, so a stale unplug can't drop the lock early.
-        onHeadsetPlugChanged(
-            plugged || headsetPlugged,
-            mic || headsetMicPresent,
-            "refresh"
-        )
+        // The device list is live hardware state: reflect it as
+        // is (0.13.10). The old "either source wins" merge
+        // latched plugged=true forever if an unplug broadcast
+        // was ever missed, holding the wake lock with it. A
+        // failed check (null) changes nothing.
+        val detected = detectHeadsetPlugged()
+        if (detected != null) {
+            onHeadsetPlugChanged(detected.first, detected.second, "refresh")
+        }
         refreshHeadsetDetail()
     }
 
@@ -1583,7 +1617,7 @@ class GadgetRuntime(private val appContext: Context) {
                 }
                 refreshHeadsetDetail()
             }
-            val (plugged, mic) = detectHeadsetPlugged()
+            val (plugged, mic) = detectHeadsetPlugged() ?: (false to false)
             onHeadsetPlugChanged(plugged, mic, "service start")
             appContext.registerReceiver(
                 headsetPlugReceiver,
@@ -1643,7 +1677,7 @@ class GadgetRuntime(private val appContext: Context) {
         // gate's UP (a completed click) toggles the turn.
         when (decision) {
             HeadsetPttGate.Action.UP ->
-                worker.execute { onHeadsetClick() }
+                executeWorker { onHeadsetClick() }
             HeadsetPttGate.Action.DOWN,
             HeadsetPttGate.Action.NONE -> { /* observation only */ }
         }
@@ -1704,6 +1738,24 @@ class GadgetRuntime(private val appContext: Context) {
             log("headset: toggle recording ended ($reason); sending")
             endTurn()
             if (beep) beep(BeepTone.Kind.STOP)
+        }
+    }
+
+    /**
+     * BLE link lost under a toggle recording (disconnect /
+     * adapter off, 0.13.10 review #5): reset the toggle state
+     * and its auto-stop without sending — there is no peer to
+     * send to, and leaving recording=true swallows the next
+     * click as a STOP. A Wi-Fi memo toggle turn is untouched:
+     * BLE loss does not end it. Worker thread.
+     */
+    private fun resetToggleAfterBleLoss(reason: String) {
+        if (memoCapture != null) return
+        if (headsetToggle.onExternalEnd() ==
+            HeadsetToggleMachine.EndAction.STOP_SEND
+        ) {
+            cancelToggleAutoStop()
+            log("headset: toggle recording reset ($reason; not sent)")
         }
     }
 
@@ -2154,8 +2206,17 @@ class GadgetRuntime(private val appContext: Context) {
     @Volatile private var memoCapture: MemoSession? = null
     /** A posted memo turn awaiting its ending (wake lock hold). */
     @Volatile private var memoTurnInFlight = false
-    @Volatile private var tts: TextToSpeech? = null
-    @Volatile private var ttsReady = false
+    /**
+     * Serializes tts / ttsReady / speechWatchdog and the
+     * pump-vs-flush critical sections (0.13.10, review #3):
+     * speakReply arrives from the read loop and the turn
+     * ticker, flush from the worker/UI, onInit/onDone from TTS
+     * binder threads. Guarded fields below are only touched
+     * under this lock.
+     */
+    private val ttsLock = Any()
+    private var tts: TextToSpeech? = null
+    private var ttsReady = false
     /** Sequential reply speech (0.13.7); see SpeechQueue. */
     private val speechQueue = SpeechQueue()
     private val speechSeq = java.util.concurrent.atomic.AtomicLong(0)
@@ -2319,6 +2380,10 @@ class GadgetRuntime(private val appContext: Context) {
     fun setSideChatId(id: String) {
         uiPrefs().edit().putString("side_chat_session_id", id).apply()
         synchronized(historyLock) {
+            // Invalidate any in-flight history fetch: it belongs
+            // to the previous chat and must not overwrite the
+            // new chat's store when it lands (0.13.10, #4).
+            historyGeneration++
             uiPrefs().edit().remove("chat_history").apply()
         }
         log(
@@ -2327,11 +2392,28 @@ class GadgetRuntime(private val appContext: Context) {
                 else "set (${id.take(8)}…, len=${id.length})"
         )
         uiListener?.onHistoryUpdated()
-        wifiSession.reconnectSubscribe("side chat changed")
-        refreshChatHistory("side chat changed")
+        // Off the caller's thread (0.13.10, review #1): this is
+        // called from the settings UI, and reconnectSubscribe
+        // writes to the TLS socket — on the main thread that is
+        // a NetworkOnMainThreadException after the Noise nonce
+        // advanced, permanently desyncing the session.
+        Thread({
+            wifiSession.reconnectSubscribe("side chat changed")
+            refreshChatHistory("side chat changed")
+        }, "side-chat-switch").also {
+            it.isDaemon = true
+            it.start()
+        }
     }
 
-    @Volatile private var historyFetchInFlight = false
+    // All guarded by historyLock (0.13.10, review #4).
+    private var historyFetchInFlight = false
+    /** Bumped on every side-chat change. */
+    private var historyGeneration = 0L
+    /** Generation the in-flight fetch belongs to. */
+    private var historyFetchGeneration = -1L
+    /** A fetch for a newer generation is owed when this one ends. */
+    private var historyFetchPending = false
 
     /**
      * Fetch recent turns from GET /chat/history (0.13.2) on a
@@ -2342,9 +2424,23 @@ class GadgetRuntime(private val appContext: Context) {
      * local history (fallback). Counts only in the log.
      */
     fun refreshChatHistory(reason: String) {
+        val targetChatId: String
+        val generation: Long
         synchronized(historyLock) {
-            if (historyFetchInFlight) return
+            if (historyFetchInFlight) {
+                // A fetch for an older chat is running: owe a
+                // fresh one for the current chat when it ends,
+                // instead of silently skipping the new chat's
+                // history (0.13.10, review #4).
+                if (historyFetchGeneration != historyGeneration) {
+                    historyFetchPending = true
+                }
+                return
+            }
             historyFetchInFlight = true
+            historyFetchGeneration = historyGeneration
+            generation = historyGeneration
+            targetChatId = sideChatId()
         }
         Thread({
             try {
@@ -2356,13 +2452,27 @@ class GadgetRuntime(private val appContext: Context) {
                     )
                     return@Thread
                 }
-                synchronized(historyLock) {
-                    uiPrefs().edit()
-                        .putString(
-                            "chat_history",
-                            ChatHistory.encode(turns)
-                        )
-                        .apply()
+                val saved = synchronized(historyLock) {
+                    if (generation == historyGeneration &&
+                        targetChatId == sideChatId()
+                    ) {
+                        uiPrefs().edit()
+                            .putString(
+                                "chat_history",
+                                ChatHistory.encode(turns)
+                            )
+                            .apply()
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (!saved) {
+                    log(
+                        "history: fetch discarded " +
+                            "(chat changed during fetch, reason=$reason)"
+                    )
+                    return@Thread
                 }
                 log(
                     "history: refreshed turns=${turns.size} " +
@@ -2376,7 +2486,15 @@ class GadgetRuntime(private val appContext: Context) {
                         "(${e.javaClass.simpleName}: ${e.message})"
                 )
             } finally {
-                historyFetchInFlight = false
+                val refetch = synchronized(historyLock) {
+                    historyFetchInFlight = false
+                    val owed = historyFetchPending
+                    historyFetchPending = false
+                    owed
+                }
+                if (refetch) {
+                    refreshChatHistory("chat changed during fetch")
+                }
             }
         }, "chat-history-fetch").also {
             it.isDaemon = true
@@ -2488,62 +2606,97 @@ class GadgetRuntime(private val appContext: Context) {
             return
         }
         val id = "atom-reply-${speechSeq.incrementAndGet()}"
-        val dropped = speechQueue.enqueue(SpeechQueue.Item(id, spoken))
-        if (dropped != null) {
-            log(
-                "memo: TTS queue full; dropped oldest waiting " +
-                    "(len=${dropped.text.length})"
-            )
-        }
-        log(
-            "memo: TTS queued (len=${spoken.length}, " +
-                "waiting=${speechQueue.waitingCount()})"
-        )
-        if (tts != null) {
-            // Ready: pump now. Still initializing: onInit pumps,
-            // so early replies are no longer shown-only.
-            pumpSpeechQueue()
-            return
-        }
-        // First reply creates the engine; pump from onInit so
-        // the first turn is not silent. Japanese preferred,
-        // default kept (and logged) when unavailable. A failed
-        // init clears the reference and the queue (stale speech
-        // must not surface turns later) so the next reply
-        // retries instead of skipping forever (review, low).
-        lateinit var created: TextToSpeech
-        created = TextToSpeech(appContext) { status ->
-            if (status != TextToSpeech.SUCCESS) {
-                val n = speechQueue.clear()
+        // Enqueue, engine creation, init callback, pump and
+        // flush are serialized under ttsLock (0.13.10, review
+        // #3): two speakReply threads must not create two
+        // engines, an onInit racing the tts assignment must not
+        // pump a null engine or leave a shut-down one installed,
+        // and a flush must not slip between enqueue/next() and
+        // speak() (which would resurrect interrupted speech).
+        synchronized(ttsLock) {
+            val dropped = speechQueue.enqueue(SpeechQueue.Item(id, spoken))
+            if (dropped != null) {
                 log(
-                    "memo: TTS init failed (status=$status); " +
-                        "dropped $n queued, will retry on next reply"
+                    "memo: TTS queue full; dropped oldest waiting " +
+                        "(len=${dropped.text.length})"
                 )
-                try { created.shutdown() } catch (e: Exception) { /* ignore */ }
-                if (tts === created) {
-                    tts = null
-                    ttsReady = false
-                }
-                updateSpeakingFace()
-                return@TextToSpeech
             }
-            val lang = created.setLanguage(Locale.JAPANESE)
-            ttsReady = true
             log(
-                "memo: TTS ready (engine=${created.defaultEngine}, " +
-                    "ja setLanguage=$lang)"
+                "memo: TTS queued (len=${spoken.length}, " +
+                    "waiting=${speechQueue.waitingCount()})"
             )
-            if (!isTtsEnabled()) {
-                flushSpeechQueue("TTS off during init")
-                return@TextToSpeech
+            if (tts != null) {
+                // Ready: pump now. Still initializing: onInit
+                // pumps, so early replies are not shown-only.
+                pumpSpeechQueueLocked()
+                return
             }
-            pumpSpeechQueue()
+            // First reply creates the engine; pump from onInit
+            // so the first turn is not silent. Japanese
+            // preferred, default kept (and logged) when
+            // unavailable. A failed init clears the reference
+            // and the queue (stale speech must not surface turns
+            // later) so the next reply retries instead of
+            // skipping forever (review, low). Holding ttsLock
+            // across construction + assignment means an async
+            // onInit blocks until tts is installed; a
+            // (hypothetical) synchronous onInit on this thread
+            // re-enters the lock before createdRef is set, so
+            // its status is parked and replayed below.
+            var createdRef: TextToSpeech? = null
+            var pendingInitStatus: Int? = null
+            val created = TextToSpeech(appContext) { status ->
+                synchronized(ttsLock) {
+                    val engine = createdRef
+                    if (engine == null) {
+                        pendingInitStatus = status
+                    } else {
+                        onTtsInitLocked(engine, status)
+                    }
+                }
+            }
+            createdRef = created
+            tts = created
+            pendingInitStatus?.let { onTtsInitLocked(created, it) }
         }
-        tts = created
     }
 
-    /** Submit the next queued utterance if the engine is idle. */
-    private fun pumpSpeechQueue() {
+    /** onInit, caller holds ttsLock. */
+    private fun onTtsInitLocked(created: TextToSpeech, status: Int) {
+        if (tts !== created) {
+            // Stale engine (stopped/replaced while initializing):
+            // never install readiness or pump through it.
+            log("memo: TTS init for stale engine ignored (status=$status)")
+            try { created.shutdown() } catch (e: Exception) { /* ignore */ }
+            return
+        }
+        if (status != TextToSpeech.SUCCESS) {
+            val n = speechQueue.clear()
+            log(
+                "memo: TTS init failed (status=$status); " +
+                    "dropped $n queued, will retry on next reply"
+            )
+            try { created.shutdown() } catch (e: Exception) { /* ignore */ }
+            tts = null
+            ttsReady = false
+            updateSpeakingFace()
+            return
+        }
+        val lang = created.setLanguage(Locale.JAPANESE)
+        ttsReady = true
+        log(
+            "memo: TTS ready (engine=${created.defaultEngine}, " +
+                "ja setLanguage=$lang)"
+        )
+        if (!isTtsEnabled()) {
+            flushSpeechQueueLocked("TTS off during init")
+            return
+        }
+        pumpSpeechQueueLocked()
+    }
+
+    /** Submit the next queued utterance if the engine is idle. Caller holds ttsLock. */
+    private fun pumpSpeechQueueLocked() {
         val engine = tts
         if (engine == null || !ttsReady) return
         engine.setOnUtteranceProgressListener(speechListener)
@@ -2557,7 +2710,7 @@ class GadgetRuntime(private val appContext: Context) {
                     "waiting=${speechQueue.waitingCount()}, result=$r)"
             )
             if (r == TextToSpeech.SUCCESS) {
-                armSpeechWatchdog(item)
+                armSpeechWatchdogLocked(item)
                 break
             }
             // Submission refused: drop it and try the next one
@@ -2584,29 +2737,36 @@ class GadgetRuntime(private val appContext: Context) {
     /** Utterance finished/failed: advance the queue. */
     private fun finishSpeech(utteranceId: String?) {
         if (utteranceId == null) return
+        synchronized(ttsLock) { finishSpeechLocked(utteranceId) }
+    }
+
+    /** Caller holds ttsLock. */
+    private fun finishSpeechLocked(utteranceId: String) {
         // Stale completion (flushed utterance reporting late):
         // the queue has moved on, do not pump over the new one.
         if (!speechQueue.finish(utteranceId)) return
         speechWatchdog?.let { avatarHandler.removeCallbacks(it) }
         speechWatchdog = null
-        pumpSpeechQueue()
+        pumpSpeechQueueLocked()
     }
 
     /**
      * If onDone never arrives (engine quirk), do not stall the
      * queue forever: after the estimated duration + buffer,
-     * stop the engine and advance.
+     * stop the engine and advance. Caller holds ttsLock.
      */
-    private fun armSpeechWatchdog(item: SpeechQueue.Item) {
+    private fun armSpeechWatchdogLocked(item: SpeechQueue.Item) {
         speechWatchdog?.let { avatarHandler.removeCallbacks(it) }
         // ~7 chars/sec Japanese TTS + 10 s buffer, clamped.
         val ms = (item.text.length * 1000L / 7 + 10_000L)
             .coerceIn(15_000L, 90_000L)
         val r = Runnable {
-            if (speechQueue.activeId() == item.id) {
-                log("memo: TTS utterance watchdog fired; advancing queue")
-                try { tts?.stop() } catch (e: Exception) { /* ignore */ }
-                finishSpeech(item.id)
+            synchronized(ttsLock) {
+                if (speechQueue.activeId() == item.id) {
+                    log("memo: TTS utterance watchdog fired; advancing queue")
+                    try { tts?.stop() } catch (e: Exception) { /* ignore */ }
+                    finishSpeechLocked(item.id)
+                }
             }
         }
         speechWatchdog = r
@@ -2615,6 +2775,11 @@ class GadgetRuntime(private val appContext: Context) {
 
     /** User interrupt: drop active + queued speech at once. */
     private fun flushSpeechQueue(reason: String) {
+        synchronized(ttsLock) { flushSpeechQueueLocked(reason) }
+    }
+
+    /** Caller holds ttsLock. */
+    private fun flushSpeechQueueLocked(reason: String) {
         val dropped = speechQueue.clear()
         speechWatchdog?.let { avatarHandler.removeCallbacks(it) }
         speechWatchdog = null
@@ -2670,7 +2835,7 @@ class GadgetRuntime(private val appContext: Context) {
         // mode notification never blocks the worker on a dead link.
         scheduleDelayed = { delayMs, action ->
             advScheduler.schedule({
-                worker.execute {
+                executeWorker {
                     if (synchronized(conns) { conns.values.contains(conn) }) action()
                 }
             }, delayMs, TimeUnit.MILLISECONDS)
@@ -3993,10 +4158,15 @@ class GadgetRuntime(private val appContext: Context) {
                 // promptly and this queued stop is a no-op.
                 val dying = capture?.takeIf { it.conn === conn }
                 abortCapture(conn, "BLE disconnect")
-                if (dying != null) {
-                    try {
-                        worker.execute { stopCaptureSession(dying, flush = false) }
-                    } catch (e: Exception) { /* worker gone (stop) */ }
+                // Toggle reset too (0.13.10, review #5): a BLE
+                // toggle recording whose link died must not leave
+                // headsetToggle recording=true (next click
+                // swallowed as STOP, auto-stop timer armed).
+                executeWorker {
+                    resetToggleAfterBleLoss("BLE disconnect")
+                    if (dying != null) {
+                        stopCaptureSession(dying, flush = false)
+                    }
                 }
                 // Like the reference: a disconnect clears the pairing
                 // session — when this connection carried it.
@@ -4111,16 +4281,16 @@ class GadgetRuntime(private val appContext: Context) {
                 gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, null)
             }
             when (characteristic?.uuid) {
-                RX_UUID -> worker.execute {
+                RX_UUID -> executeWorker {
                     if (device != null) handleRxWrite(connFor(device), v)
                 }
-                MG_CONTROL_UUID -> worker.execute {
+                MG_CONTROL_UUID -> executeWorker {
                     // Full payload, always: the tunnel diagnosis lives or
                     // dies by seeing exactly what the app writes here.
                     log("MG Control write (${v.size} bytes) hex=${toHex(v)} ascii=${toAscii(v)}")
                     if (device != null) handleMgControlWrite(connFor(device), v)
                 }
-                MG_DATA_UUID -> worker.execute {
+                MG_DATA_UUID -> executeWorker {
                     log("MG Data write (${v.size} bytes) hex=${toHex(v)} ascii=${toAscii(v)}")
                     if (device != null) connFor(device).mg.handleDataWrite(v)
                 }
@@ -4748,11 +4918,11 @@ class GadgetRuntime(private val appContext: Context) {
     }
 
     private fun delayedDisconnect(conn: ConnState) {
-        worker.execute {
+        executeWorker {
             try {
                 Thread.sleep(300)
             } catch (e: InterruptedException) {
-                return@execute
+                return@executeWorker
             }
             try {
                 gattServer?.cancelConnection(conn.device)

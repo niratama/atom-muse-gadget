@@ -327,7 +327,10 @@ object ChatHistoryFetch {
             raw = if (transcript is String) transcript else null
         }
         if (raw == null) return null
-        val text = stripControls(raw).trim()
+        // Same shaping as the live bubble (0.13.10, review #4):
+        // [[hatch_widget:...]] embed tokens are chat-UI machinery
+        // and must not show in fetched history either.
+        val text = SpokenText.displayText(raw)
         return text.takeIf { it.isNotEmpty() }?.take(64 * 1024)
     }
 
@@ -366,7 +369,12 @@ object SpokenText {
     private val blockquote = Regex("""(?m)^>\s?""")
     private val listMarker = Regex("""(?m)^\s*(?:[-*+]|\d+[.)])\s+""")
     private val tableRule = Regex("""(?m)^\|?[\s:|-]+\|?$""")
-    private val emphasis = Regex("""(\*\*|__|\*|_|~~|`+)""")
+    // Single "_" only counts as emphasis at a word edge
+    // (0.13.10): identifiers/file names like foo_bar keep their
+    // underscores, while _強調_ still strips.
+    private val emphasis = Regex(
+        """(\*\*|__|\*|~~|`+|(?<![A-Za-z0-9])_|_(?![A-Za-z0-9]))"""
+    )
 
     /** Bubble text: embed tokens removed, the rest untouched. */
     fun displayText(text: String): String =
@@ -528,6 +536,20 @@ class ChatTurnTracker(
         held.clear()
         // The reference builds a fresh reader per request
         // (service.py send_and_wait), so seq dedup restarts per turn.
+        lastSeq = 0
+        lastRowSeq = 0
+    }
+
+    /**
+     * The subscribe stream restarted (session reconnect or
+     * side-chat switch, 0.13.10 review #2): seq numbering starts
+     * over, so the dedup high-water marks must too — otherwise
+     * out-of-turn replies with smaller seq are dropped as
+     * duplicates until the next beginTurn(). Presented-id dedup
+     * is kept: it is what stops a re-delivered message from
+     * presenting twice across the restart.
+     */
+    fun resetStreamSeq() {
         lastSeq = 0
         lastRowSeq = 0
     }
