@@ -24,9 +24,14 @@ import android.content.pm.PackageManager
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.wifi.WifiManager
 import android.os.ParcelUuid
 import android.os.PowerManager
+import android.os.SystemClock
 import android.speech.tts.TextToSpeech
 import android.util.Log
 import com.musegadgets.lc3.Lc3
@@ -129,6 +134,15 @@ import java.util.concurrent.atomic.AtomicInteger
  * screen-off and Activity death. MainActivity is UI only. See
  * 22-M4-RESIDENT.md.
  *
+ * W4 practicality (0.10.0): boot auto-start (BootReceiver), Bluetooth
+ * adapter-state recovery (an adapter restart is a new advertising
+ * run — nothing live remains for the freeze rule to protect),
+ * prompt capture abort when the BLE connection dies mid-turn,
+ * Wi-Fi network-follow reconnect for the Noise session, and a
+ * last-PTT-seen indicator for the Unihertz PTT-setting rollback.
+ * Decision logic lives in Resilience.kt (W4Policy). See
+ * 31-PHASE2-W4.md.
+ *
  * M2 back half (0.4.0): the VM session payload runs end to end
  * (MgProtocol.kt: POST /link-control + link.register on state open,
  * link.invoke answered with link.result), the PTT key opens a session
@@ -207,7 +221,7 @@ class GadgetRuntime(private val appContext: Context) {
         private const val CHUNK_MAGIC = 0xFE
         private const val CHUNK_HEADER_BYTES = 3
         private const val MAX_NOTIFY_CHUNK = 160
-        const val VERSION = "0.9.2-w3"
+        const val VERSION = "0.10.0-w4"
         // Linux network.py CURRENT_CONNECTION_LABEL: the dummy
         // wifi_scan entry offered when already online.
         private const val WIFI_CURRENT_CONNECTION_LABEL = "Use current connection"
@@ -313,6 +327,7 @@ class GadgetRuntime(private val appContext: Context) {
         fun onBluetoothOff()
         fun onWifiState(text: String)
         fun onReply(text: String)
+        fun onPttState(text: String)
     }
 
     @Volatile var uiListener: UiListener? = null
@@ -329,6 +344,8 @@ class GadgetRuntime(private val appContext: Context) {
     @Volatile var wifiStateText: String = "Wi-Fiセッション: 未開始"
         private set
     @Volatile var lastReplyText: String = ""
+        private set
+    @Volatile var pttStateText: String = ""
         private set
 
     fun logText(): String = synchronized(logLines) { logLines.joinToString("\n") }
@@ -538,11 +555,25 @@ class GadgetRuntime(private val appContext: Context) {
             addAction("android.intent.action.PTT.down")
             addAction("android.intent.action.PTT.up")
         })
+        // W4: an adapter restart (off/on in Settings, stack crash)
+        // destroys the GATT server, connections and advertising
+        // sets; without this receiver the app held the dead objects
+        // and never re-advertised (2026-12-13 16:26).
+        appContext.registerReceiver(
+            adapterStateReceiver,
+            IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED)
+        )
+        // W4: follow Wi-Fi availability so the Noise session
+        // reconnects promptly when the network returns instead of
+        // sleeping out its backoff, and is marked down at once
+        // when the network goes away.
+        registerNetworkCallback()
         log("app started; identity suffix=$suffix name=$deviceName node=$nodeId")
         log("device identity: device_id=$deviceId mac=$macAddress")
         log("device_info payload: ${buildDeviceInfo()}")
         refreshTokenState()
         refreshMicState()
+        refreshPttState()
         log("PTT receiver registered (PTT.down confirms a pairing prompt)")
         worker.execute {
             cryptoSelfTest()
@@ -583,6 +614,8 @@ class GadgetRuntime(private val appContext: Context) {
         try { tts?.shutdown() } catch (e: Exception) { /* ignore */ }
         tts = null
         try { appContext.unregisterReceiver(pttReceiver) } catch (e: Exception) { /* ignore */ }
+        try { appContext.unregisterReceiver(adapterStateReceiver) } catch (e: Exception) { /* ignore */ }
+        unregisterNetworkCallback()
         stopAllAdvertising()
         advScheduler.shutdownNow()
         try { gattServer?.close() } catch (e: Exception) { /* ignore */ }
@@ -640,6 +673,201 @@ class GadgetRuntime(private val appContext: Context) {
         } catch (e: Exception) { /* ignore */ }
     }
 
+
+    // ------------------------------------------- adapter recovery (W4)
+    //
+    // An adapter restart destroys the GATT server, every
+    // connection, and the advertising sets with their RPAs,
+    // whether the app acts or not. Before W4 nothing listened, so
+    // the runtime kept dead objects (gattServer != null blocked
+    // startBle) and advertising never came back (2026-12-13
+    // 16:26, during settings work). Now STATE_OFF tears our state
+    // down to match reality and STATE_ON re-opens GATT +
+    // advertising via the normal startBle path.
+    //
+    // Freeze-rule reasoning (11-M2-FREEZE.md): the freeze exists
+    // because changing the advertising configuration mid-run
+    // re-rolls the running sets' RPAs and breaks the phone's CDM
+    // reconnect to the recorded address. After an adapter restart
+    // there is no running set and no RPA left to protect — the
+    // recorded address is dead regardless, and recovery is the
+    // same delete -> re-add a process restart needs. Re-opening
+    // is therefore a new run, exactly like an app restart:
+    // startAdvertising re-reads isSetUp() and brings up the full
+    // configuration for that state, frozen from then on.
+
+    /** An OFF (or off-at-start) whose ON has not been handled yet. */
+    @Volatile private var adapterWasOff = false
+
+    private val adapterStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != BluetoothAdapter.ACTION_STATE_CHANGED) return
+            val state = intent.getIntExtra(
+                BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR
+            )
+            val bleRunning = gattServer != null || isConnected() ||
+                linkSetRunning || mgSetRunning
+            val action = W4Policy.adapterAction(state, bleRunning, adapterWasOff)
+            log(
+                "bluetooth adapter state=$state " +
+                    "(${adapterStateName(state)}); action=$action " +
+                    "bleRunning=$bleRunning"
+            )
+            when (action) {
+                W4Policy.AdapterAction.TEARDOWN -> teardownBleForAdapterOff()
+                W4Policy.AdapterAction.REOPEN -> {
+                    adapterWasOff = false
+                    // startBle on the worker, like retryBle; the
+                    // sequential GATT chain then re-advertises.
+                    try {
+                        worker.execute {
+                            log("bluetooth adapter on; re-opening GATT + advertising (new run)")
+                            startBle()
+                        }
+                    } catch (e: Exception) {
+                        log("adapter recovery start failed: ${e.message}")
+                    }
+                }
+                W4Policy.AdapterAction.NONE -> Unit
+            }
+        }
+    }
+
+    private fun adapterStateName(state: Int): String = when (state) {
+        BluetoothAdapter.STATE_OFF -> "OFF"
+        BluetoothAdapter.STATE_TURNING_ON -> "TURNING_ON"
+        BluetoothAdapter.STATE_ON -> "ON"
+        BluetoothAdapter.STATE_TURNING_OFF -> "TURNING_OFF"
+        else -> "unknown"
+    }
+
+    /**
+     * STATE_OFF cleanup, synchronous on the receiver thread so a
+     * capture abort is not queued behind a worker flush: abort
+     * any capture, drop every connection's state, forget the
+     * (dead) GATT server / characteristics / advertising sets.
+     * The next STATE_ON rebuilds from startBle.
+     */
+    private fun teardownBleForAdapterOff() {
+        adapterWasOff = true
+        abortCapture(null, "bluetooth adapter off")
+        val dropped = synchronized(conns) {
+            val n = conns.size
+            conns.clear()
+            n
+        }
+        activeConn = null
+        pairingConn = null
+        advGeneration++ // invalidate any scheduled rotation flip
+        linkSetRunning = false
+        mgSetRunning = false
+        advertiser = null
+        gattTableReady = false
+        try { gattServer?.close() } catch (e: Exception) { /* ignore */ }
+        gattServer = null
+        txChar = null
+        controlChar = null
+        dataChar = null
+        batteryChar = null
+        nusTxChar = null
+        pairing.reset()
+        plaintextBlocked = false
+        refreshConfirmUi()
+        releaseWakeLock()
+        onConnectionChanged?.invoke(false)
+        updateStatus("bluetooth off")
+        log(
+            "bluetooth adapter off: BLE state torn down " +
+                "(connections dropped=$dropped); will re-open on STATE_ON"
+        )
+    }
+
+    // ------------------------------------------- network follow (W4)
+    //
+    // ConnectivityManager callback for Wi-Fi transports. When the
+    // last Wi-Fi network goes away the Noise session is marked
+    // down at once (socket closed, not discovered at ping
+    // timeout); when Wi-Fi (re)appears and the session is down,
+    // the supervisor is woken out of its backoff or restarted if
+    // it had given up. The backoff schedule itself is unchanged.
+    // Transitions log screen/idle state so doze and screen-off
+    // behaviour is observable in the log after the fact.
+
+    private var connectivityManager: ConnectivityManager? = null
+    /** Live Wi-Fi networks; a roam overlaps old and new. */
+    private val wifiNetworks = mutableSetOf<Network>()
+
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            val first = synchronized(wifiNetworks) {
+                wifiNetworks.add(network)
+                wifiNetworks.size == 1
+            }
+            val action = W4Policy.networkAction(
+                available = true,
+                setUp = isSetUp(),
+                supervisorRunning = wifiSession.isRunning(),
+                sessionUp = wifiSession.isUp()
+            )
+            log(
+                "net: Wi-Fi available (first=$first, ${powerStateText()}); " +
+                    "session action=$action"
+            )
+            when (action) {
+                W4Policy.NetworkAction.START ->
+                    wifiSession.start("wifi available")
+                W4Policy.NetworkAction.WAKE ->
+                    if (!wifiSession.wake("wifi available")) {
+                        wifiSession.start("wifi available")
+                    }
+                else -> Unit
+            }
+        }
+
+        override fun onLost(network: Network) {
+            val empty = synchronized(wifiNetworks) {
+                wifiNetworks.remove(network)
+                wifiNetworks.isEmpty()
+            }
+            log(
+                "net: Wi-Fi lost (last=$empty, ${powerStateText()})"
+            )
+            if (empty) wifiSession.markNetworkLost()
+        }
+    }
+
+    private fun powerStateText(): String = try {
+        val pm = appContext.getSystemService(Context.POWER_SERVICE) as PowerManager
+        "screen=${if (pm.isInteractive) "on" else "off"} " +
+            "idleMode=${pm.isDeviceIdleMode}"
+    } catch (e: Exception) {
+        "power state unknown"
+    }
+
+    private fun registerNetworkCallback() {
+        try {
+            val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE)
+                as ConnectivityManager
+            connectivityManager = cm
+            cm.registerNetworkCallback(
+                NetworkRequest.Builder()
+                    .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                    .build(),
+                networkCallback
+            )
+            log("net: Wi-Fi network callback registered")
+        } catch (e: Exception) {
+            log("net: network callback registration failed: ${e.message}")
+        }
+    }
+
+    private fun unregisterNetworkCallback() {
+        try {
+            connectivityManager?.unregisterNetworkCallback(networkCallback)
+        } catch (e: Exception) { /* ignore */ }
+        connectivityManager = null
+        synchronized(wifiNetworks) { wifiNetworks.clear() }
+    }
 
     private fun hasMicPermission(): Boolean =
         appContext.checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
@@ -787,6 +1015,7 @@ class GadgetRuntime(private val appContext: Context) {
             when (intent?.action) {
                 "android.intent.action.PTT.down" -> {
                     log("PTT down broadcast received")
+                    recordPttSeen()
                     if (pairing.awaitingConfirmation) {
                         worker.execute { doConfirm("PTT key") }
                     } else if (isSetUp() && wifiSession.isUp() && hasMicPermission()) {
@@ -806,6 +1035,7 @@ class GadgetRuntime(private val appContext: Context) {
                 }
                 "android.intent.action.PTT.up" -> {
                     log("PTT up broadcast received")
+                    recordPttSeen()
                     if (memoCapture != null) {
                         worker.execute { stopMemoCapture(send = true) }
                     } else if (!pairing.awaitingConfirmation && isSetUp()) {
@@ -814,6 +1044,47 @@ class GadgetRuntime(private val appContext: Context) {
                 }
             }
         }
+    }
+
+    // ------------------------------------------------- PTT setting rollback (W4)
+    //
+    // The Unihertz "Use of PTT key" setting (Settings > Smart
+    // Assistant > Shortcut settings) has been observed reverting
+    // to Zello, after which the PTT broadcasts simply stop. There
+    // is no app-readable API for that vendor setting — no public
+    // Settings key, and watching for a Zello launch would need
+    // usage-stats access we should not request — so the setting
+    // itself is not detectable from here. What IS detectable is
+    // absence: the last broadcast seen, persisted as
+    // elapsedRealtime (ms since boot) so "not seen since this
+    // boot" survives process death and is distinguishable from a
+    // previous boot's value (W4Policy.pttSeenThisBoot). The main
+    // screen shows it, with a warning while set up but unseen.
+
+    private fun recordPttSeen() {
+        appContext.getSharedPreferences("ptt_state", Context.MODE_PRIVATE).edit()
+            .putLong("last_ptt_elapsed_ms", SystemClock.elapsedRealtime())
+            .putLong("last_ptt_wall_ms", System.currentTimeMillis())
+            .apply()
+        refreshPttState()
+    }
+
+    /** Recompute the main-screen PTT line (Activity calls on resume). */
+    fun refreshPttState() {
+        val prefs = appContext.getSharedPreferences("ptt_state", Context.MODE_PRIVATE)
+        val lastElapsed = prefs.getLong("last_ptt_elapsed_ms", 0L)
+        val nowElapsed = SystemClock.elapsedRealtime()
+        pttStateText = when {
+            W4Policy.pttSeenThisBoot(lastElapsed, nowElapsed) -> {
+                val wall = prefs.getLong("last_ptt_wall_ms", 0L)
+                val at = synchronized(logLines) { timeFmt.format(Date(wall)) }
+                "PTT: 最終受信 $at"
+            }
+            W4Policy.pttWarning(isSetUp(), lastElapsed, nowElapsed) ->
+                "⚠ PTT未受信（起動後）: PTTキー設定を確認"
+            else -> "PTT: 未受信（起動後）"
+        }
+        uiListener?.onPttState(pttStateText)
     }
 
     private fun doConfirm(source: String) {
@@ -866,19 +1137,24 @@ class GadgetRuntime(private val appContext: Context) {
         val bytes = (msg + "\n").toByteArray(Charsets.UTF_8)
         val max = minOf(conn.mtu - 3, 512).coerceAtLeast(1)
         val part = if (bytes.size > max) bytes.copyOfRange(0, max) else bytes
-        worker.execute {
-            try {
-                // Through notifyOne, not a raw notify: onNotificationSent
-                // carries no characteristic, so this notification's late
-                // callback could otherwise release the latch a paced send
-                // (notifyOne) is waiting on and defeat its pacing. Paced
-                // like every other send, the mirror's own callback is
-                // consumed before the task ends and nothing of the
-                // mirror's is left outstanding.
-                notifyOne(conn, tx, part)
-            } catch (e: Exception) {
-                // silent by design
+        try {
+            worker.execute {
+                try {
+                    // Through notifyOne, not a raw notify: onNotificationSent
+                    // carries no characteristic, so this notification's late
+                    // callback could otherwise release the latch a paced send
+                    // (notifyOne) is waiting on and defeat its pacing. Paced
+                    // like every other send, the mirror's own callback is
+                    // consumed before the task ends and nothing of the
+                    // mirror's is left outstanding.
+                    notifyOne(conn, tx, part)
+                } catch (e: Exception) {
+                    // silent by design
+                }
             }
+        } catch (e: Exception) {
+            // Worker already shut down (stop racing a log from a
+            // receiver/binder thread): the mirror is best-effort.
         }
     }
 
@@ -1270,6 +1546,13 @@ class GadgetRuntime(private val appContext: Context) {
         storeCreds = { c -> storeMgCreds(c) },
         clearCreds = {
             clearStoredCredentials()
+            // W4: a forget also ends the Wi-Fi session; its
+            // credentials are gone and the network callback will
+            // not restart it (isSetUp() is false now).
+            wifiSession.stop()
+            wifiStateText = "Wi-Fiセッション: 未開始"
+            uiListener?.onWifiState(wifiStateText)
+            refreshPttState()
             refreshAdvertising()
             updateStatus("credentials cleared (forget)")
         },
@@ -1540,6 +1823,21 @@ class GadgetRuntime(private val appContext: Context) {
         @Volatile var stopRequested = false
         @Volatile var drainAndExit = false
         @Volatile var abandoned = false
+        /**
+         * W4: why the turn was aborted (BLE disconnect / adapter
+         * off), or null. Set from binder/receiver threads via
+         * abortCapture, never through the worker queue — the
+         * worker may be blocked in stopCapture's patient flush,
+         * which is exactly the wait the abort must cut short
+         * (the failed=412 / 30 s flush incident).
+         */
+        @Volatile var abortReason: String? = null
+        /**
+         * stopCapture claims the session instead of clearing the
+         * runtime's reference up front, so abortCapture can still
+         * find (and abort) a session whose flush is in progress.
+         */
+        @Volatile var stopClaimed = false
         /** Wall-clock deadline for the PTT-up flush; 0 = not draining. */
         @Volatile var drainDeadlineMs = 0L
         val sent = AtomicInteger(0)
@@ -1562,6 +1860,51 @@ class GadgetRuntime(private val appContext: Context) {
 
     private val captureLock = Any()
     @Volatile private var capture: CaptureSession? = null
+
+    /**
+     * W4: abort the running capture promptly because its BLE
+     * connection died (disconnect callback, adapter off) —
+     * mid-capture or mid-flush. Before this, a dead connection
+     * left the sender retrying fires that could never land: the
+     * queue filled to 400 frames and the PTT-up flush burned its
+     * whole 30 s cap before giving up (failed=412). The existing
+     * disconnect handler queued stopCapture on the worker, but
+     * the worker is the thread blocked in that flush, and the
+     * session reference was already cleared, so nothing could
+     * preempt it.
+     *
+     * This runs synchronously on the caller's thread (binder /
+     * receiver): flag the session abandoned (sender and flush
+     * waits all check it in their poll slices), discard the
+     * queued frames, and stop the recorder so the capture thread
+     * unblocks. Cleanup (thread joins, release, turn summary)
+     * stays with stopCapture — either the flush already running
+     * on the worker, which now returns at once, or a queued
+     * stopCapture(flush = false). [conn] null aborts whatever is
+     * running (adapter off kills every connection).
+     */
+    private fun abortCapture(conn: ConnState?, reason: String) {
+        val session = capture ?: return
+        if (conn != null &&
+            !W4Policy.captureAbortNeeded(session.conn.address, conn.address)
+        ) {
+            return
+        }
+        synchronized(session) {
+            if (session.abortReason != null) return
+            session.abortReason = reason
+        }
+        session.abandoned = true
+        session.stopRequested = true
+        val discarded = session.queue.size
+        session.queue.clear()
+        try { session.recorder?.stop() } catch (e: Exception) { /* ignore */ }
+        log(
+            "mg: capture aborted ($reason); discarding $discarded queued " +
+                "frames, sent=${session.sent.get()} " +
+                "failed=${session.failed.get()}"
+        )
+    }
 
     /**
      * Starts LC3 capture for [conn]'s PTT turn. Called from
@@ -1892,16 +2235,50 @@ class GadgetRuntime(private val appContext: Context) {
      * running. Logs the turn's frame counts and flush duration.
      */
     private fun stopCapture(flush: Boolean) {
-        val session = synchronized(captureLock) {
-            val s = capture
-            capture = null
-            s
-        } ?: return
+        val session = capture ?: return
+        stopCaptureSession(session, flush)
+    }
+
+    /**
+     * Stop one specific session. Claim, don't clear (W4): the
+     * reference stays until the stop completes so abortCapture
+     * can find a session whose flush is in progress on this
+     * thread and cut it short. A second stop for the same
+     * session — or a queued stop that lands after a newer turn
+     * replaced it — is a no-op, never a stop of the new turn.
+     */
+    private fun stopCaptureSession(session: CaptureSession, flush: Boolean) {
+        synchronized(captureLock) {
+            if (capture !== session || session.stopClaimed) return
+            session.stopClaimed = true
+        }
+        try {
+            stopCaptureClaimed(session, flush)
+        } finally {
+            synchronized(captureLock) {
+                if (capture === session) capture = null
+            }
+        }
+    }
+
+    private fun stopCaptureClaimed(session: CaptureSession, flush: Boolean) {
         session.stopRequested = true
         try { session.recorder?.stop() } catch (e: Exception) { /* ignore */ }
         session.captureThread?.join(1000)
         var flushMs = 0L
-        if (flush) {
+        if (flush && session.abandoned) {
+            // W4: the connection died before/during the flush;
+            // there is nobody to flush to. Discard and finish now
+            // instead of burning the 30 s cap (failed=412).
+            val discarded = session.queue.size
+            session.queue.clear()
+            session.senderThread?.join(300)
+            session.conn.notifyOutstanding.set(0)
+            log(
+                "mg: capture flush skipped (aborted: " +
+                    "${session.abortReason}); discarded $discarded frames"
+            )
+        } else if (flush) {
             val flushStartMs = System.currentTimeMillis()
             val deadlineMs = flushStartMs + CAPTURE_FLUSH_CAP_MS
             session.drainDeadlineMs = deadlineMs
@@ -1925,12 +2302,23 @@ class GadgetRuntime(private val appContext: Context) {
             // its own once the queue is empty), in slices so
             // progress can be logged.
             while (session.senderThread?.isAlive == true &&
+                !session.abandoned &&
                 System.currentTimeMillis() < deadlineMs
             ) {
                 session.senderThread?.join(250)
                 logProgress()
             }
-            if (session.senderThread?.isAlive == true) {
+            if (session.abandoned) {
+                // W4: disconnect/adapter-off landed mid-flush.
+                val discarded = session.queue.size
+                session.queue.clear()
+                session.senderThread?.join(300)
+                log(
+                    "mg: capture flush aborted (${session.abortReason}) " +
+                        "after ${System.currentTimeMillis() - flushStartMs} ms; " +
+                        "discarded $discarded queued frames"
+                )
+            } else if (session.senderThread?.isAlive == true) {
                 log(
                     "mg: capture flush TIMED OUT after " +
                         "${CAPTURE_FLUSH_CAP_MS} ms; dropping " +
@@ -1946,6 +2334,7 @@ class GadgetRuntime(private val appContext: Context) {
             // overtake the turn's tail. notifyOne's own drain wait
             // is the second line of defence.
             while (session.conn.notifyOutstanding.get() > 0 &&
+                !session.abandoned &&
                 System.currentTimeMillis() < deadlineMs
             ) {
                 try {
@@ -1959,7 +2348,9 @@ class GadgetRuntime(private val appContext: Context) {
             if (outstanding > 0) {
                 log(
                     "mg: capture flush: $outstanding notification(s) still " +
-                        "outstanding at deadline; resetting counter"
+                        "outstanding " +
+                        (if (session.abandoned) "after abort" else "at deadline") +
+                        "; resetting counter"
                 )
                 // Heal the counter: those callbacks are lost or
                 // very late, and leaving the count up would make
@@ -2024,7 +2415,10 @@ class GadgetRuntime(private val appContext: Context) {
         }
         if (!ad.isEnabled) {
             // A service cannot show the enable dialog; the Activity
-            // does, then calls retryBle().
+            // does, then calls retryBle(). W4: the adapter-state
+            // receiver also re-opens BLE on STATE_ON, so a boot
+            // with Bluetooth off recovers without the Activity.
+            adapterWasOff = true
             log("bluetooth is off; waiting for enable")
             updateStatus("bluetooth off")
             uiListener?.onBluetoothOff()
@@ -2475,11 +2869,20 @@ class GadgetRuntime(private val appContext: Context) {
                 }
                 if (activeConn === conn) activeConn = null
                 if (pairingConn === conn) pairingConn = null
-                // A disconnect mid-turn ends capture at once (no flush:
-                // the peer is gone). Off the binder thread: stopCapture
-                // joins the audio threads.
-                if (capture?.conn === conn) {
-                    worker.execute { stopCapture(flush = false) }
+                // A disconnect mid-turn aborts capture at once (no
+                // flush: the peer is gone). W4: the abort itself is
+                // synchronous on this binder thread — queueing it
+                // on the worker could not preempt a flush already
+                // blocking that worker (30 s, failed=412). Only
+                // the cleanup joins go to the worker; if a flush
+                // is running there, the abort makes it return
+                // promptly and this queued stop is a no-op.
+                val dying = capture?.takeIf { it.conn === conn }
+                abortCapture(conn, "BLE disconnect")
+                if (dying != null) {
+                    try {
+                        worker.execute { stopCaptureSession(dying, flush = false) }
+                    } catch (e: Exception) { /* worker gone (stop) */ }
                 }
                 // Like the reference: a disconnect clears the pairing
                 // session — when this connection carried it.
@@ -2980,6 +3383,7 @@ class GadgetRuntime(private val appContext: Context) {
                 )
                 sendStatus(conn, "auth_ok")
                 updateStatus("setup complete (provisioned)")
+                refreshPttState()
                 // W1: with Wi-Fi provisioned and Android online, bring
                 // the Noise session up right away (own thread; BLE
                 // setup continues unaffected).
@@ -3065,6 +3469,14 @@ class GadgetRuntime(private val appContext: Context) {
             edit.remove("wifi_auth")
         }
         edit.remove("access_expires_at")
+        // W4 token reconciliation: a fresh commit supersedes any
+        // Wi-Fi-rotated pair from a previous setup. wifi_* outrank
+        // the provisioned pair in the Wi-Fi config lookup, so
+        // leaving them would keep the session on the old account's
+        // tokens; cleared, the lookup falls back to the pair just
+        // committed. (A live session keeps its socket until it
+        // drops; the next attempt reads the new pair.)
+        for (key in W4Policy.WIFI_TOKEN_KEYS) edit.remove(key)
         // A setup commit derives the token proof key K from the access
         // token it provisioned and freezes it (mgcommands.h, Token proof);
         // credentials_update refreshes never re-derive it.
@@ -3107,7 +3519,11 @@ class GadgetRuntime(private val appContext: Context) {
             "api_url_v2", "noise_host", "preferred_vm_id", "paired", "paired_at_ms",
             "access_expires_at", "proof_key_b64",
             "wifi_ssid", "wifi_password", "wifi_auth"
-        )) {
+        ) + W4Policy.WIFI_TOKEN_KEYS) {
+            // W4: wifi_* rotated tokens go too — left behind, a
+            // forgotten gadget stayed credentialed on Wi-Fi and a
+            // later re-setup inherited the old pair (see
+            // storeCredentials).
             edit.remove(key)
         }
         edit.apply()

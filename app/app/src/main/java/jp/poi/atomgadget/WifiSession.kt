@@ -22,6 +22,9 @@ import javax.net.ssl.HttpsURLConnection
  *  - voice-memo POST /chat/stream (link_client.py send_voice shape,
  *    chunked upload over 64 KiB) with reply tracking in
  *    [ChatTurnTracker]; the finished reply goes to [onReply].
+ * W4 adds network-follow hooks (wake / markNetworkLost) driven by
+ * the runtime's ConnectivityManager callback; the backoff itself
+ * is unchanged.
  *
  * Token rules unchanged from W1: BLE-provisioned credentials are
  * read-only here; a refresh writes only the wifi_* prefs keys via
@@ -56,6 +59,14 @@ class WifiSession(
 
     @Volatile private var supervisorRunning = false
     @Volatile private var stopRequested = false
+    /**
+     * W4: a prompt-reconnect request (Wi-Fi became available, or a
+     * manual start) that arrived while an attempt was in flight.
+     * The backoff wait consumes it and skips the sleep, so the
+     * wake is not lost just because it beat the wait. Cleared when
+     * the session comes up.
+     */
+    @Volatile private var wakeRequested = false
     @Volatile private var up = false
     @Volatile private var ws: WebSocketClient? = null
     @Volatile private var transport: NoiseTransport? = null
@@ -82,6 +93,10 @@ class WifiSession(
     fun start(reason: String): Boolean {
         if (supervisorRunning) {
             log("wifi-session: reconnect requested ($reason); waking supervisor")
+            // A start racing a stop (supervisor still winding down)
+            // cancels the stop instead of being swallowed by it.
+            stopRequested = false
+            wakeRequested = true
             synchronized(wakeLock) { wakeLock.notifyAll() }
             return false
         }
@@ -97,6 +112,37 @@ class WifiSession(
     fun stop() {
         stopRequested = true
         synchronized(wakeLock) { wakeLock.notifyAll() }
+        try { ws?.close() } catch (_: Exception) {}
+    }
+
+    /**
+     * W4 network-follow: Wi-Fi became available while the
+     * supervisor is backing off (or mid-attempt). Wake it now
+     * instead of letting it sleep out the backoff; the failure
+     * budget is unchanged (a supervisor that already gave up is
+     * restarted by start(), with a fresh budget). Returns false
+     * when no supervisor is running — the caller then starts one.
+     */
+    fun wake(reason: String): Boolean {
+        if (!supervisorRunning) return false
+        log("wifi-session: wake requested ($reason); reconnecting promptly")
+        wakeRequested = true
+        synchronized(wakeLock) { wakeLock.notifyAll() }
+        return true
+    }
+
+    /**
+     * W4 network-follow: the last Wi-Fi network went away. Mark
+     * the session down immediately and close the socket so the
+     * read loop ends now instead of at the next ping timeout;
+     * the supervisor then retries under its normal backoff, and
+     * wake() on the network's return cuts that wait short.
+     */
+    fun markNetworkLost() {
+        if (up) {
+            log("wifi-session: Wi-Fi lost; marking session down")
+            setUp(false, "network lost")
+        }
         try { ws?.close() } catch (_: Exception) {}
     }
 
@@ -138,12 +184,24 @@ class WifiSession(
                     )
                     return
                 }
-                log(
-                    "wifi-session: reconnect in ${backoffMs / 1000}s " +
-                        "(failure $failures/$MAX_CONSECUTIVE_FAILURES)"
-                )
                 synchronized(wakeLock) {
-                    try { wakeLock.wait(backoffMs) } catch (_: InterruptedException) {}
+                    if (wakeRequested && !stopRequested) {
+                        // W4: the network (or the user) already
+                        // asked for a prompt retry while the failed
+                        // attempt was in flight; do not sleep.
+                        wakeRequested = false
+                        log(
+                            "wifi-session: wake pending; reconnecting now " +
+                                "(failure $failures/$MAX_CONSECUTIVE_FAILURES)"
+                        )
+                    } else {
+                        log(
+                            "wifi-session: reconnect in ${backoffMs / 1000}s " +
+                                "(failure $failures/$MAX_CONSECUTIVE_FAILURES)"
+                        )
+                        try { wakeLock.wait(backoffMs) } catch (_: InterruptedException) {}
+                        wakeRequested = false
+                    }
                 }
                 backoffMs = minOf(backoffMs * 2, MAX_BACKOFF_MS)
             }
@@ -155,6 +213,7 @@ class WifiSession(
     }
 
     private fun setUp(value: Boolean, detail: String) {
+        if (value) wakeRequested = false
         if (up != value) {
             up = value
             onState(value, detail)
@@ -983,7 +1042,9 @@ class WifiSession(
         private const val CONTROL_PATH = "/api/gadget/control"
         private const val CHAT_PATH = "/chat/stream"
         private const val SUBSCRIBE_PATH = "/chat/subscribe"
-        private const val USER_AGENT = "atomgadget/0.9.0-w3 (Unihertz Atom; Android 9)"
+        // Kept in step with GadgetRuntime.VERSION by hand (this
+        // file stays Android-free for the JVM tests).
+        private const val USER_AGENT = "atomgadget/0.10.0-w4 (Unihertz Atom; Android 9)"
         private const val PING_INTERVAL_MS = 20_000L
         private const val MAX_REDIRECTS = 5
         private const val MAX_CONTROL_MESSAGE_BYTES = 256 * 1024

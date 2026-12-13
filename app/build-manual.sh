@@ -37,6 +37,8 @@ mkdir -p "$BUILD/dex"
   "$APP_DIR/app/src/main/java/jp/poi/atomgadget/WebSocketClient.kt" \
   "$APP_DIR/app/src/main/java/jp/poi/atomgadget/WifiSession.kt" \
   "$APP_DIR/app/src/main/java/jp/poi/atomgadget/VoiceChat.kt" \
+  "$APP_DIR/app/src/main/java/jp/poi/atomgadget/Resilience.kt" \
+  "$APP_DIR/app/src/main/java/jp/poi/atomgadget/BootReceiver.kt" \
   "$APP_DIR"/third_party/lc3-kotlin/src/com/musegadgets/lc3/*.kt
 
 # 2) aapt2 link (manifest + resources) -> base APK
@@ -44,7 +46,7 @@ mkdir -p "$BUILD/dex"
   -I "$AJAR" \
   --manifest "$APP_DIR/app/src/main/AndroidManifest.xml" \
   --min-sdk-version 28 --target-sdk-version 28 \
-  --version-code 29 --version-name 0.9.2-w3
+  --version-code 30 --version-name 0.10.0-w4
 
 # 3) dex
 "$BT/d8" --min-api 28 --lib "$AJAR" \

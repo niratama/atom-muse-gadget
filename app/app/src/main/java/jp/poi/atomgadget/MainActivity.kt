@@ -37,6 +37,7 @@ class MainActivity : Activity() {
     private lateinit var micStateView: TextView
     private lateinit var batteryStateView: TextView
     private lateinit var wifiStateView: TextView
+    private lateinit var pttStateView: TextView
     private lateinit var replyView: TextView
     private lateinit var tokenInput: EditText
 
@@ -56,6 +57,7 @@ class MainActivity : Activity() {
             tokenStateView.text = rt.tokenStateText
             micStateView.text = rt.micStateText
             wifiStateView.text = rt.wifiStateText
+            pttStateView.text = rt.pttStateText
             replyView.text = rt.lastReplyText
             setConfirmEnabled(rt.confirmEnabled)
         }
@@ -79,6 +81,7 @@ class MainActivity : Activity() {
         }
         override fun onWifiState(text: String) = runOnUiThread { wifiStateView.text = text }
         override fun onReply(text: String) = runOnUiThread { replyView.text = text }
+        override fun onPttState(text: String) = runOnUiThread { pttStateView.text = text }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -114,6 +117,7 @@ class MainActivity : Activity() {
         super.onResume()
         refreshBatteryState()
         runtime?.refreshMicState()
+        runtime?.refreshPttState()
     }
 
     override fun onDestroy() {
@@ -183,6 +187,13 @@ class MainActivity : Activity() {
         batteryStateView = TextView(this).apply {
             textSize = 13f
             maxLines = 1
+        }
+        // W4: last PTT broadcast seen / rollback warning. The
+        // Unihertz PTT-key setting cannot be read from the app,
+        // so absence since boot is the indicator (31-PHASE2-W4.md).
+        pttStateView = TextView(this).apply {
+            textSize = 13f
+            maxLines = 2
         }
         confirmButton = Button(this).apply {
             text = "ペアリングを承認（PTTの代替）"
@@ -272,6 +283,7 @@ class MainActivity : Activity() {
         main.addView(statusView)
         main.addView(wifiStateView)
         main.addView(batteryStateView)
+        main.addView(pttStateView)
         main.addView(confirmButton)
         main.addView(replyLabel)
         main.addView(
