@@ -173,6 +173,44 @@ fun main() {
             !PairingPrompt.shouldShow(false))
     }
 
+    // Side-chat list JSON import (0.14.4).
+    run {
+        val a = "123e4567-e89b-12d3-a456-426614174000"
+        val b = "123e4567-e89b-12d3-a456-426614174001"
+        val bare = SideChatList.parseReply(
+            "[{\"name\":\"Atom\",\"id\":\"$a\"},{\"name\":\"Tips\",\"id\":\"$b\"}]"
+        )
+        check("list bare json", bare.size == 2 && bare[0].name == "Atom")
+        val fenced = SideChatList.parseReply(
+            "こちらです:\n```json\n[{\"name\":\"Atom\",\"id\":\"$a\"}]\n```\n以上"
+        )
+        check("list fenced with prose",
+            fenced.size == 1 && fenced[0].id == a)
+        val brackets = SideChatList.parseReply(
+            "[注] [{\"name\":\"x]y\",\"id\":\"$a\"}]"
+        )
+        check("list bracket in name",
+            brackets.size == 1 && brackets[0].name == "x]y")
+        val messy = SideChatList.parseReply(
+            "[{\"name\":\"bad\",\"id\":\"nope\"},{\"id\":\"$a\"}" +
+                ",{\"name\":\"dup\",\"id\":\"$a\"}]"
+        )
+        check("list invalid skipped, dup dropped, name fallback",
+            messy.size == 1 && messy[0].name == "123e4567…")
+        check("list no json empty",
+            SideChatList.parseReply("一覧はありません").isEmpty())
+        check("list empty array empty",
+            SideChatList.parseReply("[]").isEmpty())
+        val round = SideChatList.decodeStored(SideChatList.encode(bare))
+        check("list encode roundtrip", round == bare)
+        check("list label name",
+            SideChatList.labelFor(bare, b) == "Tips")
+        check("list label main",
+            SideChatList.labelFor(bare, "") == "Main")
+        check("list prompt shape",
+            SideChatList.PROMPT.contains("[{\"name\""))
+    }
+
     println("ui: $checks checks, failures=$failures")
     if (failures > 0) kotlin.system.exitProcess(1)
 }

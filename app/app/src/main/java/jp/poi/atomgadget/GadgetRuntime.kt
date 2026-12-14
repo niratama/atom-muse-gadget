@@ -233,7 +233,8 @@ class GadgetRuntime(private val appContext: Context) {
         private const val CHUNK_MAGIC = 0xFE
         private const val CHUNK_HEADER_BYTES = 3
         private const val MAX_NOTIFY_CHUNK = 160
-        const val VERSION = "0.14.1"
+        const val VERSION = "0.14.5"
+        const val SIDE_CHAT_LIST_WAIT_MS = 180_000L
         // Linux network.py CURRENT_CONNECTION_LABEL: the dummy
         // wifi_scan entry offered when already online.
         private const val WIFI_CURRENT_CONNECTION_LABEL = "Use current connection"
@@ -354,6 +355,8 @@ class GadgetRuntime(private val appContext: Context) {
         fun onHeadsetPlugged(plugged: Boolean)
         /** Chat history store changed (0.13.2 fetch). */
         fun onHistoryUpdated()
+        /** Side-chat list imported (0.14.4). */
+        fun onSideChatListUpdated()
     }
 
     @Volatile var uiListener: UiListener? = null
@@ -2406,6 +2409,45 @@ class GadgetRuntime(private val appContext: Context) {
         }
     }
 
+    /** Imported side-chat list (0.14.4), ui prefs JSON. */
+    fun sideChatList(): List<SideChatEntry> =
+        SideChatList.decodeStored(
+            uiPrefs().getString("side_chat_list_json", null)
+        )
+
+    // Deadline for the pending list-request reply (0.14.4);
+    // 0 = none. The next presented reply inside the window
+    // is parsed as the list instead of shown/spoken raw.
+    @Volatile private var sideChatListPendingUntilMs = 0L
+
+    /**
+     * Ask Muse for the side-chat list (0.14.4): posts
+     * SideChatList.PROMPT as a text turn in the current
+     * chat (the subscription must match the reply's chat).
+     * False when a turn is in flight or Wi-Fi is down.
+     */
+    fun requestSideChatList(): Boolean {
+        if (memoTurnInFlight) {
+            log("chat: side chat list request refused (turn in flight)")
+            return false
+        }
+        sideChatListPendingUntilMs =
+            System.currentTimeMillis() + SIDE_CHAT_LIST_WAIT_MS
+        memoTurnInFlight = true
+        refreshAvatar()
+        val posted = wifiSession.postTextMessage(SideChatList.PROMPT)
+        if (!posted) {
+            sideChatListPendingUntilMs = 0L
+            memoTurnInFlight = false
+            refreshAvatar()
+            log("chat: side chat list request not posted (session down)")
+        } else {
+            log("chat: side chat list requested")
+            updateStatus("サイドチャット一覧を依頼中…")
+        }
+        return posted
+    }
+
     // All guarded by historyLock (0.13.10, review #4).
     private var historyFetchInFlight = false
     /** Bumped on every side-chat change. */
@@ -2550,6 +2592,39 @@ class GadgetRuntime(private val appContext: Context) {
 
     /** Reply presentation: bounded screen text + Android TTS. */
     private fun presentReply(text: String, userText: String? = null) {
+        // Side-chat list import (0.14.4): the reply to our
+        // list request is JSON machinery, not conversation —
+        // store it, present a one-line summary, skip history
+        // and raw-JSON TTS. Parse failure falls through to
+        // normal presentation so nothing is swallowed.
+        if (sideChatListPendingUntilMs > 0L &&
+            System.currentTimeMillis() <= sideChatListPendingUntilMs
+        ) {
+            sideChatListPendingUntilMs = 0L
+            val entries = SideChatList.parseReply(text)
+            if (entries.isNotEmpty()) {
+                uiPrefs().edit()
+                    .putString(
+                        "side_chat_list_json",
+                        SideChatList.encode(entries)
+                    )
+                    .apply()
+                log("chat: side chat list imported entries=${entries.size}")
+                val summary =
+                    "サイドチャット一覧を更新しました（${entries.size}件）"
+                lastReplyText = summary
+                uiListener?.onReply(summary)
+                uiListener?.onSideChatListUpdated()
+                updateStatus("返信受信")
+                wakeScreenBriefly()
+                speakReply(summary)
+                return
+            }
+            log(
+                "chat: side chat list reply unparseable " +
+                    "(len=${text.length}); presenting normally"
+            )
+        }
         // Embed tokens ([[hatch_widget:...]]) are chat-UI
         // machinery: never shown or spoken (0.13.6). A reply
         // that was only a token presents nothing.

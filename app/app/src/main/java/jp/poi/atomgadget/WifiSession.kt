@@ -832,20 +832,38 @@ class WifiSession(
      * path. Sending/ack run on a worker thread; the reply arrives
      * via [onReply] when the turn completes.
      */
-    fun postVoiceMemo(wav: ByteArray): Boolean {
+    fun postVoiceMemo(wav: ByteArray): Boolean =
+        postChatTurn("voice memo") { cfg ->
+            VoiceMemo.payloadJson(cfg.nodeId, wav, chatSessionId())
+        }
+
+    /**
+     * Post one plain text turn (0.14.4, side-chat list
+     * request). Same turn tracking / reply path as a voice
+     * memo; false when down or a turn is in flight.
+     */
+    fun postTextMessage(message: String): Boolean =
+        postChatTurn("text message") { cfg ->
+            TextMessage.payloadJson(cfg.nodeId, message, chatSessionId())
+        }
+
+    private fun postChatTurn(
+        tag: String,
+        bodyJson: (Config) -> String
+    ): Boolean {
         val tp = transport
         val client = ws
         if (!up || tp == null || client == null) return false
         synchronized(trackerLock) {
             if (tracker.isActive) {
-                log("wifi-session: voice turn already in flight; memo refused")
+                log("wifi-session: turn already in flight; $tag refused")
                 return false
             }
             tracker.beginTurn()
             turnPresented = false
             turnCallbackPending = true
         }
-        Thread({ sendVoiceMemo(client, tp, wav) }, "wifi-voice-send").also {
+        Thread({ sendChatTurn(client, tp, tag, bodyJson) }, "wifi-chat-send").also {
             it.isDaemon = true
             it.start()
         }
@@ -948,15 +966,19 @@ class WifiSession(
         return null
     }
 
-    private fun sendVoiceMemo(client: WebSocketClient, tp: NoiseTransport, wav: ByteArray) {
+    private fun sendChatTurn(
+        client: WebSocketClient,
+        tp: NoiseTransport,
+        tag: String,
+        bodyJson: (Config) -> String
+    ) {
         val startedMs = System.currentTimeMillis()
         try {
             val cfg = config() ?: throw IllegalStateException("credentials gone")
-            val body = VoiceMemo.payloadJson(cfg.nodeId, wav, chatSessionId())
-                .toByteArray(Charsets.UTF_8)
+            val body = bodyJson(cfg).toByteArray(Charsets.UTF_8)
             log(
-                "wifi-session: voice memo posting (wav=${wav.size}B, " +
-                    "body=${body.size}B, subscribeOpen=$subscribeOpen)"
+                "wifi-session: $tag posting (body=${body.size}B, " +
+                    "subscribeOpen=$subscribeOpen)"
             )
             val pending = PendingRequest()
             val streamId: Long
@@ -997,19 +1019,19 @@ class WifiSession(
             val acked = pending.await(REQUEST_TIMEOUT_MS)
             handlers.remove(streamId)
             if (!acked) {
-                log("wifi-session: voice memo ack timeout (${REQUEST_TIMEOUT_MS}ms)")
+                log("wifi-session: $tag ack timeout (${REQUEST_TIMEOUT_MS}ms)")
                 finishTurn()
                 return
             }
             if (pending.overflow) {
-                log("wifi-session: voice memo ack body exceeded cap; dropping turn")
+                log("wifi-session: $tag ack body exceeded cap; dropping turn")
                 finishTurn()
                 return
             }
             val status = pending.status
             val responseText = pending.bodyText()
             log(
-                "wifi-session: voice memo ack status=$status " +
+                "wifi-session: $tag ack status=$status " +
                     "body=${responseText.length} chars " +
                     "in ${System.currentTimeMillis() - startedMs}ms"
             )
@@ -1020,7 +1042,7 @@ class WifiSession(
             val response = try {
                 MiniJson.parseObject(responseText)
             } catch (e: Exception) {
-                log("wifi-session: voice memo ack unparseable")
+                log("wifi-session: $tag ack unparseable")
                 finishTurn()
                 return
             }
@@ -1049,7 +1071,7 @@ class WifiSession(
             checkTurnComplete()
         } catch (e: Exception) {
             log(
-                "wifi-session: voice memo failed " +
+                "wifi-session: $tag failed " +
                     "(${e.javaClass.simpleName}: ${e.message})"
             )
             finishTurn()

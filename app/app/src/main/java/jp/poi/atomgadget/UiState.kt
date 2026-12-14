@@ -271,3 +271,110 @@ object SideChatId {
     fun label(id: String?): String =
         if (id.isNullOrEmpty()) "Main" else id.take(8) + "…"
 }
+
+/** One side chat from the imported list (0.14.4). */
+data class SideChatEntry(val name: String, val id: String)
+
+/**
+ * Side-chat list JSON import (0.14.4). The protocol has no
+ * chat-list endpoint, so the gadget asks Muse itself: it
+ * posts [PROMPT] as a text turn and extracts the JSON array
+ * from the reply. Extraction is robust to code fences and
+ * surrounding prose: every '[' is tried as an array start
+ * (balanced scan respecting strings), the first candidate
+ * that parses into valid entries wins. Entries need a UUID
+ * id (SideChatId rules); name falls back to the short id.
+ * Duplicates by id are dropped, order preserved, cap 64.
+ */
+object SideChatList {
+    const val MAX_ENTRIES = 64
+
+    const val PROMPT =
+        "サイドチャットのID一覧をJSON形式 " +
+            "[{\"name\":\"サイドチャット名\",\"id\":\"サイドチャットID\"},...] " +
+            "で出力して。説明文なしでJSONだけ返して"
+
+    /** Entries from a reply text; empty when none parse. */
+    fun parseReply(text: String): List<SideChatEntry> {
+        var from = 0
+        while (true) {
+            val start = text.indexOf('[', from)
+            if (start < 0) return emptyList()
+            val end = balancedEnd(text, start)
+            if (end > start) {
+                val entries = try {
+                    entriesFrom(MiniJson.parse(text.substring(start, end + 1)))
+                } catch (_: Exception) {
+                    emptyList()
+                }
+                if (entries.isNotEmpty()) return entries
+            }
+            from = start + 1
+        }
+    }
+
+    /** Index of the ']' balancing the '[' at [start], or -1. */
+    private fun balancedEnd(text: String, start: Int): Int {
+        var depth = 0
+        var inString = false
+        var escaped = false
+        for (i in start until text.length) {
+            val c = text[i]
+            if (inString) {
+                when {
+                    escaped -> escaped = false
+                    c == '\\' -> escaped = true
+                    c == '"' -> inString = false
+                }
+            } else when (c) {
+                '"' -> inString = true
+                '[', '{' -> depth++
+                ']', '}' -> {
+                    depth--
+                    if (depth == 0) return if (c == ']') i else -1
+                    if (depth < 0) return -1
+                }
+            }
+        }
+        return -1
+    }
+
+    private fun entriesFrom(value: Any?): List<SideChatEntry> {
+        val list = value as? List<*> ?: return emptyList()
+        val seen = HashSet<String>()
+        val out = ArrayList<SideChatEntry>()
+        for (item in list) {
+            val map = item as? Map<*, *> ?: continue
+            val rawId = (map["id"] as? String)
+                ?: (map["session_id"] as? String) ?: continue
+            val id = SideChatId.normalize(rawId) ?: continue
+            if (id.isEmpty() || !seen.add(id)) continue
+            val name = (map["name"] as? String)?.trim()
+                ?.takeIf { it.isNotEmpty() } ?: SideChatId.label(id)
+            out.add(SideChatEntry(name.take(80), id))
+            if (out.size >= MAX_ENTRIES) break
+        }
+        return out
+    }
+
+    /** Persisted form: the same JSON array shape. */
+    fun encode(entries: List<SideChatEntry>): String =
+        MiniJson.stringify(entries.map {
+            linkedMapOf<String, Any?>("name" to it.name, "id" to it.id)
+        })
+
+    fun decodeStored(text: String?): List<SideChatEntry> {
+        if (text.isNullOrEmpty()) return emptyList()
+        return try {
+            entriesFrom(MiniJson.parse(text))
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    /** Display name for [id] from the list, or short-id label. */
+    fun labelFor(entries: List<SideChatEntry>, id: String?): String =
+        if (id.isNullOrEmpty()) "Main"
+        else entries.firstOrNull { it.id == id }?.name
+            ?: SideChatId.label(id)
+}

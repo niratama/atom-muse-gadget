@@ -138,15 +138,36 @@ fun main() {
         AvatarState.DARK.videoAsset == "avatar/disconnected.mp4" &&
         AvatarState.WAKING.videoAsset == "avatar/waking.mp4" &&
         AvatarState.WORKING.videoAsset == "avatar/connecting.mp4" &&
-        AvatarState.PAIRING.videoAsset == "avatar/pairing.mp4")
+        AvatarState.PAIRING.videoAsset == "avatar/pairing.mp4" &&
+        AvatarState.TOUCH.videoAsset == "avatar/touch.mp4")
     check("screensaver no video",
         AvatarState.SCREENSAVER.videoAsset == null)
     check("video assets distinct",
         AvatarState.values().mapNotNull { it.videoAsset }
-            .toSet().size == 8)
+            .toSet().size == 9)
     check("every video state has poster fallback",
         AvatarState.values().filter { it.videoAsset != null }
             .all { it.asset.endsWith(".png") })
+
+    // 0.14.3: touch reaction only from idle, expires back.
+    check("touch can from idle/touch only",
+        TouchPolicy.canTouch(AvatarState.IDLE) &&
+        TouchPolicy.canTouch(AvatarState.TOUCH) &&
+        !TouchPolicy.canTouch(AvatarState.RECORDING) &&
+        !TouchPolicy.canTouch(AvatarState.DARK) &&
+        !TouchPolicy.canTouch(AvatarState.WAITING))
+    check("touch effective while unexpired",
+        TouchPolicy.effectiveState(AvatarState.IDLE, 100L, 4100L) ==
+            AvatarState.TOUCH)
+    check("touch expires to idle",
+        TouchPolicy.effectiveState(AvatarState.IDLE, 4100L, 4100L) ==
+            AvatarState.IDLE)
+    check("touch never overrides busy states",
+        TouchPolicy.effectiveState(AvatarState.RECORDING, 100L, 4100L) ==
+            AvatarState.RECORDING &&
+        TouchPolicy.effectiveState(AvatarState.DARK, 100L, 4100L) ==
+            AvatarState.DARK)
+    check("touch label hidden", AvatarState.TOUCH.labelJa == null)
 
     println("avatar: $checks checks, failures=$failures")
     if (failures > 0) kotlin.system.exitProcess(1)

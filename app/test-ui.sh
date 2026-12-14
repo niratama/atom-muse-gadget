@@ -18,6 +18,7 @@ mkdir -p "$OUT"
   -d "$OUT/ui-test.jar" \
   "$SRC/AvatarState.kt" \
   "$SRC/UiState.kt" \
+  "$SRC/Pairing.kt" \
   "$APP_DIR/app/src/test/UiTest.kt"
 
 java -cp "$OUT/ui-test.jar:$HOME/tools/kotlinc/lib/kotlin-stdlib.jar" \

@@ -138,6 +138,7 @@ class MainActivity : Activity() {
     private var avatarState: AvatarState = AvatarState.DARK
     private var avatarShown = false
     private var wakingUntilMs = 0L
+    private var touchUntilMs = 0L
     private var headsetPlugged = false
     private var pairingConfirm = false
 
@@ -247,6 +248,9 @@ class MainActivity : Activity() {
             runOnUiThread { setHeadsetPlugged(plugged) }
         override fun onHistoryUpdated() = runOnUiThread {
             if (screen == Screen.HISTORY) rebuildHistory()
+        }
+        override fun onSideChatListUpdated() = runOnUiThread {
+            refreshSideChatSummary()
         }
         override fun onRecordingLevel(
             active: Boolean, fraction: Float, elapsedMs: Long
@@ -854,12 +858,17 @@ class MainActivity : Activity() {
 
     private fun applyEffectiveAvatar() {
         if (!::avatarView.isInitialized) return
+        val nowMs = SystemClock.uptimeMillis()
         val effective = if (pairingConfirm) {
             AvatarState.PAIRING
+        } else if (TouchPolicy.effectiveState(
+                runtimeAvatarState, nowMs, touchUntilMs
+            ) == AvatarState.TOUCH
+        ) {
+            AvatarState.TOUCH
         } else {
             WakingPolicy.effectiveState(
-                runtimeAvatarState, SystemClock.uptimeMillis(),
-                wakingUntilMs
+                runtimeAvatarState, nowMs, wakingUntilMs
             )
         }
         if (avatarShown && effective == avatarState) {
@@ -917,6 +926,9 @@ class MainActivity : Activity() {
             val now = SystemClock.uptimeMillis()
             // Waking face expires back to the runtime state.
             if (avatarState == AvatarState.WAKING && now >= wakingUntilMs) {
+                applyEffectiveAvatar()
+            }
+            if (avatarState == AvatarState.TOUCH && now >= touchUntilMs) {
                 applyEffectiveAvatar()
             }
             updateScreensaver(now)
@@ -1057,10 +1069,76 @@ class MainActivity : Activity() {
         runtime?.sideChatId()
             ?: uiPrefs().getString("side_chat_session_id", "") ?: ""
 
+    private fun sideChatEntries(): List<SideChatEntry> =
+        runtime?.sideChatList()
+            ?: SideChatList.decodeStored(
+                uiPrefs().getString("side_chat_list_json", null)
+            )
+
     private fun refreshSideChatSummary() {
         if (::sideChatView.isInitialized) {
-            sideChatView.text = SideChatId.label(sideChatId())
+            sideChatView.text =
+                SideChatList.labelFor(sideChatEntries(), sideChatId())
         }
+    }
+
+    /**
+     * Side-chat picker (0.14.4): main-screen button opens
+     * the imported list; switching reuses setSideChatId.
+     * 一覧を更新 asks Muse for a fresh JSON list (reply is
+     * imported by the runtime); UUID手入力 keeps the old
+     * paste dialog as fallback.
+     */
+    private fun showSideChatPicker() {
+        val entries = sideChatEntries()
+        val current = sideChatId()
+        val labels = ArrayList<String>()
+        labels.add(if (current.isEmpty()) "✓ メイン" else "メイン")
+        for (e in entries) {
+            labels.add(if (e.id == current) "✓ ${e.name}" else e.name)
+        }
+        labels.add("一覧を更新（Museに依頼）")
+        labels.add("UUIDを手入力…")
+        AlertDialog.Builder(this)
+            .setTitle("チャット切り替え")
+            .setItems(labels.toTypedArray()) { _, which ->
+                when {
+                    which == 0 -> applySideChatId("")
+                    which <= entries.size ->
+                        applySideChatId(entries[which - 1].id)
+                    which == entries.size + 1 -> {
+                        val ok = runtime?.requestSideChatList() ?: false
+                        Toast.makeText(
+                            this,
+                            if (ok) "一覧を依頼しました。返信で更新されます"
+                            else "今は依頼できません（接続・処理中を確認）",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                    else -> showSideChatDialog()
+                }
+            }
+            .setNegativeButton("キャンセル", null)
+            .show()
+    }
+
+    private fun applySideChatId(id: String) {
+        val rt = runtime
+        if (rt != null) {
+            rt.setSideChatId(id)
+        } else {
+            uiPrefs().edit()
+                .putString("side_chat_session_id", id)
+                .remove("chat_history")
+                .apply()
+        }
+        refreshSideChatSummary()
+        Toast.makeText(
+            this,
+            if (id.isEmpty()) "メインの会話に切り替えました"
+            else "「${SideChatList.labelFor(sideChatEntries(), id)}」に切り替えました",
+            Toast.LENGTH_SHORT
+        ).show()
     }
 
     /**
@@ -1409,7 +1487,13 @@ class MainActivity : Activity() {
             textSize = 10f
             setTextColor(COLOR_MUTED)
             gravity = Gravity.CENTER
-        })
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            includeFontPadding = false
+        }, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ))
         return col to circle
     }
 
@@ -1487,10 +1571,23 @@ class MainActivity : Activity() {
             ).apply { leftMargin = dp(8) }
         )
         // Black panel (0.14.0): clips are pure-black
-        // background; the UI background #101418 would show
-        // as a rectangle edge around them.
+        // background. UI background is pure black too
+        // since 0.14.2, so no rectangle edge shows.
         val avatarFrame = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
+            // Touch reaction (0.14.3): tap while idle plays
+            // the petted clip once, then back to idle.
+            setOnClickListener {
+                if (!screensaverShowing &&
+                    TouchPolicy.canTouch(avatarState)
+                ) {
+                    noteInteraction()
+                    touchUntilMs = SystemClock.uptimeMillis() +
+                        TouchPolicy.TOUCH_DURATION_MS
+                    Log.i("AtomGadget", "avatar: touch reaction")
+                    applyEffectiveAvatar()
+                }
+            }
         }
         avatarFrame.addView(avatarView, matchParent())
         avatarVideoViews = Array(2) { slot ->
@@ -1668,7 +1765,7 @@ class MainActivity : Activity() {
         // changed in settings, so the avatar started oversized.
         applyReplyFrameSize()
 
-        // Bottom round buttons: settings / camera / TTS.
+        // Bottom round buttons: settings / chat / camera / TTS.
         val bottom = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
@@ -1677,18 +1774,21 @@ class MainActivity : Activity() {
         val (settingsBtn, _) = roundButton("⚙", "設定", true) {
             showScreen(Screen.SETTINGS)
         }
+        val (chatBtn, _) = roundButton("💬", "チャット切替", true) {
+            showSideChatPicker()
+        }
         // Camera is a future feature: shown grayed/disabled.
         val (cameraBtn, _) = roundButton("📷", "カメラ", false) { }
         val (ttsBtn, ttsIcon) = roundButton("🔊", "読み上げ", true) {
             setTtsEnabled(!ttsEnabled())
         }
         ttsButtonIcon = ttsIcon
-        for (btn in listOf(settingsBtn, cameraBtn, ttsBtn)) {
+        for (btn in listOf(settingsBtn, chatBtn, cameraBtn, ttsBtn)) {
             bottom.addView(
                 btn,
                 LinearLayout.LayoutParams(
                     0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
-                )
+                ).apply { gravity = Gravity.TOP }
             )
         }
         main.addView(bottom)
@@ -1839,9 +1939,9 @@ class MainActivity : Activity() {
         }
         sideChatView = settingRow(
             list, "サイドチャット",
-            SideChatId.label(sideChatId())
+            SideChatList.labelFor(sideChatEntries(), sideChatId())
         ) {
-            showSideChatDialog()
+            showSideChatPicker()
         }
 
         list.addView(sectionHeader("権限"))
@@ -2044,7 +2144,7 @@ class MainActivity : Activity() {
         private const val AVATAR_WEIGHT = 55f
 
         // Dark palette (0.13.0).
-        private val COLOR_BG = Color.rgb(0x10, 0x14, 0x18)
+        private val COLOR_BG = Color.BLACK // pure black: matches avatar video background (0.14.2)
         private val COLOR_SURFACE = Color.rgb(0x1E, 0x2A, 0x33)
         private val COLOR_BUBBLE = Color.rgb(0x1E, 0x2A, 0x33)
         private val COLOR_BUBBLE_MINE = Color.rgb(0x14, 0x4A, 0x44)

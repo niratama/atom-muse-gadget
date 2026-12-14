@@ -107,6 +107,25 @@ object VoiceMemo {
 }
 
 /**
+ * POST /chat/stream body for a plain text turn (0.14.4,
+ * link_client.py send_chat): message only, no items.
+ * Used for the side-chat list request; the reply arrives
+ * through the same turn tracker as a voice memo.
+ */
+object TextMessage {
+    fun payloadJson(nodeId: String, message: String, sessionId: String? = null): String {
+        val body = linkedMapOf<String, Any?>(
+            "message" to message,
+            "device_id" to nodeId,
+            "output_modality" to "text",
+            "device" to "mcu-wearable"
+        )
+        if (!sessionId.isNullOrEmpty()) body["session_id"] = sessionId
+        return MiniJson.stringify(body)
+    }
+}
+
+/**
  * POST /chat/subscribe body (link_client.py subscribe_chat):
  * {"session_id": ...} for a side chat, {} for main. A side
  * chat that has never been spoken to answers 404 until the

@@ -25,6 +25,8 @@ import kotlin.math.sin
  *   waking      -> avatar/waking.mp4      (full-body stretch)
  *   working     -> avatar/connecting.mp4  (making-something)
  *   pairing     -> avatar/pairing.mp4     (loaf pose)
+ *   touch       -> avatar/touch.mp4       (petted, happy;
+ *                                          idle tap, 0.14.3)
  *   screensaver -> avatar/screensaver.png (still)
  *
  * Priority: recording > speaking > waiting > waking > working >
@@ -41,6 +43,7 @@ enum class AvatarState(val asset: String, val videoAsset: String?) {
     WAKING("goma_waking.png", "avatar/waking.mp4"),
     WORKING("goma_working.png", "avatar/connecting.mp4"),
     PAIRING("goma_milestone.png", "avatar/pairing.mp4"),
+    TOUCH("goma_idle.png", "avatar/touch.mp4"),
     SCREENSAVER("avatar/screensaver.png", null);
 
     val label: String get() = name.lowercase()
@@ -50,7 +53,7 @@ enum class AvatarState(val asset: String, val videoAsset: String?) {
      * null means "show nothing".
      */
     val labelJa: String? get() = when (this) {
-        IDLE, SCREENSAVER -> null
+        IDLE, SCREENSAVER, TOUCH -> null
         RECORDING -> "録音中"
         WAITING -> "考え中"
         SPEAKING -> "読み上げ中"
@@ -149,7 +152,7 @@ object AvatarMotion {
             IDLE_BOB_AMPLITUDE_DP * sine(tMs, IDLE_BOB_PERIOD_MS)
         AvatarState.WAITING, AvatarState.SPEAKING,
         AvatarState.WAKING, AvatarState.WORKING,
-        AvatarState.PAIRING ->
+        AvatarState.PAIRING, AvatarState.TOUCH ->
             MILD_BOB_AMPLITUDE_DP * sine(tMs, MILD_BOB_PERIOD_MS)
         AvatarState.RECORDING, AvatarState.DARK,
         AvatarState.SCREENSAVER -> 0f
@@ -203,4 +206,32 @@ object AvatarResolver {
         wifiUp -> AvatarState.IDLE
         else -> AvatarState.DARK
     }
+}
+
+/**
+ * Touch reaction (0.14.3): tapping the avatar while idle
+ * plays the petted/happy clip once (4 s) and returns to
+ * idle. Only from IDLE — a tap never interrupts recording,
+ * waiting, speaking, pairing, or the disconnected face.
+ * Retapping during the reaction extends it.
+ */
+object TouchPolicy {
+    const val TOUCH_DURATION_MS = 4_000L
+
+    fun canTouch(shownState: AvatarState): Boolean =
+        shownState == AvatarState.IDLE ||
+            shownState == AvatarState.TOUCH
+
+    fun effectiveState(
+        runtimeState: AvatarState,
+        nowMs: Long,
+        touchUntilMs: Long
+    ): AvatarState =
+        if (nowMs < touchUntilMs &&
+            runtimeState == AvatarState.IDLE
+        ) {
+            AvatarState.TOUCH
+        } else {
+            runtimeState
+        }
 }
