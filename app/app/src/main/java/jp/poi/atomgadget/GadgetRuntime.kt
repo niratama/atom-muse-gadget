@@ -233,7 +233,7 @@ class GadgetRuntime(private val appContext: Context) {
         private const val CHUNK_MAGIC = 0xFE
         private const val CHUNK_HEADER_BYTES = 3
         private const val MAX_NOTIFY_CHUNK = 160
-        const val VERSION = "0.15.5"
+        const val VERSION = "0.16.0"
         const val SIDE_CHAT_LIST_WAIT_MS = 180_000L
         // Linux network.py CURRENT_CONNECTION_LABEL: the dummy
         // wifi_scan entry offered when already online.
@@ -1986,6 +1986,9 @@ class GadgetRuntime(private val appContext: Context) {
             .putInt("audio_codec", value).apply()
     }
 
+    /** device.location backend (0.16.0, LocationFetcher). */
+    private val locationFetcher = LocationFetcher(appContext) { log(it) }
+
     /**
      * The link.register document this Atom sends when a VM session
      * opens (BLE session and Wi-Fi Noise session share the vocabulary;
@@ -2024,7 +2027,8 @@ class GadgetRuntime(private val appContext: Context) {
                     "optional" to emptyMap<String, Any?>(),
                     "timeout_ms" to 5000
                 ),
-                DeviceGuide.COMMAND to DeviceGuide.spec()
+                DeviceGuide.COMMAND to DeviceGuide.spec(),
+                DeviceLocation.COMMAND to DeviceLocation.spec()
             )
         )
     )
@@ -2035,7 +2039,9 @@ class GadgetRuntime(private val appContext: Context) {
      * TEST_PAYLOADS lookup does). display.card is acknowledged and
      * logged for now (rendering the card lands in M3); device.health
      * reports the battery level; device.guide returns the Markdown
-     * usage guide (DeviceGuide, protocols/DEVICE.md).
+     * usage guide (DeviceGuide, protocols/DEVICE.md);
+     * device.location answers with the last known location and
+     * kicks a single-shot fix (LocationFetcher, never blocks).
      */
     private fun mgInvoke(name: String): Any? = when (name) {
         "display.card" -> {
@@ -2047,6 +2053,7 @@ class GadgetRuntime(private val appContext: Context) {
             "battery" to currentBatteryLevel(), "overall" to "ok"
         )
         DeviceGuide.COMMAND -> DeviceGuide.payload()
+        DeviceLocation.COMMAND -> locationFetcher.current()
         else -> null
     }
 

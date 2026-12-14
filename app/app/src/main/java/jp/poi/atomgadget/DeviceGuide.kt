@@ -83,6 +83,13 @@ object DeviceGuide {
         ## Commands
 
         - device.health reports the battery level.
+        - device.location returns the last known location at
+          once (latitude, longitude, accuracy_m, age_s) and
+          starts a fresh single-shot fix in the background.
+          Judge by age_s and accuracy_m; if the fix is too old
+          or too coarse, call again after a short wait for the
+          refreshed fix. ok:false with an error field means no
+          fix yet, location off, or permission denied.
         - display.card is acknowledged but not yet rendered on the
           screen; do not rely on it to show the owner anything.
 
@@ -91,6 +98,6 @@ object DeviceGuide {
         - Photos, video and voice memos need the Wi-Fi session;
           without it only Bluetooth voice works, and slowly.
         - Video is silent and capped at 10 seconds; there is no
-          live voice call and no location command.
+          live voice call.
         """.trimIndent() + "\n"
 }

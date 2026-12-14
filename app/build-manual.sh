@@ -48,6 +48,8 @@ mkdir -p "$BUILD/dex"
   "$APP_DIR/app/src/main/java/jp/poi/atomgadget/CameraPhoto.kt" \
   "$APP_DIR/app/src/main/java/jp/poi/atomgadget/CameraCapture.kt" \
   "$APP_DIR/app/src/main/java/jp/poi/atomgadget/DeviceGuide.kt" \
+  "$APP_DIR/app/src/main/java/jp/poi/atomgadget/DeviceLocation.kt" \
+  "$APP_DIR/app/src/main/java/jp/poi/atomgadget/LocationFetcher.kt" \
   "$APP_DIR"/third_party/lc3-kotlin/src/com/musegadgets/lc3/*.kt
 
 # 2) aapt2 compile resources (0.10.4: accessibility config +
@@ -61,7 +63,7 @@ mkdir -p "$BUILD/dex"
   --manifest "$APP_DIR/app/src/main/AndroidManifest.xml" \
   -A "$APP_DIR/app/src/main/assets" \
   --min-sdk-version 28 --target-sdk-version 28 \
-  --version-code 66 --version-name 0.15.5 \
+  --version-code 67 --version-name 0.16.0 \
   "$BUILD/res.zip"
 
 # 3) dex

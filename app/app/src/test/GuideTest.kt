@@ -49,6 +49,10 @@ fun main() {
     check("mentions side chat", g.contains("side chat"))
     check("mentions tts", g.contains("text-to-speech"))
     check("mentions send queue", g.contains("Send queue"))
+    check("mentions device.location", g.contains("device.location"))
+    check("mentions location age", g.contains("age_s"))
+    check("no stale no-location claim",
+        !g.contains("no location command"))
 
     println("guide checks=$checks failures=$failures " +
         "bytes=${DeviceGuide.guideBytes()}")

@@ -139,6 +139,7 @@ class MainActivity : Activity() {
     private lateinit var tokenStateView: TextView
     private lateinit var micStateView: TextView
     private lateinit var cameraStateView: TextView
+    private lateinit var locationStateView: TextView
     private lateinit var batteryOptView: TextView
     private lateinit var wifiStateView: TextView
     private lateinit var pttStateView: TextView
@@ -368,6 +369,7 @@ class MainActivity : Activity() {
         refreshAccessibilityState()
         refreshBatteryOptSummary()
         refreshCameraState()
+        refreshLocationState()
         refreshTtsUi()
         if (screen == Screen.CAMERA) startCameraIfReady()
     }
@@ -1257,6 +1259,17 @@ class MainActivity : Activity() {
         if (!::cameraStateView.isInitialized) return
         cameraStateView.text =
             if (hasCameraPermission()) "許可済み" else "未許可（タップで設定）"
+    }
+
+    // device.location (0.16.0) reuses the fine-location
+    // permission already requested for wifi_scan.
+    private fun refreshLocationState() {
+        if (!::locationStateView.isInitialized) return
+        val granted = checkSelfPermission(
+            Manifest.permission.ACCESS_FINE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+        locationStateView.text =
+            if (granted) "許可済み" else "未許可（タップで設定）"
     }
 
     /** Camera button: permission first, then the preview. */
@@ -2394,6 +2407,9 @@ class MainActivity : Activity() {
             openAppSettings()
         }
         cameraStateView = settingRow(list, "カメラ権限", "") {
+            openAppSettings()
+        }
+        locationStateView = settingRow(list, "位置情報権限", "") {
             openAppSettings()
         }
         batteryOptView = settingRow(list, "電池最適化の除外", "") {
