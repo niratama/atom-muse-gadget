@@ -217,6 +217,36 @@ private fun reviewFixTests() {
         WifiScanPolicy.shape("Use current connection", emptyList()).size == 1)
 }
 
+fun notifySignalTests() {
+    // Condition already clear at entry: no wait, even with a long
+    // timeout (the lost-wakeup guard).
+    val sig = NotifySignal()
+    val t0 = System.currentTimeMillis()
+    check("signal: clear condition returns at once",
+        sig.awaitChange(5_000) { false } &&
+            System.currentTimeMillis() - t0 < 1_000)
+
+    // A signal wakes a waiter promptly, long before its timeout.
+    val waiting = java.util.concurrent.atomic.AtomicBoolean(true)
+    val waiter = Thread {
+        sig.awaitChange(10_000) { waiting.get() }
+    }
+    val t1 = System.currentTimeMillis()
+    waiter.start()
+    Thread.sleep(100)
+    waiting.set(false)
+    sig.signal()
+    waiter.join(2_000)
+    check("signal: waiter wakes on signal",
+        !waiter.isAlive && System.currentTimeMillis() - t1 < 2_000)
+
+    // No signal: the wait ends at its timeout, not before/never.
+    val t2 = System.currentTimeMillis()
+    val ok = sig.awaitChange(150) { true }
+    val elapsed = System.currentTimeMillis() - t2
+    check("signal: timeout bounds the wait", ok && elapsed in 100..2_000)
+}
+
 fun main() {
     bootTests()
     reviewFixTests()
@@ -225,6 +255,7 @@ fun main() {
     networkTests()
     pttTests()
     tokenKeyTests()
+    notifySignalTests()
     println("W4Test: checks=$checks failures=$failures")
     if (failures > 0) exitProcess(1)
 }

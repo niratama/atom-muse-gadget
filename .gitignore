@@ -17,3 +17,7 @@ app/local.properties
 
 # avatar animation materials
 !avatar-anim/**/*.png
+
+# sanoTTS-jp spike binaries (record 54; app/fetch-sanotts.sh)
+app/sanotts/
+app/.manual-build/

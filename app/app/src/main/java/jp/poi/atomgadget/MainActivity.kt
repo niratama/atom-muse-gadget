@@ -150,6 +150,10 @@ class MainActivity : Activity() {
     private lateinit var sideChatView: TextView
     private lateinit var ttsStateView: TextView
     private lateinit var speakAllStateView: TextView
+    private lateinit var ttsEngineView: TextView
+    private lateinit var ttsVoiceView: TextView
+    private lateinit var ttsPitchView: TextView
+    private lateinit var ttsRateView: TextView
     private lateinit var tokenInput: EditText
 
     private val avatarBitmaps = mutableMapOf<String, Bitmap?>()
@@ -527,7 +531,39 @@ class MainActivity : Activity() {
             speakAllStateView.text =
                 if (speakAllEnabled()) "ON" else "OFF"
         }
+        if (::ttsEngineView.isInitialized) {
+            ttsEngineView.text = SanottsPrefs.labelFor(ttsEngine())
+        }
+        if (::ttsVoiceView.isInitialized) {
+            ttsVoiceView.text = runtime?.ttsVoiceLabel()
+                ?: SystemTtsPrefs.voiceLabel(
+                    uiPrefs().getString("tts_voice_name", null)
+                )
+        }
+        if (::ttsPitchView.isInitialized) {
+            ttsPitchView.text = SystemTtsPrefs.labelFor(
+                runtime?.ttsPitch() ?: SystemTtsPrefs.normalizePitch(
+                    uiPrefs().getFloat(
+                        "tts_pitch", SystemTtsPrefs.DEFAULT_PITCH
+                    )
+                )
+            )
+        }
+        if (::ttsRateView.isInitialized) {
+            ttsRateView.text = SystemTtsPrefs.labelFor(
+                runtime?.ttsRate() ?: SystemTtsPrefs.normalizeRate(
+                    uiPrefs().getFloat(
+                        "tts_rate", SystemTtsPrefs.DEFAULT_RATE
+                    )
+                )
+            )
+        }
     }
+
+    private fun ttsEngine(): String =
+        runtime?.ttsEngine() ?: SanottsPrefs.normalizeEngine(
+            uiPrefs().getString("tts_engine", SanottsPrefs.ENGINE_SYSTEM)
+        )
 
     /** Speak-all-replies (0.13.6), default off. */
     private fun speakAllEnabled(): Boolean =
@@ -2448,6 +2484,53 @@ class MainActivity : Activity() {
         speakAllStateView = settingRow(list, "全返信を読み上げ", "OFF") {
             setSpeakAllEnabled(!speakAllEnabled())
         }
+        ttsEngineView = settingRow(
+            list, "読み上げエンジン", SanottsPrefs.labelFor(ttsEngine())
+        ) {
+            val next = SanottsPrefs.nextEngine(ttsEngine())
+            val rt = runtime
+            if (rt != null) rt.setTtsEngine(next)
+            else uiPrefs().edit().putString("tts_engine", next).apply()
+            refreshTtsUi()
+        }
+        // System TTS tuning (0.17.1): tap to cycle presets;
+        // each change speaks a short sample (system engine).
+        ttsVoiceView = settingRow(list, "システム声", "既定") {
+            val rt = runtime
+            if (rt != null && !rt.cycleTtsVoice()) {
+                // Engine initializing; its init log lists voices.
+                ttsVoiceView.text = "取得中…もう一度"
+            } else {
+                refreshTtsUi()
+            }
+        }
+        ttsPitchView = settingRow(list, "声の高さ", "1.00×") {
+            val rt = runtime
+            if (rt != null) rt.cycleTtsPitch()
+            else uiPrefs().edit().putFloat(
+                "tts_pitch",
+                SystemTtsPrefs.nextPitch(
+                    uiPrefs().getFloat(
+                        "tts_pitch", SystemTtsPrefs.DEFAULT_PITCH
+                    )
+                )
+            ).apply()
+            refreshTtsUi()
+        }
+        ttsRateView = settingRow(list, "読み上げ速度", "1.00×") {
+            val rt = runtime
+            if (rt != null) rt.cycleTtsRate()
+            else uiPrefs().edit().putFloat(
+                "tts_rate",
+                SystemTtsPrefs.nextRate(
+                    uiPrefs().getFloat(
+                        "tts_rate", SystemTtsPrefs.DEFAULT_RATE
+                    )
+                )
+            ).apply()
+            refreshTtsUi()
+        }
+        settingRow(list, "音声クレジット", "sanoTTS-jp（つくよみちゃん）")
 
         list.addView(sectionHeader("デバッグ"))
         statusView = settingRow(list, "状態", "starting")

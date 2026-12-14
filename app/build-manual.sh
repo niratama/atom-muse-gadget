@@ -17,10 +17,48 @@ SDK="$HOME/tools/android-sdk"
 BT="$SDK/build-tools/34.0.0"
 AJAR="$SDK/platforms/android-34/android.jar"
 APP_DIR="$(cd "$(dirname "$0")" && pwd)"
-BUILD=/tmp/m0build
+BUILD="$APP_DIR/.manual-build"
 OUT="$APP_DIR/atomgadget-m0-debug.apk"
 
 mkdir -p "$BUILD/dex"
+
+# sanoTTS-jp spike (record 54): core + weights + dictionary
+# live in app/sanotts/ (gitignored, app/fetch-sanotts.sh).
+ST="$APP_DIR/sanotts"
+for f in saanotts-jp-v4-int8.bin k1-dict-438750.bin \
+         src/core/saanotts.c src/sanotts_config.h; do
+  if [ ! -s "$ST/$f" ]; then
+    echo "missing $ST/$f — run app/fetch-sanotts.sh" >&2; exit 1
+  fi
+done
+rm -rf "$BUILD/assets" "$BUILD/lib"
+mkdir -p "$BUILD/assets" "$BUILD/lib/arm64-v8a"
+cp -r "$APP_DIR/app/src/main/assets/." "$BUILD/assets/"
+mkdir -p "$BUILD/assets/sanotts"
+cp "$ST/saanotts-jp-v4-int8.bin" "$BUILD/assets/sanotts/model.bin"
+cp "$ST/k1-dict-438750.bin" "$BUILD/assets/sanotts/dict.bin"
+cp "$ST/src/NOTICE.txt" "$BUILD/assets/sanotts/NOTICE.txt"
+
+# Native lib: C99 core + G2P + vendored Open JTalk, minus the
+# ESP32 partition loaders (saan_dict/saan_model*) and PSRAM
+# heap (oj_heap_psram); our JNI shim mmaps files instead.
+# SAAN_INT8_ACT=1 = W8A8 lane (ESP32 also uses PIE SIMD,
+# which arm64 does not have; NEON auto-vectorization only).
+NDK="$HOME/tools/android-ndk-r27"
+CLANG="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-clang"
+# shellcheck disable=SC2046
+"$CLANG" -O2 -std=gnu99 -fPIC -shared \
+  -DSAAN_INT8_ACT=1 \
+  -DSAAN_PORT_HEADER='"saan_port_android.h"' \
+  -I"$APP_DIR/app/src/main/cpp" -I"$ST/src" \
+  -o "$BUILD/lib/arm64-v8a/libsanotts.so" \
+  "$APP_DIR/app/src/main/cpp/sanotts_jni.c" \
+  $(ls "$ST"/src/core/*.c "$ST"/src/core/openjtalk/*.c \
+     | grep -v -e saan_dict.c -e saan_model.c \
+               -e saan_model_rodata.c -e oj_heap_psram.c) \
+  -lm -llog
+"$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" \
+  "$BUILD/lib/arm64-v8a/libsanotts.so"
 
 # 1) Kotlin -> JVM jar
 "$HOME/tools/kotlinc/bin/kotlinc" \
@@ -50,6 +88,9 @@ mkdir -p "$BUILD/dex"
   "$APP_DIR/app/src/main/java/jp/poi/atomgadget/DeviceGuide.kt" \
   "$APP_DIR/app/src/main/java/jp/poi/atomgadget/DeviceLocation.kt" \
   "$APP_DIR/app/src/main/java/jp/poi/atomgadget/LocationFetcher.kt" \
+  "$APP_DIR/app/src/main/java/jp/poi/atomgadget/SanottsPrefs.kt" \
+  "$APP_DIR/app/src/main/java/jp/poi/atomgadget/SystemTtsPrefs.kt" \
+  "$APP_DIR/app/src/main/java/jp/poi/atomgadget/SanottsTts.kt" \
   "$APP_DIR"/third_party/lc3-kotlin/src/com/musegadgets/lc3/*.kt
 
 # 2) aapt2 compile resources (0.10.4: accessibility config +
@@ -61,9 +102,9 @@ mkdir -p "$BUILD/dex"
 "$BT/aapt2" link -o "$BUILD/base.apk" \
   -I "$AJAR" \
   --manifest "$APP_DIR/app/src/main/AndroidManifest.xml" \
-  -A "$APP_DIR/app/src/main/assets" \
+  -A "$BUILD/assets" \
   --min-sdk-version 28 --target-sdk-version 28 \
-  --version-code 69 --version-name 0.16.2 \
+  --version-code 73 --version-name 0.17.2 \
   "$BUILD/res.zip"
 
 # 3) dex
@@ -77,6 +118,8 @@ mkdir -p "$BUILD/dex"
 # (it cost us the 0.3.0 -> 0.3.1 update; see 06-M2-ADV.md). Keep it stable.
 cp "$BUILD/base.apk" "$BUILD/app-unsigned.apk"
 (cd "$BUILD" && zip -q -j app-unsigned.apk dex/classes.dex)
+# Native lib stored uncompressed for direct mmap loading.
+(cd "$BUILD" && zip -q -0 -r app-unsigned.apk lib)
 "$BT/zipalign" -f -p 4 "$BUILD/app-unsigned.apk" "$BUILD/app-aligned.apk"
 KS="$APP_DIR/debug.keystore"
 if [ ! -f "$KS" ]; then

@@ -9,7 +9,7 @@ Android アプリです。公式の Muse Gadget SDK（ESP32 / Linux 向け）の
 Wi-Fi から直接 Noise セッションを張る直結型になりました（BLE は
 フォールバックとして併存）。
 
-## 状態（2026-12-14、v0.16.2）
+## 状態（2026-12-14、v0.16.3）
 
 - Phase 2 Wi-Fi 直結: wifi 申告（W0）、X25519 + Noise XX セッションと
   link.register（W1）、ボイスメモ往復＋返信表示・日本語 TTS（W3）、
