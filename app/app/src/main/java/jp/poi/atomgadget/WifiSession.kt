@@ -847,6 +847,26 @@ class WifiSession(
             TextMessage.payloadJson(cfg.nodeId, message, chatSessionId())
         }
 
+    /**
+     * Post one camera photo (0.15.0). Same turn tracking /
+     * reply path as a voice memo; false when down or a turn
+     * is in flight.
+     */
+    fun postPhoto(jpeg: ByteArray): Boolean =
+        postChatTurn("photo") { cfg ->
+            PhotoMessage.payloadJson(cfg.nodeId, jpeg, chatSessionId())
+        }
+
+    /**
+     * Post one camera video (0.15.2). Same turn tracking /
+     * reply path as a voice memo; false when down or a turn
+     * is in flight.
+     */
+    fun postVideo(mp4: ByteArray): Boolean =
+        postChatTurn("video") { cfg ->
+            VideoMessage.payloadJson(cfg.nodeId, mp4, chatSessionId())
+        }
+
     private fun postChatTurn(
         tag: String,
         bodyJson: (Config) -> String

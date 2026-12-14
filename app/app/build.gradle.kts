@@ -11,8 +11,8 @@ android {
         applicationId = "jp.poi.atomgadget"
         minSdk = 28
         targetSdk = 28
-        versionCode = 60
-        versionName = "0.14.5"
+        versionCode = 66
+        versionName = "0.15.5"
     }
 
     buildTypes {

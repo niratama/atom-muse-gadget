@@ -233,7 +233,7 @@ class GadgetRuntime(private val appContext: Context) {
         private const val CHUNK_MAGIC = 0xFE
         private const val CHUNK_HEADER_BYTES = 3
         private const val MAX_NOTIFY_CHUNK = 160
-        const val VERSION = "0.14.5"
+        const val VERSION = "0.15.5"
         const val SIDE_CHAT_LIST_WAIT_MS = 180_000L
         // Linux network.py CURRENT_CONNECTION_LABEL: the dummy
         // wifi_scan entry offered when already online.
@@ -357,6 +357,8 @@ class GadgetRuntime(private val appContext: Context) {
         fun onHistoryUpdated()
         /** Side-chat list imported (0.14.4). */
         fun onSideChatListUpdated()
+        /** Queued sends waiting behind a turn (0.15.4). */
+        fun onSendQueueChanged(count: Int)
     }
 
     @Volatile var uiListener: UiListener? = null
@@ -790,7 +792,7 @@ class GadgetRuntime(private val appContext: Context) {
      * the delay is never cut off.
      */
     private fun releaseWakeLockIfIdle() {
-        if (!isConnected() && memoCapture == null && !memoTurnInFlight) {
+        if (!isConnected() && memoCapture == null && !memoTurnInFlight && sendQueueCount() == 0) {
             releaseWakeLock()
         }
     }
@@ -2021,7 +2023,8 @@ class GadgetRuntime(private val appContext: Context) {
                     "required" to emptyMap<String, Any?>(),
                     "optional" to emptyMap<String, Any?>(),
                     "timeout_ms" to 5000
-                )
+                ),
+                DeviceGuide.COMMAND to DeviceGuide.spec()
             )
         )
     )
@@ -2031,7 +2034,8 @@ class GadgetRuntime(private val appContext: Context) {
      * (the invoke handler receives the command name, as the reference's
      * TEST_PAYLOADS lookup does). display.card is acknowledged and
      * logged for now (rendering the card lands in M3); device.health
-     * reports the battery level.
+     * reports the battery level; device.guide returns the Markdown
+     * usage guide (DeviceGuide, protocols/DEVICE.md).
      */
     private fun mgInvoke(name: String): Any? = when (name) {
         "display.card" -> {
@@ -2042,6 +2046,7 @@ class GadgetRuntime(private val appContext: Context) {
         "device.health" -> linkedMapOf(
             "battery" to currentBatteryLevel(), "overall" to "ok"
         )
+        DeviceGuide.COMMAND -> DeviceGuide.payload()
         else -> null
     }
 
@@ -2106,6 +2111,7 @@ class GadgetRuntime(private val appContext: Context) {
             // (review #2); the delayed, re-checked release lets
             // TTS finish without leaking the lock on failures.
             memoTurnInFlight = false
+            drainSendQueue()
             refreshAvatar()
             scheduleWakeLockRelease()
         },
@@ -2334,17 +2340,15 @@ class GadgetRuntime(private val appContext: Context) {
             return
         }
         val wav = VoiceMemo.wrapWav(pcm, CAPTURE_RATE_HZ)
-        memoTurnInFlight = true
-        val posted = wifiSession.postVoiceMemo(wav)
-        if (!posted) memoTurnInFlight = false
-        refreshAvatar()
+        val result = submitSend(
+            SendQueue.Item(SendQueue.Kind.VOICE, bytes = wav)
+        )
         log(
             "memo: recorded ${"%.1f".format(seconds)}s, wav=${wav.size}B, " +
-                "posted=$posted (held ${System.currentTimeMillis() - session.startedMs}ms, " +
+                "result=$result (held ${System.currentTimeMillis() - session.startedMs}ms, " +
                 "${session.levels.summary()})"
         )
-        updateStatus(if (posted) "ボイスメモ送信中…" else "Wi-Fiセッション切断で送信不可")
-        if (!posted) releaseWakeLockIfIdle()
+        if (result == SubmitResult.REFUSED) releaseWakeLockIfIdle()
     }
 
     // ------------------------------------------------- chat history + TTS toggle (0.13.0)
@@ -2420,33 +2424,122 @@ class GadgetRuntime(private val appContext: Context) {
     // is parsed as the list instead of shown/spoken raw.
     @Volatile private var sideChatListPendingUntilMs = 0L
 
+    // ------------------------------------------------- send queue (0.15.4)
+    //
+    // While a turn is in flight, voice/photo/video/text sends
+    // queue FIFO (cap SendQueue.MAX) instead of being refused;
+    // onTurnEnded drains one at a time. A send attempted while
+    // idle but with the session down is refused as before
+    // (queueing behind a dead session would strand it).
+    private val sendQueueLock = Any()
+    private val sendQueue = SendQueue()
+
+    fun sendQueueCount(): Int = synchronized(sendQueueLock) { sendQueue.size }
+
+    private fun notifySendQueue() {
+        uiListener?.onSendQueueChanged(sendQueueCount())
+    }
+
+    private fun submitSend(item: SendQueue.Item): SubmitResult {
+        synchronized(sendQueueLock) {
+            if (memoTurnInFlight) {
+                if (!sendQueue.offer(item)) {
+                    log("queue: full (${SendQueue.MAX}); ${item.kind} refused size=${item.sizeBytes}")
+                    updateStatus("送信待ちがいっぱいです（${SendQueue.MAX}件）")
+                    return SubmitResult.REFUSED
+                }
+                log("queue: ${item.kind} queued size=${item.sizeBytes} depth=${sendQueue.size}")
+                updateStatus("${item.kind.labelJa}を送信待ちに追加（${sendQueue.size}件）")
+                notifySendQueue()
+                return SubmitResult.QUEUED
+            }
+            memoTurnInFlight = true
+        }
+        return if (sendNow(item)) SubmitResult.SENT else SubmitResult.REFUSED
+    }
+
+    /** Post one item now; memoTurnInFlight already claimed. */
+    private fun sendNow(item: SendQueue.Item): Boolean {
+        if (item.sideChatListRequest) {
+            sideChatListPendingUntilMs =
+                System.currentTimeMillis() + SIDE_CHAT_LIST_WAIT_MS
+        }
+        refreshAvatar()
+        val posted = when (item.kind) {
+            SendQueue.Kind.VOICE -> wifiSession.postVoiceMemo(item.bytes!!)
+            SendQueue.Kind.TEXT -> wifiSession.postTextMessage(item.text!!)
+            SendQueue.Kind.PHOTO -> wifiSession.postPhoto(item.bytes!!)
+            SendQueue.Kind.VIDEO -> wifiSession.postVideo(item.bytes!!)
+        }
+        if (!posted) {
+            if (item.sideChatListRequest) sideChatListPendingUntilMs = 0L
+            memoTurnInFlight = false
+            refreshAvatar()
+            log("queue: ${item.kind} not posted (session down, size=${item.sizeBytes})")
+            updateStatus("Wi-Fiセッション切断で${item.kind.labelJa}を送信不可")
+        } else {
+            log("queue: ${item.kind} posted size=${item.sizeBytes} depth=${sendQueueCount()}")
+            updateStatus("${item.kind.labelJa}送信中…" +
+                if (sendQueueCount() > 0) "（送信待ち${sendQueueCount()}件）" else "")
+        }
+        return posted
+    }
+
+    /** Turn ended: send the next queued item, if any. */
+    private fun drainSendQueue() {
+        val next = synchronized(sendQueueLock) {
+            val item = sendQueue.poll() ?: return
+            memoTurnInFlight = true
+            item
+        }
+        notifySendQueue()
+        if (!sendNow(next)) {
+            // Session died between turns: the rest would strand
+            // too, so drop them with a notice rather than
+            // holding stale media indefinitely.
+            val dropped = synchronized(sendQueueLock) { sendQueue.clear() }
+            if (dropped > 0) {
+                log("queue: dropped $dropped queued item(s), session down")
+                updateStatus("Wi-Fiセッション切断で送信待ち${dropped + 1}件を破棄")
+                notifySendQueue()
+            }
+        }
+    }
+
     /**
      * Ask Muse for the side-chat list (0.14.4): posts
      * SideChatList.PROMPT as a text turn in the current
      * chat (the subscription must match the reply's chat).
-     * False when a turn is in flight or Wi-Fi is down.
+     * Queued behind an in-flight turn (0.15.4); the reply
+     * window arms when it actually sends. False only when
+     * refused (queue full / session down while idle).
      */
     fun requestSideChatList(): Boolean {
-        if (memoTurnInFlight) {
-            log("chat: side chat list request refused (turn in flight)")
-            return false
-        }
-        sideChatListPendingUntilMs =
-            System.currentTimeMillis() + SIDE_CHAT_LIST_WAIT_MS
-        memoTurnInFlight = true
-        refreshAvatar()
-        val posted = wifiSession.postTextMessage(SideChatList.PROMPT)
-        if (!posted) {
-            sideChatListPendingUntilMs = 0L
-            memoTurnInFlight = false
-            refreshAvatar()
-            log("chat: side chat list request not posted (session down)")
-        } else {
+        val result = submitSend(
+            SendQueue.Item(
+                SendQueue.Kind.TEXT,
+                text = SideChatList.PROMPT,
+                sideChatListRequest = true
+            )
+        )
+        if (result == SubmitResult.SENT) {
             log("chat: side chat list requested")
             updateStatus("サイドチャット一覧を依頼中…")
         }
-        return posted
+        return result != SubmitResult.REFUSED
     }
+
+    /**
+     * Send one camera photo (0.15.0) as a chat turn in the
+     * current chat; queued behind an in-flight turn
+     * (0.15.4). No BLE fallback. Logs size only.
+     */
+    fun sendPhoto(jpeg: ByteArray): SubmitResult =
+        submitSend(SendQueue.Item(SendQueue.Kind.PHOTO, bytes = jpeg))
+
+    /** Send one camera video (0.15.2); mirrors [sendPhoto]. */
+    fun sendVideo(mp4: ByteArray): SubmitResult =
+        submitSend(SendQueue.Item(SendQueue.Kind.VIDEO, bytes = mp4))
 
     // All guarded by historyLock (0.13.10, review #4).
     private var historyFetchInFlight = false

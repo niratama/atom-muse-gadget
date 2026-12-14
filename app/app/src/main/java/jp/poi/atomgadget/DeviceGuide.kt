@@ -1,0 +1,96 @@
+package jp.poi.atomgadget
+
+/**
+ * device.guide (0.15.5, protocols/DEVICE.md): the Markdown guide
+ * Muse fetches to learn what this device is and how its owner
+ * uses it. Pure JVM so the size limit and payload shape are
+ * unit-tested (test-guide.sh). The guide is compiled in, holds
+ * no secrets, and grants no permissions; at most 4096 bytes of
+ * UTF-8 Markdown.
+ */
+object DeviceGuide {
+    const val COMMAND = "device.guide"
+    const val MAX_BYTES = 4096
+
+    /** commands_v2 declaration, matching the SDK's own wording. */
+    fun spec(): Map<String, Any?> = linkedMapOf(
+        "description" to
+            "This device's usage guide (Markdown): what it is, its controls and limits.",
+        "required" to emptyMap<String, Any?>(),
+        "optional" to emptyMap<String, Any?>(),
+        "timeout_ms" to 5000
+    )
+
+    /** link.result payload for a device.guide invoke. */
+    fun payload(): Map<String, Any?> = linkedMapOf(
+        "format" to "markdown",
+        "guide" to GUIDE
+    )
+
+    fun guideBytes(): Int = GUIDE.toByteArray(Charsets.UTF_8).size
+
+    val GUIDE: String = """
+        # Atom (Muse Gadget)
+
+        A first-generation Unihertz Atom phone (240x432 touchscreen,
+        side PTT button, front and back cameras, 3.5 mm headset jack)
+        running a custom Android app that turns it into a Muse gadget.
+        It reaches Muse over its own Wi-Fi connection; Bluetooth to
+        the owner's phone is a slower fallback for voice only. The
+        owner carries it to talk with Muse by voice and to show Muse
+        photos and short videos.
+
+        ## What the owner sends you
+
+        - Voice memos: hold the side PTT button and speak, or click a
+          wired headset's center button to start and click again to
+          stop and send. They arrive as audio to transcribe.
+        - Photos: the camera button shoots with the front or back
+          camera and sends the image only, with no caption text. The
+          pixels are already rotated upright.
+        - Video: up to 10 seconds, silent MP4 (no audio track),
+          about 640 px on the long edge, sent with no caption text.
+          Important: the pixels are NOT rotated; the orientation is
+          carried by the MP4 rotation metadata flag. Judge the
+          orientation by that flag: portrait and landscape shots are
+          both upright when the flag is honored. If your view of the
+          video ignores the flag it may look sideways even though it
+          is correctly oriented, so do not tell the owner it is
+          sideways or ask for a reshoot based on unrotated pixels.
+        - Send queue: while a reply is still in progress the owner
+          can record or shoot more; up to 5 sends queue and go out
+          automatically, in order, as each turn finishes. Queued
+          messages were composed before the owner saw your previous
+          reply, so answer them in order without assuming they react
+          to it.
+
+        ## What the owner sees and hears
+
+        - The screen shows an animated avatar (idle, recording,
+          thinking, speaking, disconnected), the latest reply in a
+          bubble, and a history of the last 16 turns.
+        - Replies are read aloud by Japanese text-to-speech unless
+          muted on the device. Keep replies short and in plain
+          spoken language; avoid Markdown tables, code blocks and
+          long lists, which neither the small screen nor the voice
+          handles well. One self-contained reply per turn.
+        - The owner can switch which chat the device sends to (main
+          chat or a side chat) from a picker on the main screen.
+          When the owner asks for the side-chat ID list as JSON,
+          reply with the JSON array only and no explanation: the
+          device parses that reply to refresh its picker.
+
+        ## Commands
+
+        - device.health reports the battery level.
+        - display.card is acknowledged but not yet rendered on the
+          screen; do not rely on it to show the owner anything.
+
+        ## Limits
+
+        - Photos, video and voice memos need the Wi-Fi session;
+          without it only Bluetooth voice works, and slowly.
+        - Video is silent and capped at 10 seconds; there is no
+          live voice call and no location command.
+        """.trimIndent() + "\n"
+}

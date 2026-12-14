@@ -18,6 +18,7 @@ mkdir -p "$OUT"
   "$SRC/Pairing.kt" \
   "$SRC/AvatarState.kt" \
   "$SRC/UiState.kt" \
+  "$SRC/CameraPhoto.kt" \
   "$SRC/VoiceChat.kt" \
   "$SRC/AudioLevel.kt" \
   "$SRC/X25519.kt" \

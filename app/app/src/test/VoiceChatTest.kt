@@ -843,6 +843,24 @@ private fun speechQueueTests() {
     check("queue default cap 5", prod.enqueue(item("p5"))?.id == "p0")
 }
 
+fun sendQueueTests() {
+    val q = SendQueue()
+    check("sendq empty poll", q.poll() == null)
+    check("sendq offer voice", q.offer(
+        SendQueue.Item(SendQueue.Kind.VOICE, bytes = ByteArray(10))))
+    check("sendq offer photo", q.offer(
+        SendQueue.Item(SendQueue.Kind.PHOTO, bytes = ByteArray(20))))
+    check("sendq size 2", q.size == 2)
+    check("sendq fifo voice first", q.poll()?.kind == SendQueue.Kind.VOICE)
+    check("sendq fifo photo next", q.poll()?.sizeBytes == 20)
+    repeat(SendQueue.MAX) {
+        q.offer(SendQueue.Item(SendQueue.Kind.TEXT, text = "x"))
+    }
+    check("sendq cap refuses", !q.offer(
+        SendQueue.Item(SendQueue.Kind.VIDEO, bytes = ByteArray(1))))
+    check("sendq clear count", q.clear() == SendQueue.MAX && q.size == 0)
+}
+
 fun main() {
     wavTests()
     levelTests()
@@ -855,6 +873,7 @@ fun main() {
     speechQueueTests()
     userUtteranceTests()
     historyFetchTests()
+    sendQueueTests()
     println("checks=$checks failures=$failures")
     if (failures > 0) exitProcess(1)
 }

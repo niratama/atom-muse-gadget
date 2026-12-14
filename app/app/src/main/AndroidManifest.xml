@@ -5,6 +5,11 @@
     <uses-feature
         android:name="android.hardware.bluetooth_le"
         android:required="true" />
+    <!-- Camera photo send (0.15.0): not required for install -->
+    <uses-feature
+        android:name="android.hardware.camera"
+        android:required="false" />
+    <uses-permission android:name="android.permission.CAMERA" />
 
     <!-- targetSdk 28 legacy Bluetooth permission model -->
     <uses-permission android:name="android.permission.BLUETOOTH" />

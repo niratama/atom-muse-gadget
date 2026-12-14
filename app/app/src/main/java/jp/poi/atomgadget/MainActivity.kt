@@ -60,7 +60,7 @@ import java.util.Locale
  * 0.13.0 redesign (38-UI-REDESIGN.md): dark main screen with a
  * large avatar, state label (hidden while idle), reply in a
  * rounded chat bubble (tap -> history), and round bottom
- * buttons (settings / camera-disabled / TTS toggle). History
+ * buttons (settings / chat / camera / TTS toggle). History
  * (last 16 turns) and an Android-style settings list are
  * in-app views in this single Activity — no extra Activity to
  * keep bound to the runtime; system back returns to main.
@@ -77,16 +77,35 @@ import java.util.Locale
  * old bob/sway/nod/zoom transforms are gone (the clips
  * already move; recording is a face close-up). Playback
  * pauses off-main / under the screensaver / on pause.
+ *
+ * 0.15.0: camera screen (Camera2 preview + shutter, see
+ * CameraCapture.kt). A shot is downscaled/compressed and
+ * sent as an image chat turn; the reply lands on the main
+ * screen with the usual display + TTS.
  */
 class MainActivity : Activity() {
 
-    private enum class Screen { MAIN, HISTORY, SETTINGS, LOG }
+    private enum class Screen { MAIN, HISTORY, SETTINGS, LOG, CAMERA }
 
     private var screen = Screen.MAIN
     private lateinit var mainView: View
     private lateinit var historyView: View
     private lateinit var settingsView: View
     private lateinit var logScreenView: View
+    private lateinit var cameraView: View
+    private lateinit var cameraPreview: TextureView
+    private lateinit var cameraStatusView: TextView
+    private lateinit var shutterButton: TextView
+    private val cameraCapture by lazy { CameraCapture(this) }
+    private var cameraFrontFacing = false
+    /** Camera screen mode (0.15.2): false photo, true video. */
+    private var cameraVideoMode = false
+    private var cameraRecording = false
+    private var cameraRecordStartedAtMs = 0L
+    private lateinit var cameraModePhotoButton: TextView
+    private lateinit var cameraModeVideoButton: TextView
+    private lateinit var cameraFlipButton: TextView
+    private lateinit var cameraCancelButton: TextView
     private lateinit var logScroll: ScrollView
     private lateinit var historyList: LinearLayout
     private lateinit var historyScroll: ScrollView
@@ -119,6 +138,7 @@ class MainActivity : Activity() {
     private lateinit var logView: TextView
     private lateinit var tokenStateView: TextView
     private lateinit var micStateView: TextView
+    private lateinit var cameraStateView: TextView
     private lateinit var batteryOptView: TextView
     private lateinit var wifiStateView: TextView
     private lateinit var pttStateView: TextView
@@ -179,6 +199,7 @@ class MainActivity : Activity() {
     /** True while motionTick.run is on the stack. */
     private var inMotionTick = false
 
+    private var sendQueueCount = 0
     private var runtime: GadgetRuntime? = null
     private var bound = false
 
@@ -205,6 +226,7 @@ class MainActivity : Activity() {
             replyView.text = rt.lastReplyText.ifEmpty {
                 "PTTを押して話しかけてください"
             }
+            sendQueueCount = rt.sendQueueCount()
             setAvatar(rt.avatarState)
             setConfirmEnabled(rt.confirmEnabled)
             refreshTtsUi()
@@ -251,6 +273,10 @@ class MainActivity : Activity() {
         }
         override fun onSideChatListUpdated() = runOnUiThread {
             refreshSideChatSummary()
+        }
+        override fun onSendQueueChanged(count: Int) = runOnUiThread {
+            sendQueueCount = count
+            updateStateLabel(avatarState)
         }
         override fun onRecordingLevel(
             active: Boolean, fraction: Float, elapsedMs: Long
@@ -341,7 +367,9 @@ class MainActivity : Activity() {
         runtime?.refreshHeadsetState()
         refreshAccessibilityState()
         refreshBatteryOptSummary()
+        refreshCameraState()
         refreshTtsUi()
+        if (screen == Screen.CAMERA) startCameraIfReady()
     }
 
     override fun onPause() {
@@ -350,6 +378,9 @@ class MainActivity : Activity() {
         // no ticker wakeups. Restore system brightness.
         stopAvatarMotion()
         pauseAvatarVideo()
+        cameraRecording = false
+        motionHandler.removeCallbacks(cameraRecordTicker)
+        cameraCapture.close()
         hideScreensaver()
         setWindowBrightness(
             WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
@@ -360,6 +391,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        cameraCapture.close()
         releaseAvatarVideo()
         try { unregisterReceiver(screenReceiver) } catch (e: Exception) { /* ignore */ }
         runtime?.uiListener = null
@@ -414,6 +446,18 @@ class MainActivity : Activity() {
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == REQ_LOCATION) startGadgetService()
+        if (requestCode == REQ_CAMERA) {
+            refreshCameraState()
+            if (grantResults.firstOrNull() ==
+                PackageManager.PERMISSION_GRANTED
+            ) {
+                showScreen(Screen.CAMERA)
+            } else {
+                Toast.makeText(
+                    this, "カメラ権限が必要です", Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
@@ -897,7 +941,14 @@ class MainActivity : Activity() {
 
     private fun updateStateLabel(state: AvatarState) {
         if (!::stateLabelView.isInitialized) return
-        val label = state.labelJa
+        val base = state.labelJa
+        // Queued sends (0.15.4) ride the state label:
+        // 「考え中…・送信待ち2件」.
+        val label = when {
+            sendQueueCount <= 0 -> base
+            base == null -> "送信待ち${sendQueueCount}件"
+            else -> "$base・送信待ち${sendQueueCount}件"
+        }
         // Hidden while idle; INVISIBLE keeps the layout still.
         stateLabelView.visibility =
             if (label == null) View.INVISIBLE else View.VISIBLE
@@ -1197,11 +1248,227 @@ class MainActivity : Activity() {
             .show()
     }
 
+    // ---------------------------------------------------------- camera (0.15.0)
+    private fun hasCameraPermission(): Boolean =
+        checkSelfPermission(Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED
+
+    private fun refreshCameraState() {
+        if (!::cameraStateView.isInitialized) return
+        cameraStateView.text =
+            if (hasCameraPermission()) "許可済み" else "未許可（タップで設定）"
+    }
+
+    /** Camera button: permission first, then the preview. */
+    private fun openCameraScreen() {
+        if (hasCameraPermission()) {
+            showScreen(Screen.CAMERA)
+        } else {
+            requestPermissions(
+                arrayOf(Manifest.permission.CAMERA), REQ_CAMERA
+            )
+        }
+    }
+
+    private fun startCameraIfReady() {
+        if (!resumed || screen != Screen.CAMERA) return
+        if (!::cameraPreview.isInitialized) return
+        val texture = cameraPreview.surfaceTexture ?: return
+        if (!cameraPreview.isAvailable) return
+        cameraStatusView.text = "カメラ起動中…"
+        cameraRecording = false
+        refreshCameraControls()
+        cameraCapture.listener = cameraListener
+        cameraCapture.open(texture, cameraFrontFacing)
+    }
+
+    private val cameraListener = object : CameraCapture.Listener {
+        override fun onPreviewStarted(
+            previewSize: android.util.Size,
+            frontFacing: Boolean
+        ) = runOnUiThread {
+            cameraFrontFacing = frontFacing
+            // Size the preview view to the rotated buffer
+            // aspect so the image is not stretched; the
+            // parent frame centers and clips the overflow.
+            val widthPx = resources.displayMetrics.widthPixels
+            val heightPx = widthPx * previewSize.width /
+                previewSize.height
+            cameraPreview.layoutParams =
+                FrameLayout.LayoutParams(widthPx, heightPx).apply {
+                    gravity = Gravity.CENTER
+                }
+            cameraStatusView.text =
+                if (frontFacing) "インカメラ" else "アウトカメラ"
+        }
+
+        override fun onPhoto(jpeg: ByteArray, width: Int, height: Int) {
+            runOnUiThread {
+                Log.i(
+                    "AtomGadget",
+                    "camera: photo ready jpeg=${jpeg.size}B ${width}x$height"
+                )
+                showScreen(Screen.MAIN)
+                val result = runtime?.sendPhoto(jpeg)
+                    ?: SubmitResult.REFUSED
+                Toast.makeText(
+                    this@MainActivity,
+                    when (result) {
+                        SubmitResult.SENT -> "写真を送信しました"
+                        SubmitResult.QUEUED -> "写真を送信待ちに追加しました"
+                        SubmitResult.REFUSED -> "写真を送信できませんでした"
+                    },
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+
+        override fun onRecordingStarted() = runOnUiThread {
+            cameraRecording = true
+            cameraRecordStartedAtMs = SystemClock.elapsedRealtime()
+            refreshCameraControls()
+            motionHandler.post(cameraRecordTicker)
+        }
+
+        override fun onVideo(mp4: ByteArray, durationMs: Long) {
+            runOnUiThread {
+                Log.i(
+                    "AtomGadget",
+                    "camera: video ready mp4=${mp4.size}B " +
+                        "duration=${durationMs}ms"
+                )
+                cameraRecording = false
+                motionHandler.removeCallbacks(cameraRecordTicker)
+                showScreen(Screen.MAIN)
+                val result = runtime?.sendVideo(mp4)
+                    ?: SubmitResult.REFUSED
+                Toast.makeText(
+                    this@MainActivity,
+                    when (result) {
+                        SubmitResult.SENT -> "動画を送信しました"
+                        SubmitResult.QUEUED -> "動画を送信待ちに追加しました"
+                        SubmitResult.REFUSED -> "動画を送信できませんでした"
+                    },
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+
+        override fun onError(message: String) = runOnUiThread {
+            cameraRecording = false
+            motionHandler.removeCallbacks(cameraRecordTicker)
+            if (screen == Screen.CAMERA) {
+                cameraStatusView.text = message
+                refreshCameraControls()
+            }
+            Toast.makeText(
+                this@MainActivity, message, Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+
+    /** Elapsed-time status while recording; the recorder's
+     *  own max-duration auto-stops and sends at the cap. */
+    private val cameraRecordTicker = object : Runnable {
+        override fun run() {
+            if (!cameraRecording || screen != Screen.CAMERA) return
+            val elapsedSec = (SystemClock.elapsedRealtime() -
+                cameraRecordStartedAtMs) / 1000
+            cameraStatusView.text =
+                "● 録画中 ${elapsedSec}秒 / " +
+                    "${CameraPhoto.MAX_VIDEO_MS / 1000}秒"
+            motionHandler.postDelayed(this, 250)
+        }
+    }
+
+    /** Shutter icon/color, mode pill, flip/cancel enablement. */
+    private fun refreshCameraControls() {
+        if (!::shutterButton.isInitialized) return
+        shutterButton.isEnabled = true
+        shutterButton.alpha = 1f
+        shutterButton.text = when {
+            cameraRecording -> "⏹"
+            cameraVideoMode -> "🎥"
+            else -> "📷"
+        }
+        shutterButton.contentDescription = when {
+            cameraRecording -> "録画停止して送信"
+            cameraVideoMode -> "録画開始"
+            else -> "シャッター"
+        }
+        (shutterButton.background as? GradientDrawable)?.setColor(
+            if (cameraRecording) COLOR_RECORDING else COLOR_ACCENT
+        )
+        if (::cameraModePhotoButton.isInitialized) {
+            fun pillBg(selected: Boolean) = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(16).toFloat()
+                setColor(if (selected) COLOR_ACCENT else COLOR_SURFACE)
+                setStroke(
+                    dp(2),
+                    if (selected) COLOR_ACCENT else COLOR_MUTED
+                )
+            }
+            cameraModePhotoButton.background = pillBg(!cameraVideoMode)
+            cameraModeVideoButton.background = pillBg(cameraVideoMode)
+            cameraModePhotoButton.setTextColor(
+                if (!cameraVideoMode) Color.BLACK else COLOR_TEXT
+            )
+            cameraModeVideoButton.setTextColor(
+                if (cameraVideoMode) Color.BLACK else COLOR_TEXT
+            )
+            val modeAlpha = if (cameraRecording) 0.4f else 1f
+            cameraModePhotoButton.alpha = modeAlpha
+            cameraModeVideoButton.alpha = modeAlpha
+            cameraFlipButton.alpha = modeAlpha
+            cameraFlipButton.isEnabled = !cameraRecording
+        }
+    }
+
+    private fun onShutterTapped() {
+        when {
+            cameraRecording -> {
+                val elapsed = SystemClock.elapsedRealtime() -
+                    cameraRecordStartedAtMs
+                if (elapsed < 1000) {
+                    cameraStatusView.text = "もう少し録画してください"
+                    return
+                }
+                motionHandler.removeCallbacks(cameraRecordTicker)
+                cameraStatusView.text = "動画を送信中…"
+                shutterButton.isEnabled = false
+                shutterButton.alpha = 0.4f
+                cameraCapture.stopRecording(send = true)
+            }
+            cameraVideoMode -> {
+                cameraStatusView.text = "録画開始中…"
+                shutterButton.isEnabled = false
+                shutterButton.alpha = 0.4f
+                cameraCapture.startRecording()
+            }
+            else -> {
+                shutterButton.isEnabled = false
+                shutterButton.alpha = 0.4f
+                cameraStatusView.text = "撮影中…"
+                cameraCapture.capture()
+            }
+        }
+    }
+
     // ---------------------------------------------------------- screens
     private fun showScreen(next: Screen) {
+        val previous = screen
         screen = next
         noteInteraction()
         hideScreensaver()
+        if (previous == Screen.CAMERA && next != Screen.CAMERA) {
+            // Leaving mid-record discards the clip (close()
+            // stops without sending); onVideo clears this
+            // first when the stop was a send.
+            cameraRecording = false
+            motionHandler.removeCallbacks(cameraRecordTicker)
+            cameraCapture.close()
+        }
         mainView.visibility =
             if (next == Screen.MAIN) View.VISIBLE else View.GONE
         historyView.visibility =
@@ -1210,6 +1477,8 @@ class MainActivity : Activity() {
             if (next == Screen.SETTINGS) View.VISIBLE else View.GONE
         logScreenView.visibility =
             if (next == Screen.LOG) View.VISIBLE else View.GONE
+        cameraView.visibility =
+            if (next == Screen.CAMERA) View.VISIBLE else View.GONE
         when (next) {
             Screen.HISTORY -> {
                 rebuildHistory()
@@ -1223,6 +1492,7 @@ class MainActivity : Activity() {
                 runtime?.refreshHeadsetState()
                 refreshAccessibilityState()
                 refreshBatteryOptSummary()
+                refreshCameraState()
                 refreshTtsUi()
                 replySizeView.text = replyFrameSize().labelJa
                 refreshSideChatSummary()
@@ -1231,6 +1501,7 @@ class MainActivity : Activity() {
                 logView.text = runtime?.logText() ?: logView.text
                 logScroll.post { logScroll.fullScroll(View.FOCUS_DOWN) }
             }
+            Screen.CAMERA -> startCameraIfReady()
             Screen.MAIN -> Unit
         }
         // Video only plays on the main screen (0.14.0).
@@ -1506,15 +1777,18 @@ class MainActivity : Activity() {
         historyView = buildHistoryView()
         settingsView = buildSettingsView()
         logScreenView = buildLogView()
+        cameraView = buildCameraView()
         root.addView(mainView, matchParent())
         root.addView(historyView, matchParent())
         root.addView(settingsView, matchParent())
         root.addView(logScreenView, matchParent())
+        root.addView(cameraView, matchParent())
         screensaverView = buildScreensaverView()
         root.addView(screensaverView, matchParent())
         historyView.visibility = View.GONE
         settingsView.visibility = View.GONE
         logScreenView.visibility = View.GONE
+        cameraView.visibility = View.GONE
         setContentView(root)
         statusView.text = "starting"
         setAvatar(AvatarState.DARK)
@@ -1777,8 +2051,9 @@ class MainActivity : Activity() {
         val (chatBtn, _) = roundButton("💬", "チャット切替", true) {
             showSideChatPicker()
         }
-        // Camera is a future feature: shown grayed/disabled.
-        val (cameraBtn, _) = roundButton("📷", "カメラ", false) { }
+        val (cameraBtn, _) = roundButton("📷", "カメラ", true) {
+            openCameraScreen()
+        }
         val (ttsBtn, ttsIcon) = roundButton("🔊", "読み上げ", true) {
             setTtsEnabled(!ttsEnabled())
         }
@@ -1833,6 +2108,176 @@ class MainActivity : Activity() {
         if (::replySizeView.isInitialized) {
             replySizeView.text = size.labelJa
         }
+    }
+
+    /**
+     * Camera screen (0.15.0): full-bleed preview, status line
+     * on top, cancel / shutter / flip along the bottom. The
+     * preview TextureView is resized to the rotated buffer
+     * aspect when preview starts (see cameraListener).
+     */
+    private fun buildCameraView(): View {
+        val frame = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+        }
+        cameraPreview = TextureView(this)
+        cameraPreview.surfaceTextureListener =
+            object : TextureView.SurfaceTextureListener {
+                override fun onSurfaceTextureAvailable(
+                    surface: SurfaceTexture, width: Int, height: Int
+                ) {
+                    startCameraIfReady()
+                }
+
+                override fun onSurfaceTextureSizeChanged(
+                    surface: SurfaceTexture, width: Int, height: Int
+                ) = Unit
+
+                override fun onSurfaceTextureDestroyed(
+                    surface: SurfaceTexture
+                ): Boolean {
+                    cameraCapture.close()
+                    return true
+                }
+
+                override fun onSurfaceTextureUpdated(
+                    surface: SurfaceTexture
+                ) = Unit
+            }
+        frame.addView(cameraPreview, matchParent())
+
+        cameraStatusView = TextView(this).apply {
+            text = "カメラ起動中…"
+            textSize = 13f
+            setTextColor(COLOR_TEXT)
+            gravity = Gravity.CENTER
+            setBackgroundColor(0x66000000)
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+        }
+        frame.addView(
+            cameraStatusView,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT
+            ).apply { gravity = Gravity.TOP }
+        )
+
+        val bottom = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setBackgroundColor(0x66000000)
+            setPadding(dp(8), dp(10), dp(8), dp(14))
+        }
+        fun cameraAction(icon: String, caption: String, onClick: () -> Unit) =
+            TextView(this).apply {
+                text = icon
+                textSize = 22f
+                gravity = Gravity.CENTER
+                background = circleBg(COLOR_MUTED, filled = true)
+                contentDescription = caption
+                isClickable = true
+                isFocusable = true
+                setOnClickListener { onClick() }
+            }
+        cameraCancelButton = cameraAction("✕", "キャンセル") {
+            // Mid-record cancel discards (showScreen closes
+            // the camera without sending).
+            showScreen(Screen.MAIN)
+        }
+        shutterButton = TextView(this).apply {
+            text = "📷"
+            textSize = 30f
+            gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(COLOR_ACCENT)
+                setStroke(dp(3), COLOR_TEXT)
+            }
+            contentDescription = "シャッター"
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { onShutterTapped() }
+        }
+        cameraFlipButton = cameraAction("🔄", "カメラ切替") {
+            if (cameraRecording) return@cameraAction
+            cameraFrontFacing = !cameraFrontFacing
+            cameraCapture.close()
+            startCameraIfReady()
+        }
+        bottom.addView(
+            cameraCancelButton,
+            LinearLayout.LayoutParams(dp(52), dp(52))
+        )
+        bottom.addView(
+            shutterButton,
+            LinearLayout.LayoutParams(dp(72), dp(72)).apply {
+                leftMargin = dp(24); rightMargin = dp(24)
+            }
+        )
+        bottom.addView(
+            cameraFlipButton,
+            LinearLayout.LayoutParams(dp(52), dp(52))
+        )
+        frame.addView(
+            bottom,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT
+            ).apply { gravity = Gravity.BOTTOM }
+        )
+
+        // Photo / video mode pill above the shutter row
+        // (0.15.2). Disabled while recording.
+        val modeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
+        fun modeButton(label: String, video: Boolean) =
+            TextView(this).apply {
+                text = label
+                textSize = 14f
+                setTextColor(COLOR_TEXT)
+                gravity = Gravity.CENTER
+                setPadding(dp(16), dp(6), dp(16), dp(6))
+                isClickable = true
+                isFocusable = true
+                setOnClickListener {
+                    if (cameraRecording) return@setOnClickListener
+                    cameraVideoMode = video
+                    refreshCameraControls()
+                    cameraStatusView.text =
+                        if (video) "動画モード（最大${CameraPhoto.MAX_VIDEO_MS / 1000}秒）"
+                        else "写真モード"
+                }
+            }
+        cameraModePhotoButton = modeButton("写真", video = false)
+        cameraModeVideoButton = modeButton("動画", video = true)
+        modeRow.addView(
+            cameraModePhotoButton,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { rightMargin = dp(8) }
+        )
+        modeRow.addView(
+            cameraModeVideoButton,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        )
+        frame.addView(
+            modeRow,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                gravity = Gravity.BOTTOM
+                bottomMargin = dp(108)
+            }
+        )
+        refreshCameraControls()
+        return frame
     }
 
     private fun buildHistoryView(): View {
@@ -1946,6 +2391,9 @@ class MainActivity : Activity() {
 
         list.addView(sectionHeader("権限"))
         micStateView = settingRow(list, "マイク権限", "") {
+            openAppSettings()
+        }
+        cameraStateView = settingRow(list, "カメラ権限", "") {
             openAppSettings()
         }
         batteryOptView = settingRow(list, "電池最適化の除外", "") {
@@ -2139,6 +2587,7 @@ class MainActivity : Activity() {
     companion object {
         private const val REQ_LOCATION = 1
         private const val REQ_ENABLE_BT = 2
+        private const val REQ_CAMERA = 3
 
         // Avatar vs reply-bubble flexible-height share.
         private const val AVATAR_WEIGHT = 55f

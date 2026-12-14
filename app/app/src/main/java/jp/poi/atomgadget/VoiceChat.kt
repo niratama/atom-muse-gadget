@@ -126,6 +126,94 @@ object TextMessage {
 }
 
 /**
+ * POST /chat/stream body for a camera photo (0.15.0;
+ * image-only since 0.15.1). 0.15.0 followed link_client.py
+ * send_image: a text item ("写真を撮りました。見てください。")
+ * before the image item. Muse Charm sends no text, so
+ * 0.15.1 tries image-only, mirroring the voice note shape
+ * (message "", items carry the attachment alone). The image
+ * item is type "image", not "file" (that is the voice
+ * note's shape; the ESP32 photo head in muse_chat_priv.h
+ * agrees). At most 2 MiB of JPEG (check_image). No device
+ * "mcu-wearable": send_image does not set it, so neither
+ * do we. Fallback if image-only is rejected or ignored:
+ * pass a non-blank [message] again — it restores both the
+ * text item and the message field (see 45-CAMERA.md).
+ */
+object PhotoMessage {
+    fun payloadJson(
+        nodeId: String,
+        jpeg: ByteArray,
+        sessionId: String? = null,
+        message: String = ""
+    ): String {
+        require(jpeg.isNotEmpty() && jpeg.size <= CameraPhoto.MAX_IMAGE_BYTES) {
+            "image must contain at most 2 MiB of JPEG"
+        }
+        val items = mutableListOf<LinkedHashMap<String, Any?>>()
+        if (message.isNotBlank()) {
+            items.add(linkedMapOf("type" to "text", "text" to message))
+        }
+        items.add(
+            linkedMapOf<String, Any?>(
+                "type" to "image",
+                "mime_type" to "image/jpeg",
+                "filename" to "photo.jpg",
+                "data_base64" to Base64.getEncoder().encodeToString(jpeg)
+            )
+        )
+        val body = linkedMapOf<String, Any?>(
+            "message" to message,
+            "output_modality" to "text",
+            "device_id" to nodeId,
+            "items" to items
+        )
+        if (!sessionId.isNullOrEmpty()) body["session_id"] = sessionId
+        return MiniJson.stringify(body)
+    }
+}
+
+/**
+ * POST /chat/stream body for a camera video (0.15.2).
+ * No SDK reference sends video to chat — protocols/VIDEO.md
+ * is phone -> gadget streaming — so this mirrors the voice
+ * note's generic attachment shape (type "file", the shape
+ * the server already accepts for audio/wav) with
+ * video/mp4, message "" and no text item, like the
+ * image-only photo since 0.15.1. Whether the server
+ * renders it as a playable video or a plain file
+ * attachment is a device-check item (45-CAMERA.md);
+ * fallback if "file" is ignored: type "video".
+ */
+object VideoMessage {
+    fun payloadJson(
+        nodeId: String,
+        mp4: ByteArray,
+        sessionId: String? = null
+    ): String {
+        require(mp4.isNotEmpty() && mp4.size <= CameraPhoto.MAX_VIDEO_BYTES) {
+            "video must contain at most 2 MiB of MP4"
+        }
+        val body = linkedMapOf<String, Any?>(
+            "message" to "",
+            "output_modality" to "text",
+            "device_id" to nodeId,
+            "items" to listOf(
+                linkedMapOf<String, Any?>(
+                    "type" to "file",
+                    "mime_type" to "video/mp4",
+                    "filename" to "video.mp4",
+                    "data_base64" to
+                        Base64.getEncoder().encodeToString(mp4)
+                )
+            )
+        )
+        if (!sessionId.isNullOrEmpty()) body["session_id"] = sessionId
+        return MiniJson.stringify(body)
+    }
+}
+
+/**
  * POST /chat/subscribe body (link_client.py subscribe_chat):
  * {"session_id": ...} for a side chat, {} for main. A side
  * chat that has never been spoken to answers 404 until the
@@ -939,3 +1027,43 @@ class ChatTurnTracker(
         )
     }
 }
+
+/**
+ * Send queue (0.15.4): while a turn is in flight, further
+ * voice/photo/video/text sends wait FIFO (cap [MAX]) and go
+ * out one at a time as each turn ends, instead of being
+ * refused. Pure JVM; GadgetRuntime owns the drain policy.
+ */
+class SendQueue {
+    enum class Kind(val labelJa: String) {
+        VOICE("ボイスメモ"), TEXT("テキスト"),
+        PHOTO("写真"), VIDEO("動画")
+    }
+
+    class Item(
+        val kind: Kind,
+        val bytes: ByteArray? = null,
+        val text: String? = null,
+        /** Side-chat list request: arm the reply window on send. */
+        val sideChatListRequest: Boolean = false
+    ) {
+        val sizeBytes: Int get() = bytes?.size ?: (text?.length ?: 0)
+    }
+
+    private val items = ArrayDeque<Item>()
+    val size: Int get() = items.size
+
+    /** False when full; caller refuses with a notice. */
+    fun offer(item: Item): Boolean {
+        if (items.size >= MAX) return false
+        items.addLast(item)
+        return true
+    }
+
+    fun poll(): Item? = if (items.isEmpty()) null else items.removeFirst()
+    fun clear(): Int { val n = items.size; items.clear(); return n }
+
+    companion object { const val MAX = 5 }
+}
+
+enum class SubmitResult { SENT, QUEUED, REFUSED }
