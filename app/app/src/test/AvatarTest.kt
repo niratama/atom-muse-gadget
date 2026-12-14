@@ -28,7 +28,7 @@ fun main() {
         AvatarState.SPEAKING.asset == "goma_making.png" &&
         AvatarState.DARK.asset == "goma_dark.png" &&
         AvatarState.PAIRING.asset == "goma_milestone.png" &&
-        AvatarState.SCREENSAVER.asset == "goma_idle.png")
+        AvatarState.SCREENSAVER.asset == "avatar/screensaver.png")
     check("core states distinct assets",
         setOf(AvatarState.RECORDING, AvatarState.WAITING,
             AvatarState.SPEAKING, AvatarState.IDLE)
@@ -128,6 +128,25 @@ fun main() {
     check("waking/working normal zoom",
         AvatarZoom.targetScale(AvatarState.WAKING) == 1.0f &&
         AvatarZoom.targetScale(AvatarState.WORKING) == 1.0f)
+
+    // 0.14.0: per-state looping video; screensaver still.
+    check("video assets",
+        AvatarState.IDLE.videoAsset == "avatar/idle.mp4" &&
+        AvatarState.RECORDING.videoAsset == "avatar/recording.mp4" &&
+        AvatarState.WAITING.videoAsset == "avatar/thinking.mp4" &&
+        AvatarState.SPEAKING.videoAsset == "avatar/speaking.mp4" &&
+        AvatarState.DARK.videoAsset == "avatar/disconnected.mp4" &&
+        AvatarState.WAKING.videoAsset == "avatar/waking.mp4" &&
+        AvatarState.WORKING.videoAsset == "avatar/connecting.mp4" &&
+        AvatarState.PAIRING.videoAsset == "avatar/pairing.mp4")
+    check("screensaver no video",
+        AvatarState.SCREENSAVER.videoAsset == null)
+    check("video assets distinct",
+        AvatarState.values().mapNotNull { it.videoAsset }
+            .toSet().size == 8)
+    check("every video state has poster fallback",
+        AvatarState.values().filter { it.videoAsset != null }
+            .all { it.asset.endsWith(".png") })
 
     println("avatar: $checks checks, failures=$failures")
     if (failures > 0) kotlin.system.exitProcess(1)

@@ -4,41 +4,44 @@ import kotlin.math.PI
 import kotlin.math.sin
 
 /**
- * Goma avatar display (0.12.0): pure state resolution.
+ * Goma avatar display (0.12.0, video 0.14.0): pure state
+ * resolution.
  *
- * The main screen shows one of four 240x240 images (resized from
- * the kiosk assets, ~11 KB each after palette quantization):
- * Per-state assignment (0.13.9, placeholder art split so each
- * state is visually distinct; dedicated art can replace any
- * asset later without code changes beyond this table):
- *   recording   -> goma_waking.png   (mic capture running)
- *   waiting     -> goma_working.png  (thinking, reply pending)
- *   speaking    -> goma_making.png   (reply presented / TTS)
- *   idle        -> goma_idle.png     (connected, quiet)
- *   dark        -> goma_dark.png     (disconnected)
- *   waking      -> goma_waking.png   (screen return; shares
- *                                     recording art for now)
- *   working     -> goma_working.png  (Wi-Fi connecting; shares
- *                                     thinking art for now)
- *   pairing     -> goma_milestone.png(pairing confirm wait)
- *   screensaver -> goma_idle.png     (dimmed clock backdrop)
- *   (idle variant swap -> goma_base.png)
+ * Since 0.14.0 the main screen plays a muted looping
+ * 240x240 H.264 video per state (assets/avatar/ mp4 files,
+ * 42-AVATAR-ANIM-MATERIALS.md) over a black panel; the
+ * per-state PNG ([asset]) stays underneath as the poster
+ * shown until the first video frame renders and as the
+ * fallback if playback fails. The screensaver is a still
+ * (canonical image on black), no video.
+ *   idle        -> avatar/idle.mp4        (6 fps, tail sway)
+ *   recording   -> avatar/recording.mp4   (face close-up,
+ *                                          listening)
+ *   waiting     -> avatar/thinking.mp4    (PC work)
+ *   speaking    -> avatar/speaking.mp4    (face close-up,
+ *                                          talking)
+ *   dark        -> avatar/disconnected.mp4(6 fps, curled up
+ *                                          sleeping)
+ *   waking      -> avatar/waking.mp4      (full-body stretch)
+ *   working     -> avatar/connecting.mp4  (making-something)
+ *   pairing     -> avatar/pairing.mp4     (loaf pose)
+ *   screensaver -> avatar/screensaver.png (still)
  *
  * Priority: recording > speaking > waiting > waking > working >
  * idle/dark, so a new PTT press during TTS immediately shows the
  * recording face, and the dark face only appears when nothing
  * else is going on.
  */
-enum class AvatarState(val asset: String) {
-    IDLE("goma_idle.png"),
-    RECORDING("goma_waking.png"),
-    WAITING("goma_working.png"),
-    SPEAKING("goma_making.png"),
-    DARK("goma_dark.png"),
-    WAKING("goma_waking.png"),
-    WORKING("goma_working.png"),
-    PAIRING("goma_milestone.png"),
-    SCREENSAVER("goma_idle.png");
+enum class AvatarState(val asset: String, val videoAsset: String?) {
+    IDLE("goma_idle.png", "avatar/idle.mp4"),
+    RECORDING("goma_waking.png", "avatar/recording.mp4"),
+    WAITING("goma_working.png", "avatar/thinking.mp4"),
+    SPEAKING("goma_making.png", "avatar/speaking.mp4"),
+    DARK("goma_dark.png", "avatar/disconnected.mp4"),
+    WAKING("goma_waking.png", "avatar/waking.mp4"),
+    WORKING("goma_working.png", "avatar/connecting.mp4"),
+    PAIRING("goma_milestone.png", "avatar/pairing.mp4"),
+    SCREENSAVER("avatar/screensaver.png", null);
 
     val label: String get() = name.lowercase()
 
@@ -59,8 +62,12 @@ enum class AvatarState(val asset: String) {
 }
 
 /**
- * Avatar zoom while recording (0.12.2, reframed 0.12.3): the
- * recording framing is upper-body — scale 1.5 with the pivot in
+ * Avatar zoom while recording (0.12.2, reframed 0.12.3).
+ * Legacy since 0.14.0: the recording video is already a face
+ * close-up, so MainActivity no longer applies zoom/bob/nod
+ * transforms (double motion); kept as tested pure math in
+ * case a still-image mode returns. The recording framing
+ * was upper-body — scale 1.5 with the pivot in
  * the upper area so the head/shoulders fill the frame (listening
  * feel, per user direction), while idle stays full-body at 1.0.
  * Pure scale math; MainActivity animates scaleX/Y (no layout
@@ -106,8 +113,8 @@ object AvatarZoom {
  * - WAITING/SPEAKING: mild bob only.
  * - DARK: static (all offsets zero).
  *
- * MainActivity runs a ~50 ms ticker only while resumed, so
- * screen-off / paused costs nothing.
+ * Legacy since 0.14.0 (see AvatarZoom): the ticker now only
+ * drives waking expiry and the screensaver.
  */
 object AvatarMotion {
     const val TICK_MS = 50L

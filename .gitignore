@@ -13,3 +13,7 @@ app/local.properties
 
 # avatar assets are source, not screenshots
 !app/app/src/main/assets/*.png
+!app/app/src/main/assets/**/*.png
+
+# avatar animation materials
+!avatar-anim/**/*.png

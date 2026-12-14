@@ -18,8 +18,11 @@ import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Matrix
+import android.graphics.SurfaceTexture
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
@@ -31,6 +34,8 @@ import android.provider.Settings
 import android.util.Log
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.Surface
+import android.view.TextureView
 import android.view.View
 import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
@@ -43,6 +48,7 @@ import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -62,6 +68,15 @@ import java.util.Locale
  * Idle screensaver (clock + dim avatar after ~2 min) and
  * window auto-brightness (bright recording, dim idle) live
  * here; both only act while resumed.
+ *
+ * 0.14.0: the avatar is a muted looping video per state
+ * (assets/avatar/ mp4 files) on a black panel, double-buffered
+ * TextureView + MediaPlayer so a state switch only becomes
+ * visible once the new clip renders its first frame. The
+ * per-state PNG stays underneath as poster/fallback. The
+ * old bob/sway/nod/zoom transforms are gone (the clips
+ * already move; recording is a face close-up). Playback
+ * pauses off-main / under the screensaver / on pause.
  */
 class MainActivity : Activity() {
 
@@ -78,6 +93,8 @@ class MainActivity : Activity() {
 
     // Main screen
     private lateinit var avatarView: ImageView
+    /** Double-buffered video surfaces over the poster PNG. */
+    private lateinit var avatarVideoViews: Array<TextureView>
     private lateinit var avatarBorderView: View
     private lateinit var headsetIconView: TextView
     private lateinit var stateLabelView: TextView
@@ -124,18 +141,27 @@ class MainActivity : Activity() {
     private var headsetPlugged = false
     private var pairingConfirm = false
 
-    // Avatar motion (0.12.3): ticker runs only while resumed.
-    // 0.13.0: the same ticker drives waking expiry, the idle
-    // screensaver and its clock.
+    // Ticker (0.12.3 avatar motion; since 0.14.0 only waking
+    // expiry + idle screensaver/clock): runs only while resumed.
     private val motionHandler = Handler(Looper.getMainLooper())
     private var motionRunning = false
     private var resumed = false
-    private var lastLevelFraction = 0f
-    private var smoothedNodDeg = 0f
-    private var idleVariantAsset: String? = null
-    private var idleVariantUntilMs = 0L
-    private var nextIdleSwapMs = 0L
-    private var lastVariantIndex = -1
+
+    // Avatar video (0.14.0), main-thread only. Two slots
+    // alternate: the pending slot prepares invisibly and
+    // swaps in on first rendered frame; the old slot is then
+    // released. Generation guards stale async callbacks.
+    private val videoPlayers = arrayOfNulls<MediaPlayer>(2)
+    private val videoSurfaces = arrayOfNulls<Surface>(2)
+    private val videoPrepared = BooleanArray(2)
+    private val videoSizes = arrayOfNulls<IntArray>(2)
+    private var activeVideoSlot = -1
+    private var pendingVideoSlot = -1
+    private var currentVideoAsset: String? = null
+    private var pendingVideoAsset: String? = null
+    private var desiredVideoAsset: String? = null
+    private var videoGeneration = 0
+    private val failedVideoAssets = mutableSetOf<String>()
 
     // Screensaver / interaction (0.13.0)
     private var lastInteractionMs = SystemClock.uptimeMillis()
@@ -233,20 +259,12 @@ class MainActivity : Activity() {
                 recordingView.text =
                     "● ${elapsedMs / 1000}.${(elapsedMs % 1000) / 100}s"
                 levelBar.progress = (fraction * 100).toInt()
-                // Level pulse (0.12.2) + nod target + border
-                // glow (0.12.3); the ticker smooths the nod.
-                lastLevelFraction = fraction
+                // Border glow follows the level (0.12.3). The
+                // recording clip is a face close-up, so the
+                // old zoom pulse / nod are gone (0.14.0).
                 if (::avatarBorderView.isInitialized) {
                     avatarBorderView.alpha =
                         0.55f + 0.45f * fraction.coerceIn(0f, 1f)
-                }
-                if (::avatarView.isInitialized &&
-                    avatarState == AvatarState.RECORDING
-                ) {
-                    animateAvatarScale(
-                        AvatarZoom.scaleForLevel(fraction),
-                        AvatarZoom.PULSE_DURATION_MS
-                    )
                 }
             }
         }
@@ -310,6 +328,7 @@ class MainActivity : Activity() {
             triggerWaking()
         }
         startAvatarMotion()
+        resumeAvatarVideo()
         applyBrightness()
         runtime?.refreshMicState()
         runtime?.refreshPttState()
@@ -326,6 +345,7 @@ class MainActivity : Activity() {
         // Pause avatar animation: screen off / covered costs
         // no ticker wakeups. Restore system brightness.
         stopAvatarMotion()
+        pauseAvatarVideo()
         hideScreensaver()
         setWindowBrightness(
             WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
@@ -336,6 +356,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        releaseAvatarVideo()
         try { unregisterReceiver(screenReceiver) } catch (e: Exception) { /* ignore */ }
         runtime?.uiListener = null
         if (bound) {
@@ -498,6 +519,319 @@ class MainActivity : Activity() {
         if (bmp != null) avatarView.setImageBitmap(bmp)
     }
 
+
+    // --- Avatar video (0.14.0) ---
+    // Muted looping clip per state over the poster PNG.
+    // Double-buffered: the next clip prepares on the idle
+    // slot and only becomes visible at its first rendered
+    // frame, so state switches do not flash black/transparent
+    // (the previous clip, or the poster, shows meanwhile).
+    // Any failure marks the asset failed for the process and
+    // leaves the poster PNG up. All main-thread.
+
+    private fun shouldPlayVideo(): Boolean =
+        resumed && screen == Screen.MAIN && !screensaverShowing
+
+    private fun showAvatarVideo(state: AvatarState) {
+        if (!::avatarVideoViews.isInitialized) return
+        val asset = state.videoAsset
+        desiredVideoAsset = asset
+        if (asset == null) {
+            stopAvatarVideo()
+            return
+        }
+        if (asset in failedVideoAssets) {
+            stopAvatarVideo()
+            return
+        }
+        if (asset == currentVideoAsset && activeVideoSlot >= 0) {
+            updateVideoPlayback()
+            return
+        }
+        if (asset == pendingVideoAsset) return
+        val slot = when {
+            pendingVideoSlot >= 0 -> pendingVideoSlot
+            activeVideoSlot == 0 -> 1
+            else -> 0
+        }
+        val textureView = avatarVideoViews[slot]
+        if (!textureView.isAvailable) {
+            // Surface not up yet (first layout / returning to
+            // main): onSurfaceTextureAvailable retries via
+            // desiredVideoAsset. Belt and braces (0.14.1):
+            // also retry on a timer while on main, so a
+            // missed surface callback can never again leave
+            // the poster up forever with no log trace.
+            Log.i(
+                "AtomGadget",
+                "avatar video: surface not ready for $asset, deferring"
+            )
+            if (resumed && screen == Screen.MAIN) {
+                motionHandler.postDelayed({
+                    if (desiredVideoAsset == asset &&
+                        pendingVideoAsset == null &&
+                        currentVideoAsset != asset
+                    ) {
+                        showAvatarVideo(avatarState)
+                    }
+                }, 500L)
+            }
+            return
+        }
+        Log.i("AtomGadget", "avatar video: preparing $asset")
+        releaseVideoSlot(slot)
+        val generation = ++videoGeneration
+        pendingVideoSlot = slot
+        pendingVideoAsset = asset
+        val player = MediaPlayer()
+        videoPlayers[slot] = player
+        try {
+            val surface = Surface(textureView.surfaceTexture)
+            videoSurfaces[slot] = surface
+            player.setSurface(surface)
+            setVideoDataSource(player, asset)
+            player.isLooping = true
+            player.setVolume(0f, 0f)
+            player.setOnPreparedListener {
+                if (generation != videoGeneration ||
+                    videoPlayers[slot] !== player
+                ) return@setOnPreparedListener
+                videoPrepared[slot] = true
+                if (player.videoWidth > 0 && player.videoHeight > 0) {
+                    videoSizes[slot] =
+                        intArrayOf(player.videoWidth, player.videoHeight)
+                    applyVideoTransform(slot)
+                }
+                Log.i("AtomGadget", "avatar video: prepared $asset")
+                if (shouldPlayVideo()) {
+                    try { player.start() } catch (e: Exception) {
+                        failAvatarVideo(slot, asset, generation, e)
+                        return@setOnPreparedListener
+                    }
+                }
+                // Swap fallback if VIDEO_RENDERING_START never
+                // arrives (e.g. prepared while paused).
+                motionHandler.postDelayed({
+                    swapVideoSlot(slot, generation)
+                }, 400L)
+            }
+            player.setOnInfoListener { _, what, _ ->
+                if (what == MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START) {
+                    swapVideoSlot(slot, generation)
+                }
+                false
+            }
+            player.setOnErrorListener { _, what, extra ->
+                Log.w(
+                    "AtomGadget",
+                    "avatar video: error $asset what=$what extra=$extra"
+                )
+                failAvatarVideo(slot, asset, generation, null)
+                true
+            }
+            player.prepareAsync()
+        } catch (e: Exception) {
+            failAvatarVideo(slot, asset, generation, e)
+        }
+    }
+
+    /** Assets are stored uncompressed when possible; if the
+     *  packager compressed this one, extract to cache once
+     *  (version-scoped so updates never serve a stale clip). */
+    private fun setVideoDataSource(player: MediaPlayer, asset: String) {
+        try {
+            assets.openFd(asset).use { fd ->
+                player.setDataSource(
+                    fd.fileDescriptor, fd.startOffset, fd.length
+                )
+            }
+            return
+        } catch (e: Exception) {
+            Log.i(
+                "AtomGadget",
+                "avatar video: $asset not stored, extracting (${e.message})"
+            )
+        }
+        val dir = File(cacheDir, "avatar-video-${GadgetRuntime.VERSION}")
+        dir.mkdirs()
+        val file = File(dir, asset.substringAfterLast('/'))
+        if (!file.exists() || file.length() == 0L) {
+            val tmp = File(dir, file.name + ".tmp")
+            assets.open(asset).use { input ->
+                tmp.outputStream().use { input.copyTo(it) }
+            }
+            tmp.renameTo(file)
+        }
+        player.setDataSource(file.absolutePath)
+    }
+
+    /** Make the pending slot visible, release the old one. */
+    private fun swapVideoSlot(slot: Int, generation: Int) {
+        if (generation != videoGeneration ||
+            pendingVideoSlot != slot || !videoPrepared[slot]
+        ) return
+        val old = activeVideoSlot
+        activeVideoSlot = slot
+        currentVideoAsset = pendingVideoAsset
+        pendingVideoSlot = -1
+        pendingVideoAsset = null
+        avatarVideoViews[slot].alpha = 1f
+        Log.i("AtomGadget", "avatar video: showing $currentVideoAsset")
+        if (old >= 0 && old != slot) {
+            avatarVideoViews[old].alpha = 0f
+            releaseVideoSlot(old)
+        }
+        updateVideoPlayback()
+    }
+
+    private fun updateVideoPlayback() {
+        for (slot in 0..1) {
+            val player = videoPlayers[slot] ?: continue
+            if (!videoPrepared[slot]) continue
+            try {
+                if (shouldPlayVideo()) {
+                    if (!player.isPlaying) player.start()
+                } else if (player.isPlaying) {
+                    player.pause()
+                }
+            } catch (e: Exception) {
+                Log.w("AtomGadget", "avatar video: playback toggle $e")
+            }
+        }
+    }
+
+    private fun pauseAvatarVideo() {
+        if (!::avatarVideoViews.isInitialized) return
+        for (slot in 0..1) {
+            val player = videoPlayers[slot] ?: continue
+            try {
+                if (player.isPlaying) player.pause()
+            } catch (e: Exception) { /* already released */ }
+        }
+    }
+
+    private fun resumeAvatarVideo() {
+        if (!::avatarVideoViews.isInitialized) return
+        // Called from hideScreensaver() during onPause too:
+        // never (re)prepare or start while not playable.
+        if (!shouldPlayVideo()) {
+            pauseAvatarVideo()
+            return
+        }
+        val desired = desiredVideoAsset ?: return
+        if (desired != currentVideoAsset &&
+            desired != pendingVideoAsset
+        ) {
+            showAvatarVideo(avatarState)
+        } else {
+            updateVideoPlayback()
+        }
+    }
+
+    private fun failAvatarVideo(
+        slot: Int, asset: String, generation: Int, cause: Exception?
+    ) {
+        if (generation != videoGeneration) return
+        Log.w("AtomGadget", "avatar video: failed $asset, poster fallback", cause)
+        failedVideoAssets.add(asset)
+        // Drop both slots: a stale previous-state clip must
+        // not stay up; the poster PNG is the fallback face.
+        stopAvatarVideo()
+    }
+
+    private fun stopAvatarVideo() {
+        videoGeneration++
+        for (slot in 0..1) {
+            releaseVideoSlot(slot)
+            if (::avatarVideoViews.isInitialized) {
+                // alpha, not visibility: see buildMainView.
+                avatarVideoViews[slot].alpha = 0f
+            }
+        }
+        activeVideoSlot = -1
+        pendingVideoSlot = -1
+        currentVideoAsset = null
+        pendingVideoAsset = null
+    }
+
+    private fun releaseAvatarVideo() = stopAvatarVideo()
+
+    private fun releaseVideoSlot(slot: Int) {
+        videoPlayers[slot]?.let { player ->
+            try { player.release() } catch (e: Exception) { /* ignore */ }
+        }
+        videoPlayers[slot] = null
+        videoSurfaces[slot]?.release()
+        videoSurfaces[slot] = null
+        videoPrepared[slot] = false
+    }
+
+    /** Center-crop the square clip into the avatar frame,
+     *  matching the poster ImageView's CENTER_CROP. */
+    private fun applyVideoTransform(slot: Int) {
+        val view = avatarVideoViews[slot]
+        val size = videoSizes[slot] ?: return
+        val vw = view.width.toFloat()
+        val vh = view.height.toFloat()
+        if (vw <= 0f || vh <= 0f || size[0] <= 0 || size[1] <= 0) return
+        val scale = maxOf(vw / size[0], vh / size[1])
+        val matrix = Matrix()
+        matrix.setScale(
+            scale * size[0] / vw, scale * size[1] / vh,
+            vw / 2f, vh / 2f
+        )
+        view.setTransform(matrix)
+    }
+
+    private fun videoTextureListener(slot: Int) =
+        object : TextureView.SurfaceTextureListener {
+            override fun onSurfaceTextureAvailable(
+                surface: SurfaceTexture, width: Int, height: Int
+            ) {
+                Log.i(
+                    "AtomGadget",
+                    "avatar video: surface available slot=$slot ${width}x$height"
+                )
+                applyVideoTransform(slot)
+                // Deferred prepare (surface was not up when the
+                // state arrived) or re-prepare after the
+                // surface was destroyed off-main.
+                val desired = desiredVideoAsset
+                if (desired != null &&
+                    desired != currentVideoAsset &&
+                    desired != pendingVideoAsset
+                ) {
+                    showAvatarVideo(avatarState)
+                }
+            }
+
+            override fun onSurfaceTextureSizeChanged(
+                surface: SurfaceTexture, width: Int, height: Int
+            ) = applyVideoTransform(slot)
+
+            override fun onSurfaceTextureDestroyed(
+                surface: SurfaceTexture
+            ): Boolean {
+                // Player bound to this surface is unusable;
+                // desiredVideoAsset re-prepares on return.
+                if (slot == activeVideoSlot) {
+                    activeVideoSlot = -1
+                    currentVideoAsset = null
+                }
+                if (slot == pendingVideoSlot) {
+                    pendingVideoSlot = -1
+                    pendingVideoAsset = null
+                    videoGeneration++
+                }
+                releaseVideoSlot(slot)
+                return true
+            }
+
+            override fun onSurfaceTextureUpdated(
+                surface: SurfaceTexture
+            ) = Unit
+        }
+
     private fun setAvatar(state: AvatarState) {
         runtimeAvatarState = state
         if (state == AvatarState.RECORDING ||
@@ -528,24 +862,18 @@ class MainActivity : Activity() {
                 wakingUntilMs
             )
         }
-        if (avatarShown && effective == avatarState &&
-            idleVariantAsset == null
-        ) {
-            // Still refresh label/brightness: cheap and keeps
-            // them correct after view rebuilds.
+        if (avatarShown && effective == avatarState) {
+            // Still refresh label/brightness/video: cheap and
+            // keeps them correct after view rebuilds.
             updateStateLabel(effective)
+            showAvatarVideo(effective)
             applyBrightness()
             return
         }
-        // Any state change ends an idle variant swap; entering
-        // idle schedules the next casual swap (0.12.3).
-        idleVariantAsset = null
-        if (effective == AvatarState.IDLE) {
-            nextIdleSwapMs = SystemClock.uptimeMillis() +
-                AvatarMotion.swapDelayMs(kotlin.random.Random.nextFloat())
-        }
         avatarState = effective
         avatarShown = true
+        // Poster/fallback PNG under the video (0.14.0): visible
+        // until the clip's first frame, and if playback fails.
         setAvatarAsset(effective.asset)
         avatarView.contentDescription = "ごま（${effective.label}）"
         updateStateLabel(effective)
@@ -554,13 +882,7 @@ class MainActivity : Activity() {
                 if (effective == AvatarState.RECORDING) View.VISIBLE
                 else View.GONE
         }
-        if (effective == AvatarState.DARK) {
-            avatarView.translationY = 0f
-            avatarView.rotation = 0f
-        }
-        animateAvatarScale(
-            AvatarZoom.targetScale(effective), AvatarZoom.ZOOM_DURATION_MS
-        )
+        showAvatarVideo(effective)
         applyBrightness()
     }
 
@@ -577,11 +899,9 @@ class MainActivity : Activity() {
         )
     }
 
-    // --- Avatar motion ticker (0.12.3, extended 0.13.0) ---
-    // Idle: full-body bob + tilt sway + occasional variant swap.
-    // Recording: level-driven nod. Waiting/speaking/waking/
-    // working: mild bob. Dark: static. Also: waking expiry and
-    // the idle screensaver. Runs only while resumed.
+    // --- Ticker (0.12.3, extended 0.13.0; slimmed 0.14.0) ---
+    // Waking expiry and the idle screensaver/clock. Runs only
+    // while resumed.
     private val motionTick = object : Runnable {
         override fun run() {
             if (!motionRunning) return
@@ -600,99 +920,28 @@ class MainActivity : Activity() {
                 applyEffectiveAvatar()
             }
             updateScreensaver(now)
-            if (::avatarView.isInitialized && !screensaverShowing) {
-                val density = resources.displayMetrics.density
-                when (avatarState) {
-                    AvatarState.IDLE -> {
-                        avatarView.translationY =
-                            AvatarMotion.bobDp(avatarState, now) * density
-                        avatarView.rotation =
-                            AvatarMotion.swayDeg(avatarState, now)
-                        updateIdleVariant(now)
-                    }
-                    AvatarState.WAITING, AvatarState.SPEAKING,
-                    AvatarState.WAKING, AvatarState.WORKING,
-                    AvatarState.PAIRING -> {
-                        avatarView.translationY =
-                            AvatarMotion.bobDp(avatarState, now) * density
-                        avatarView.rotation = 0f
-                    }
-                    AvatarState.RECORDING -> {
-                        avatarView.translationY = 0f
-                        val target = AvatarMotion.nodDeg(lastLevelFraction)
-                        smoothedNodDeg += (target - smoothedNodDeg) * 0.35f
-                        avatarView.rotation = smoothedNodDeg
-                    }
-                    AvatarState.DARK, AvatarState.SCREENSAVER -> {
-                        avatarView.translationY = 0f
-                        avatarView.rotation = 0f
-                    }
-                }
-            }
-            // Screensaver: no avatar animation runs, only the
-            // clock needs refreshing — 1 s instead of 20 Hz
-            // wakeups (0.13.10, review #7). hideScreensaver()
-            // reposts immediately so motion resumes without lag.
+            // No per-frame avatar transforms since 0.14.0 (the
+            // video clips move on their own), so the ticker
+            // only watches waking expiry + the screensaver:
+            // 250 ms is plenty, 1 s under the screensaver
+            // (0.13.10, review #7). hideScreensaver() reposts
+            // immediately so expiry checks resume without lag.
             motionHandler.postDelayed(
                 this,
-                if (screensaverShowing) 1000L else AvatarMotion.TICK_MS
+                if (screensaverShowing) 1000L else 250L
             )
-        }
-    }
-
-    private fun updateIdleVariant(nowMs: Long) {
-        val current = idleVariantAsset
-        if (current != null) {
-            if (nowMs >= idleVariantUntilMs) {
-                idleVariantAsset = null
-                setAvatarAsset(AvatarState.IDLE.asset)
-                nextIdleSwapMs = nowMs +
-                    AvatarMotion.swapDelayMs(
-                        kotlin.random.Random.nextFloat()
-                    )
-            }
-        } else if (nextIdleSwapMs in 1..nowMs) {
-            val idx = AvatarMotion.variantIndex(
-                kotlin.random.Random.nextFloat(), lastVariantIndex
-            )
-            lastVariantIndex = idx
-            val asset = AvatarMotion.IDLE_VARIANT_ASSETS[idx]
-            idleVariantAsset = asset
-            idleVariantUntilMs = nowMs + AvatarMotion.SWAP_DURATION_MS
-            setAvatarAsset(asset)
-            Log.i("AtomGadget", "avatar: idle variant=$asset")
         }
     }
 
     private fun startAvatarMotion() {
         if (motionRunning) return
         motionRunning = true
-        // Fresh swap schedule on resume: no swap debt accrues
-        // while paused/screen-off.
-        if (avatarState == AvatarState.IDLE && idleVariantAsset == null) {
-            nextIdleSwapMs = SystemClock.uptimeMillis() +
-                AvatarMotion.swapDelayMs(kotlin.random.Random.nextFloat())
-        }
         motionHandler.post(motionTick)
     }
 
     private fun stopAvatarMotion() {
         motionRunning = false
         motionHandler.removeCallbacks(motionTick)
-    }
-
-    private fun animateAvatarScale(scale: Float, durationMs: Long) {
-        if (avatarView.width > 0) {
-            avatarView.pivotX = avatarView.width / 2f
-            avatarView.pivotY = avatarView.height *
-                AvatarZoom.pivotYFraction(avatarState)
-        }
-        avatarView.animate()
-            .scaleX(scale)
-            .scaleY(scale)
-            .setDuration(durationMs)
-            .setInterpolator(DecelerateInterpolator())
-            .start()
     }
 
     // ---------------------------------------------------------- screensaver / brightness
@@ -707,6 +956,7 @@ class MainActivity : Activity() {
         if (should && !screensaverShowing) {
             screensaverShowing = true
             screensaverView.visibility = View.VISIBLE
+            pauseAvatarVideo()
             Log.i("AtomGadget", "ui: screensaver on")
             applyBrightness()
         } else if (!should && screensaverShowing &&
@@ -732,6 +982,7 @@ class MainActivity : Activity() {
         if (::screensaverView.isInitialized) {
             screensaverView.visibility = View.GONE
         }
+        resumeAvatarVideo()
         Log.i("AtomGadget", "ui: screensaver off")
         applyBrightness()
         // The tick slowed to 1 s under the screensaver
@@ -904,6 +1155,9 @@ class MainActivity : Activity() {
             }
             Screen.MAIN -> Unit
         }
+        // Video only plays on the main screen (0.14.0).
+        if (next == Screen.MAIN) resumeAvatarVideo()
+        else pauseAvatarVideo()
         applyBrightness()
     }
 
@@ -1232,8 +1486,32 @@ class MainActivity : Activity() {
                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
             ).apply { leftMargin = dp(8) }
         )
-        val avatarFrame = FrameLayout(this)
+        // Black panel (0.14.0): clips are pure-black
+        // background; the UI background #101418 would show
+        // as a rectangle edge around them.
+        val avatarFrame = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+        }
         avatarFrame.addView(avatarView, matchParent())
+        avatarVideoViews = Array(2) { slot ->
+            TextureView(this).apply {
+                isOpaque = true
+                // 0.14.1: NEVER INVISIBLE/GONE here. An
+                // invisible TextureView never gets a
+                // SurfaceTexture on this device, so
+                // isAvailable stayed false, showAvatarVideo
+                // returned early every time and no clip was
+                // ever prepared (0.14.0 showed the poster
+                // PNG only). Hidden slots stay VISIBLE with
+                // alpha 0 instead; the poster shows through.
+                visibility = View.VISIBLE
+                alpha = 0f
+                surfaceTextureListener = videoTextureListener(slot)
+            }
+        }
+        for (videoView in avatarVideoViews) {
+            avatarFrame.addView(videoView, matchParent())
+        }
         avatarFrame.addView(avatarBorderView, matchParent())
         avatarFrame.addView(
             meterRow,
