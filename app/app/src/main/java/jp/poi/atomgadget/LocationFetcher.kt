@@ -7,6 +7,7 @@ import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
 import android.os.Bundle
+import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 
@@ -26,12 +27,41 @@ class LocationFetcher(
     private val log: (String) -> Unit
 ) {
     @Volatile private var cachedFix: DeviceLocation.Fix? = null
-    @Volatile private var lastKickElapsedMs: Long = 0L
+    // Null until the first kick: 0L would throttle the
+    // first call within 20 s of boot (elapsedRealtime is
+    // small then), 0.16.1 review low.
+    @Volatile private var lastKickElapsedMs: Long? = null
+
+    // Pending single-shot registrations (0.16.1 review
+    // #3): requestSingleUpdate has no timeout of its own,
+    // so indoors the GPS request (and the listener
+    // reference) could live indefinitely. A main-looper
+    // timeout removes whatever is still pending; stop()
+    // removes immediately.
+    private val pendingLock = Any()
+    private val pendingProviders = mutableSetOf<String>()
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val kickTimeout = Runnable {
+        val dropped = synchronized(pendingLock) {
+            val n = pendingProviders.size
+            pendingProviders.clear()
+            n
+        }
+        if (dropped > 0) {
+            removeUpdatesQuietly()
+            log("location: single-shot fix timed out, removed $dropped provider(s)")
+        }
+    }
 
     private val listener = object : LocationListener {
         override fun onLocationChanged(location: Location) {
             val fix = location.toFix()
             cachedFix = fix
+            val done = synchronized(pendingLock) {
+                pendingProviders.remove(location.provider)
+                pendingProviders.isEmpty()
+            }
+            if (done) mainHandler.removeCallbacks(kickTimeout)
             log(
                 "location: fresh fix provider=${fix.provider} " +
                     "accuracy=${fix.accuracyM?.toInt()}m"
@@ -58,7 +88,11 @@ class LocationFetcher(
         val lm = appContext.getSystemService(
             Context.LOCATION_SERVICE
         ) as? LocationManager
-        val enabledProviders = if (lm == null || !granted) {
+        // isProviderEnabled needs no permission, so report
+        // the real system setting even when permission is
+        // denied (0.16.1 review low); only reads/kicks are
+        // permission-gated below.
+        val enabledProviders = if (lm == null) {
             emptyList()
         } else {
             PROVIDERS.filter { provider ->
@@ -114,7 +148,8 @@ class LocationFetcher(
         providers: List<String>
     ): Boolean {
         val now = SystemClock.elapsedRealtime()
-        if (now - lastKickElapsedMs < KICK_THROTTLE_MS) return false
+        val last = lastKickElapsedMs
+        if (last != null && now - last < KICK_THROTTLE_MS) return false
         lastKickElapsedMs = now
         var kicked = false
         for (provider in providers) {
@@ -123,6 +158,9 @@ class LocationFetcher(
                 lm.requestSingleUpdate(
                     provider, listener, Looper.getMainLooper()
                 )
+                synchronized(pendingLock) {
+                    pendingProviders.add(provider)
+                }
                 kicked = true
             } catch (e: SecurityException) {
                 // Permission revoked; payload already says so.
@@ -130,7 +168,29 @@ class LocationFetcher(
                 // Provider vanished; skip it.
             }
         }
+        if (kicked) {
+            mainHandler.removeCallbacks(kickTimeout)
+            mainHandler.postDelayed(kickTimeout, KICK_TIMEOUT_MS)
+        }
         return kicked
+    }
+
+    /** Remove any pending single-shot fix (service stop). */
+    fun stop() {
+        mainHandler.removeCallbacks(kickTimeout)
+        synchronized(pendingLock) { pendingProviders.clear() }
+        removeUpdatesQuietly()
+    }
+
+    private fun removeUpdatesQuietly() {
+        try {
+            val lm = appContext.getSystemService(
+                Context.LOCATION_SERVICE
+            ) as? LocationManager
+            lm?.removeUpdates(listener)
+        } catch (e: Exception) {
+            // Best effort; the timeout/stop already ran.
+        }
     }
 
     private fun Location.toFix(): DeviceLocation.Fix =
@@ -154,5 +214,7 @@ class LocationFetcher(
         private const val STALE_AFTER_S = 30L
         /** At most one single-shot round per this interval. */
         private const val KICK_THROTTLE_MS = 20_000L
+        /** Give up a single-shot round after this (review #3). */
+        private const val KICK_TIMEOUT_MS = 45_000L
     }
 }

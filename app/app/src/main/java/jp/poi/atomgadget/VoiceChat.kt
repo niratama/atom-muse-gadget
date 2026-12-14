@@ -1045,7 +1045,14 @@ class SendQueue {
         val bytes: ByteArray? = null,
         val text: String? = null,
         /** Side-chat list request: arm the reply window on send. */
-        val sideChatListRequest: Boolean = false
+        val sideChatListRequest: Boolean = false,
+        /**
+         * Chat captured at submit time ("" = main, 0.16.1
+         * review #5): a queued item must go to the chat it
+         * was composed in, not whichever chat is selected
+         * when the queue drains.
+         */
+        val sessionId: String = ""
     ) {
         val sizeBytes: Int get() = bytes?.size ?: (text?.length ?: 0)
     }
@@ -1062,6 +1069,19 @@ class SendQueue {
 
     fun poll(): Item? = if (items.isEmpty()) null else items.removeFirst()
     fun clear(): Int { val n = items.size; items.clear(); return n }
+
+    /**
+     * Drop queued side-chat list requests (0.16.1 review
+     * #5): their reply must arrive on the subscription of
+     * the chat they were sent to, which a chat switch
+     * retargets, so they cannot complete after a switch.
+     * Returns how many were dropped.
+     */
+    fun removeSideChatListRequests(): Int {
+        val before = items.size
+        items.removeAll { it.sideChatListRequest }
+        return before - items.size
+    }
 
     companion object { const val MAX = 5 }
 }

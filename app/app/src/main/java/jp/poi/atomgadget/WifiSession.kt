@@ -832,9 +832,9 @@ class WifiSession(
      * path. Sending/ack run on a worker thread; the reply arrives
      * via [onReply] when the turn completes.
      */
-    fun postVoiceMemo(wav: ByteArray): Boolean =
+    fun postVoiceMemo(wav: ByteArray, sessionId: String): Boolean =
         postChatTurn("voice memo") { cfg ->
-            VoiceMemo.payloadJson(cfg.nodeId, wav, chatSessionId())
+            VoiceMemo.payloadJson(cfg.nodeId, wav, sessionId)
         }
 
     /**
@@ -842,9 +842,9 @@ class WifiSession(
      * request). Same turn tracking / reply path as a voice
      * memo; false when down or a turn is in flight.
      */
-    fun postTextMessage(message: String): Boolean =
+    fun postTextMessage(message: String, sessionId: String): Boolean =
         postChatTurn("text message") { cfg ->
-            TextMessage.payloadJson(cfg.nodeId, message, chatSessionId())
+            TextMessage.payloadJson(cfg.nodeId, message, sessionId)
         }
 
     /**
@@ -852,9 +852,9 @@ class WifiSession(
      * reply path as a voice memo; false when down or a turn
      * is in flight.
      */
-    fun postPhoto(jpeg: ByteArray): Boolean =
+    fun postPhoto(jpeg: ByteArray, sessionId: String): Boolean =
         postChatTurn("photo") { cfg ->
-            PhotoMessage.payloadJson(cfg.nodeId, jpeg, chatSessionId())
+            PhotoMessage.payloadJson(cfg.nodeId, jpeg, sessionId)
         }
 
     /**
@@ -862,9 +862,9 @@ class WifiSession(
      * reply path as a voice memo; false when down or a turn
      * is in flight.
      */
-    fun postVideo(mp4: ByteArray): Boolean =
+    fun postVideo(mp4: ByteArray, sessionId: String): Boolean =
         postChatTurn("video") { cfg ->
-            VideoMessage.payloadJson(cfg.nodeId, mp4, chatSessionId())
+            VideoMessage.payloadJson(cfg.nodeId, mp4, sessionId)
         }
 
     private fun postChatTurn(
@@ -1470,7 +1470,7 @@ class WifiSession(
         private const val HISTORY_TIMEOUT_MS = 30_000L
         // Kept in step with GadgetRuntime.VERSION by hand (this
         // file stays Android-free for the JVM tests).
-        private const val USER_AGENT = "atomgadget/0.13.10 (Unihertz Atom; Android 9)"
+        private const val USER_AGENT = "atomgadget/0.16.2 (Unihertz Atom; Android 9)"
         private const val PING_INTERVAL_MS = 20_000L
         private const val MAX_REDIRECTS = 5
         private const val MAX_CONTROL_MESSAGE_BYTES = 256 * 1024

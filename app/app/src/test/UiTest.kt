@@ -211,6 +211,16 @@ fun main() {
             SideChatList.PROMPT.contains("[{\"name\""))
     }
 
+    // Reply bubble empty state (0.16.2)
+    run {
+        check("bubble placeholder when empty",
+            ReplyBubble.displayText("") == ReplyBubble.PLACEHOLDER)
+        check("bubble reply passthrough",
+            ReplyBubble.displayText("こんにちは") == "こんにちは")
+        check("bubble placeholder non-empty",
+            ReplyBubble.PLACEHOLDER.isNotEmpty())
+    }
+
     println("ui: $checks checks, failures=$failures")
     if (failures > 0) kotlin.system.exitProcess(1)
 }

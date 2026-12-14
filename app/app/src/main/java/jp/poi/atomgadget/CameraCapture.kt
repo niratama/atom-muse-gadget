@@ -23,6 +23,8 @@ import android.view.Surface
 import android.view.TextureView
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /**
  * Camera2 still capture for the camera screen (0.15.0).
@@ -83,8 +85,21 @@ class CameraCapture(private val context: Context) {
     private var previewSize: Size? = null
     private var sensorOrientation = 90
     private var frontFacing = false
-    private var captureInFlight = false
+    @Volatile private var captureInFlight = false
+    /** Recording session configuring, encoder not yet running. */
+    @Volatile private var recordStarting = false
     @Volatile private var closed = true
+    // Guards the claim flags and the open/close generation
+    // (0.16.1 review #2). Camera objects themselves are
+    // touched on the camera thread; close() snapshots them
+    // under this lock and tears the snapshot down on that
+    // thread, so a reopen can never have its objects closed
+    // by the previous generation's teardown.
+    private val stateLock = Any()
+    @Volatile private var generation = 0
+
+    private fun isCurrent(gen: Int): Boolean =
+        !closed && gen == generation
 
     // Physical device orientation as display-rotation degrees
     // (0 portrait, 90 top pointing left, 180 upside down,
@@ -124,7 +139,10 @@ class CameraCapture(private val context: Context) {
     @SuppressLint("MissingPermission")
     fun open(texture: SurfaceTexture, frontFacing: Boolean) {
         close()
-        closed = false
+        val gen = synchronized(stateLock) {
+            closed = false
+            ++generation
+        }
         this.frontFacing = frontFacing
         if (orientationListener.canDetectOrientation()) {
             orientationListener.enable()
@@ -134,16 +152,19 @@ class CameraCapture(private val context: Context) {
         val h = Handler(ht.looper)
         handler = h
         h.post {
+            if (!isCurrent(gen)) return@post
             try {
-                openOnThread(texture)
+                openOnThread(texture, gen)
             } catch (e: Exception) {
                 Log.i(TAG, "camera: open failed ${e.javaClass.simpleName}: ${e.message}")
-                listener?.onError("カメラを開けませんでした")
+                if (isCurrent(gen)) {
+                    listener?.onError("カメラを開けませんでした")
+                }
             }
         }
     }
 
-    private fun openOnThread(texture: SurfaceTexture) {
+    private fun openOnThread(texture: SurfaceTexture, gen: Int) {
         val manager = context.getSystemService(Context.CAMERA_SERVICE)
             as CameraManager
         val wanted = if (frontFacing) {
@@ -213,21 +234,29 @@ class CameraCapture(private val context: Context) {
                 null
             }
             if (image == null) {
-                captureInFlight = false
-                listener?.onError("撮影に失敗しました")
+                if (isCurrent(gen)) {
+                    captureInFlight = false
+                    listener?.onError("撮影に失敗しました")
+                }
                 return@setOnImageAvailableListener
             }
             try {
                 val buffer = image.planes[0].buffer
                 val bytes = ByteArray(buffer.remaining())
                 buffer.get(bytes)
-                processJpeg(bytes, captureDisplayDegrees)
+                // Cancel/close during capture drops the
+                // photo instead of sending it (review low).
+                if (isCurrent(gen)) {
+                    processJpeg(bytes, captureDisplayDegrees, gen)
+                }
             } catch (e: Exception) {
                 Log.i(TAG, "camera: process failed ${e.javaClass.simpleName}: ${e.message}")
-                listener?.onError("写真の処理に失敗しました")
+                if (isCurrent(gen)) {
+                    listener?.onError("写真の処理に失敗しました")
+                }
             } finally {
                 image.close()
-                captureInFlight = false
+                if (isCurrent(gen)) captureInFlight = false
             }
         }, handler)
 
@@ -243,12 +272,12 @@ class CameraCapture(private val context: Context) {
         previewSurface = surface
         manager.openCamera(id, object : CameraDevice.StateCallback() {
             override fun onOpened(camera: CameraDevice) {
-                if (closed) {
+                if (!isCurrent(gen)) {
                     camera.close()
                     return
                 }
                 device = camera
-                createPreviewSession(camera)
+                createPreviewSession(camera, gen)
             }
 
             override fun onDisconnected(camera: CameraDevice) {
@@ -261,16 +290,25 @@ class CameraCapture(private val context: Context) {
                 Log.i(TAG, "camera: device error $error")
                 camera.close()
                 if (device === camera) device = null
-                listener?.onError("カメラエラー（$error）")
+                if (isCurrent(gen)) {
+                    listener?.onError("カメラエラー（$error）")
+                }
             }
         }, handler)
     }
 
     /** Preview + still-reader session (photo mode / idle). */
-    private fun createPreviewSession(camera: CameraDevice) {
+    private fun createPreviewSession(camera: CameraDevice, gen: Int) {
         val surface = previewSurface ?: return
         val imageReader = reader ?: return
-        createSession(camera, listOf(surface, imageReader.surface)) { s ->
+        createSession(
+            camera, listOf(surface, imageReader.surface), gen,
+            onFailed = {
+                if (isCurrent(gen)) {
+                    listener?.onError("カメラセッションを開始できません")
+                }
+            }
+        ) { s ->
             startPreview(camera, s, surface)
             previewSize?.let {
                 listener?.onPreviewStarted(it, frontFacing)
@@ -282,6 +320,8 @@ class CameraCapture(private val context: Context) {
     private fun createSession(
         camera: CameraDevice,
         surfaces: List<Surface>,
+        gen: Int,
+        onFailed: () -> Unit,
         onReady: (CameraCaptureSession) -> Unit
     ) {
         try {
@@ -289,7 +329,7 @@ class CameraCapture(private val context: Context) {
                 surfaces,
                 object : CameraCaptureSession.StateCallback() {
                     override fun onConfigured(s: CameraCaptureSession) {
-                        if (closed) {
+                        if (!isCurrent(gen)) {
                             s.close()
                             return
                         }
@@ -299,14 +339,19 @@ class CameraCapture(private val context: Context) {
 
                     override fun onConfigureFailed(s: CameraCaptureSession) {
                         Log.i(TAG, "camera: session configure failed")
-                        listener?.onError("カメラセッションを開始できません")
+                        try { s.close() } catch (e: Exception) { /* ignore */ }
+                        // Caller recovers (review #2): the
+                        // record path releases the recorder
+                        // and restores preview instead of
+                        // leaking both.
+                        if (isCurrent(gen)) onFailed()
                     }
                 },
                 handler
             )
         } catch (e: Exception) {
             Log.i(TAG, "camera: createSession failed ${e.message}")
-            listener?.onError("カメラセッションを開始できません")
+            if (isCurrent(gen)) onFailed()
         }
     }
 
@@ -337,18 +382,30 @@ class CameraCapture(private val context: Context) {
 
     /** One still capture; result via [Listener.onPhoto]. */
     fun capture() {
-        val camera = device
-        val s = session
-        val imageReader = reader
-        if (closed || camera == null || s == null || imageReader == null) {
-            listener?.onError("カメラが準備できていません")
-            return
+        val gen: Int
+        synchronized(stateLock) {
+            if (closed || device == null || session == null ||
+                reader == null
+            ) {
+                listener?.onError("カメラが準備できていません")
+                return
+            }
+            if (captureInFlight || recording || recordStarting) return
+            captureInFlight = true
+            gen = generation
         }
-        if (captureInFlight || recording) return
-        captureInFlight = true
         // Orientation at the shutter, not at processing time.
         captureDisplayDegrees = deviceDisplayDegrees
         handler?.post {
+            if (!isCurrent(gen)) return@post
+            val camera = device
+            val s = session
+            val imageReader = reader
+            if (camera == null || s == null || imageReader == null) {
+                captureInFlight = false
+                listener?.onError("カメラが準備できていません")
+                return@post
+            }
             try {
                 val builder = camera.createCaptureRequest(
                     CameraDevice.TEMPLATE_STILL_CAPTURE
@@ -372,11 +429,13 @@ class CameraCapture(private val context: Context) {
                 builder.set(CaptureRequest.JPEG_ORIENTATION, 0)
                 s.capture(builder.build(), null, handler)
             } catch (e: Exception) {
-                captureInFlight = false
+                if (isCurrent(gen)) captureInFlight = false
                 Log.i(TAG, "camera: capture failed ${e.message}")
-                listener?.onError("撮影に失敗しました")
+                if (isCurrent(gen)) {
+                    listener?.onError("撮影に失敗しました")
+                }
             }
-        }
+        } ?: run { captureInFlight = false }
     }
 
     /**
@@ -386,36 +445,58 @@ class CameraCapture(private val context: Context) {
      * [Listener.onRecordingStarted] / [Listener.onVideo].
      */
     fun startRecording() {
-        val camera = device
-        val surface = previewSurface
-        val size = videoSize
-        if (closed || camera == null || surface == null || size == null) {
-            listener?.onError("カメラが準備できていません")
-            return
+        val gen: Int
+        synchronized(stateLock) {
+            if (closed || device == null ||
+                previewSurface == null || videoSize == null
+            ) {
+                listener?.onError("カメラが準備できていません")
+                return
+            }
+            // recordStarting closes the double-start window
+            // before onConfigured sets recording (review #2).
+            if (recording || recordStarting || captureInFlight) return
+            recordStarting = true
+            gen = generation
         }
-        if (recording || captureInFlight) return
         // Orientation at recording start fixes the hint for
         // the whole clip (0.15.3).
         val displayDegrees = deviceDisplayDegrees
-        handler?.post {
+        val posted = handler?.post {
+            if (!isCurrent(gen)) return@post
+            val camera = device
+            val surface = previewSurface
+            val size = videoSize
+            if (camera == null || surface == null || size == null) {
+                recordStarting = false
+                listener?.onError("カメラが準備できていません")
+                return@post
+            }
             try {
                 startRecordingOnThread(
-                    camera, surface, size, displayDegrees
+                    camera, surface, size, displayDegrees, gen
                 )
             } catch (e: Exception) {
                 Log.i(TAG, "camera: record start failed ${e.message}")
-                synchronized(recordLock) { releaseRecorderLocked() }
-                listener?.onError("録画を開始できませんでした")
-                if (!closed) device?.let { createPreviewSession(it) }
+                if (isCurrent(gen)) {
+                    synchronized(recordLock) { releaseRecorderLocked() }
+                    recordStarting = false
+                }
+                if (isCurrent(gen)) {
+                    listener?.onError("録画を開始できませんでした")
+                    createPreviewSession(camera, gen)
+                }
             }
         }
+        if (posted == null) recordStarting = false
     }
 
     private fun startRecordingOnThread(
         camera: CameraDevice,
         surface: Surface,
         size: Size,
-        displayDegrees: Int
+        displayDegrees: Int,
+        gen: Int
     ) {
         val file = File(context.cacheDir, "camera-video.mp4")
         val rec = MediaRecorder()
@@ -459,7 +540,18 @@ class CameraCapture(private val context: Context) {
         // can configure with the preview surface.
         try { session?.close() } catch (e: Exception) { /* ignore */ }
         session = null
-        createSession(camera, listOf(surface, recordSurface)) { s ->
+        createSession(
+            camera, listOf(surface, recordSurface), gen,
+            onFailed = {
+                // Release the prepared recorder and restore
+                // preview (review #2); previously both leaked
+                // and the preview stayed frozen.
+                synchronized(recordLock) { releaseRecorderIfLocked(rec) }
+                recordStarting = false
+                listener?.onError("録画を開始できませんでした")
+                if (isCurrent(gen)) createPreviewSession(camera, gen)
+            }
+        ) { s ->
             try {
                 val builder = camera.createCaptureRequest(
                     CameraDevice.TEMPLATE_RECORD
@@ -476,10 +568,18 @@ class CameraCapture(private val context: Context) {
                 )
                 s.setRepeatingRequest(builder.build(), null, handler)
                 synchronized(recordLock) {
+                    // A stop/close during configure may have
+                    // already released this recorder.
+                    if (recorder !== rec) {
+                        throw IllegalStateException(
+                            "recorder released during configure"
+                        )
+                    }
                     rec.start()
                     recording = true
                     recordStartedAtMs = System.currentTimeMillis()
                 }
+                recordStarting = false
                 Log.i(
                     TAG,
                     "camera: recording ${size.width}x${size.height} " +
@@ -491,9 +591,12 @@ class CameraCapture(private val context: Context) {
                 listener?.onRecordingStarted()
             } catch (e: Exception) {
                 Log.i(TAG, "camera: record session failed ${e.message}")
-                synchronized(recordLock) { releaseRecorderLocked() }
-                listener?.onError("録画を開始できませんでした")
-                if (!closed) createPreviewSession(camera)
+                synchronized(recordLock) { releaseRecorderIfLocked(rec) }
+                recordStarting = false
+                if (isCurrent(gen)) {
+                    listener?.onError("録画を開始できませんでした")
+                    createPreviewSession(camera, gen)
+                }
             }
         }
     }
@@ -505,12 +608,14 @@ class CameraCapture(private val context: Context) {
      * already be leaving the screen; close() then wins).
      */
     fun stopRecording(send: Boolean) {
-        if (!recording && recorder == null) return
-        handler?.post { stopRecordingOnThread(send) }
-            ?: stopRecordingOnThread(send)
+        if (!recording && !recordStarting && recorder == null) return
+        val gen = generation
+        handler?.post { stopRecordingOnThread(send, gen) }
+            ?: stopRecordingOnThread(send, gen)
     }
 
-    private fun stopRecordingOnThread(send: Boolean) {
+    private fun stopRecordingOnThread(send: Boolean, gen: Int) {
+        if (!isCurrent(gen)) return
         val bytes: ByteArray?
         val durationMs: Long
         synchronized(recordLock) {
@@ -544,6 +649,13 @@ class CameraCapture(private val context: Context) {
             }
             releaseRecorderLocked()
         }
+        recordStarting = false
+        // Cancel/close after the stop was queued drops the
+        // clip instead of sending it (review low).
+        if (send && !isCurrent(gen)) {
+            Log.i(TAG, "camera: recording dropped, screen left")
+            return
+        }
         if (send) {
             when {
                 bytes == null || bytes.isEmpty() ->
@@ -562,7 +674,19 @@ class CameraCapture(private val context: Context) {
         } else {
             Log.i(TAG, "camera: recording discarded duration=${durationMs}ms")
         }
-        if (!closed) device?.let { createPreviewSession(it) }
+        if (isCurrent(gen)) {
+            device?.let { createPreviewSession(it, gen) }
+        }
+    }
+
+    /**
+     * Release only if [rec] is still the live recorder: a
+     * stale generation's failure/teardown must never kill
+     * a reopened generation's recording. Caller holds
+     * [recordLock].
+     */
+    private fun releaseRecorderIfLocked(rec: MediaRecorder?) {
+        if (rec != null && recorder === rec) releaseRecorderLocked()
     }
 
     /** Caller holds [recordLock]. */
@@ -581,7 +705,7 @@ class CameraCapture(private val context: Context) {
      * downscale and compress to the target size. Runs on the
      * camera thread.
      */
-    private fun processJpeg(raw: ByteArray, displayDegrees: Int) {
+    private fun processJpeg(raw: ByteArray, displayDegrees: Int, gen: Int) {
         val bounds = BitmapFactory.Options().apply {
             inJustDecodeBounds = true
         }
@@ -660,32 +784,79 @@ class CameraCapture(private val context: Context) {
                 "rot=$degrees display=$displayDegrees " +
                 "orientation=$lastOrientation front=$frontFacing"
         )
-        listener?.onPhoto(jpeg, outWidth, outHeight)
+        if (isCurrent(gen)) {
+            listener?.onPhoto(jpeg, outWidth, outHeight)
+        } else {
+            Log.i(TAG, "camera: photo dropped, screen left")
+        }
     }
 
     fun close() {
-        closed = true
-        captureInFlight = false
-        orientationListener.disable()
-        // Discard any in-flight recording; the file is not
-        // sent when the screen is left / paused mid-record.
-        synchronized(recordLock) {
-            if (recording) {
-                try { recorder?.stop() } catch (e: Exception) { /* ignore */ }
-            }
-            releaseRecorderLocked()
+        // Snapshot + invalidate the generation first
+        // (0.16.1 review #2): callbacks from this
+        // generation then drop their results, and the
+        // teardown below only ever closes this snapshot,
+        // never a reopened generation's objects.
+        val oldSession: CameraCaptureSession?
+        val oldDevice: CameraDevice?
+        val oldReader: ImageReader?
+        val oldSurface: Surface?
+        val oldHandler: Handler?
+        val oldThread: HandlerThread?
+        synchronized(stateLock) {
+            closed = true
+            generation++
+            captureInFlight = false
+            recordStarting = false
+            oldSession = session; session = null
+            oldDevice = device; device = null
+            oldReader = reader; reader = null
+            oldSurface = previewSurface; previewSurface = null
+            oldHandler = handler; handler = null
+            oldThread = thread; thread = null
         }
-        try { session?.close() } catch (e: Exception) { /* ignore */ }
-        session = null
-        try { device?.close() } catch (e: Exception) { /* ignore */ }
-        device = null
-        try { reader?.close() } catch (e: Exception) { /* ignore */ }
-        reader = null
-        try { previewSurface?.release() } catch (e: Exception) { /* ignore */ }
-        previewSurface = null
-        thread?.quitSafely()
-        thread = null
-        handler = null
+        orientationListener.disable()
+        val oldRecorder = synchronized(recordLock) { recorder }
+        fun teardown() {
+            // Discard any in-flight recording; the file is
+            // not sent when the screen is left / paused
+            // mid-record. Identity-guarded so a timed-out
+            // teardown cannot kill a reopened recording.
+            synchronized(recordLock) {
+                if (oldRecorder != null && recorder === oldRecorder) {
+                    if (recording) {
+                        try { recorder?.stop() } catch (e: Exception) { /* ignore */ }
+                    }
+                    releaseRecorderLocked()
+                }
+            }
+            try { oldSession?.close() } catch (e: Exception) { /* ignore */ }
+            try { oldDevice?.close() } catch (e: Exception) { /* ignore */ }
+            try { oldReader?.close() } catch (e: Exception) { /* ignore */ }
+            try { oldSurface?.release() } catch (e: Exception) { /* ignore */ }
+        }
+        if (oldHandler == null || oldThread == null ||
+            Thread.currentThread() === oldThread
+        ) {
+            teardown()
+        } else {
+            // Run teardown on the camera thread (where the
+            // objects live) and wait boundedly, so a camera
+            // flip's reopen does not race the old device
+            // still being open at the HAL.
+            val done = CountDownLatch(1)
+            oldHandler.post {
+                try { teardown() } finally { done.countDown() }
+            }
+            try {
+                if (!done.await(1500, TimeUnit.MILLISECONDS)) {
+                    Log.i(TAG, "camera: close teardown timed out")
+                }
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+        }
+        oldThread?.quitSafely()
     }
 
     companion object {

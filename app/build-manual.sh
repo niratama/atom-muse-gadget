@@ -63,7 +63,7 @@ mkdir -p "$BUILD/dex"
   --manifest "$APP_DIR/app/src/main/AndroidManifest.xml" \
   -A "$APP_DIR/app/src/main/assets" \
   --min-sdk-version 28 --target-sdk-version 28 \
-  --version-code 67 --version-name 0.16.0 \
+  --version-code 69 --version-name 0.16.2 \
   "$BUILD/res.zip"
 
 # 3) dex

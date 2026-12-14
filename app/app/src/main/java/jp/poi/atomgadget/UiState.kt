@@ -9,6 +9,7 @@ package jp.poi.atomgadget
  *   utterance in [ChatTurn.userText] when the message.user
  *   transcript was captured (0.13.2); reply-only otherwise.
  * - ReplyFrameSize: bubble text size / height setting.
+ * - ReplyBubble: main-screen bubble empty-state text.
  * - UiBrightness / ScreensaverPolicy: window brightness and the
  *   idle screensaver decision.
  * See 38-UI-REDESIGN.md.
@@ -120,6 +121,21 @@ enum class ReplyFrameSize(
         fun fromPref(value: String?): ReplyFrameSize =
             values().firstOrNull { it.prefValue == value } ?: MEDIUM
     }
+}
+
+/**
+ * Main-screen reply bubble empty state (0.16.2): the bubble
+ * is cleared when voice input starts and after a side-chat
+ * switch, so a stale reply never sits on screen while the
+ * owner is talking or looking at another chat. Cleared and
+ * never-replied-yet share this placeholder.
+ */
+object ReplyBubble {
+    const val PLACEHOLDER = "PTTを押して話しかけてください"
+
+    /** Bubble text for [lastReplyText]; placeholder when empty. */
+    fun displayText(lastReplyText: String): String =
+        lastReplyText.ifEmpty { PLACEHOLDER }
 }
 
 /**

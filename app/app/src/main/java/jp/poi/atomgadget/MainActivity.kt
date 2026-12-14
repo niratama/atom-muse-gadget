@@ -224,9 +224,7 @@ class MainActivity : Activity() {
             }
             setA11yPrompt(rt.headsetA11yPrompt)
             setHeadsetPlugged(rt.headsetPlugged)
-            replyView.text = rt.lastReplyText.ifEmpty {
-                "PTTを押して話しかけてください"
-            }
+            replyView.text = ReplyBubble.displayText(rt.lastReplyText)
             sendQueueCount = rt.sendQueueCount()
             setAvatar(rt.avatarState)
             setConfirmEnabled(rt.confirmEnabled)
@@ -257,6 +255,14 @@ class MainActivity : Activity() {
             noteInteraction()
             hideScreensaver()
             if (screen == Screen.HISTORY) rebuildHistory()
+        }
+        override fun onReplyCleared() = runOnUiThread {
+            // Voice start / side-chat switch (0.16.2): back
+            // to the placeholder instead of the stale reply.
+            // No interaction/screensaver side effects: voice
+            // start wakes via the recording meter, and a
+            // chat switch is already a UI interaction.
+            replyView.text = ReplyBubble.PLACEHOLDER
         }
         override fun onPttState(text: String) = runOnUiThread { pttStateView.text = text }
         override fun onHeadsetState(text: String) =
@@ -594,6 +600,11 @@ class MainActivity : Activity() {
             stopAvatarVideo()
             return
         }
+        // Hidden (screen off / screensaver / other screen):
+        // record the desire only, do not spin up a decoder
+        // (0.16.1 review #4). resumeAvatarVideo re-prepares
+        // on return when desired != current.
+        if (!shouldPlayVideo()) return
         if (asset == currentVideoAsset && activeVideoSlot >= 0) {
             updateVideoPlayback()
             return
@@ -1506,6 +1517,7 @@ class MainActivity : Activity() {
                 refreshAccessibilityState()
                 refreshBatteryOptSummary()
                 refreshCameraState()
+                refreshLocationState()
                 refreshTtsUi()
                 replySizeView.text = replyFrameSize().labelJa
                 refreshSideChatSummary()
@@ -1963,7 +1975,7 @@ class MainActivity : Activity() {
 
         // Reply bubble; tap -> chat history.
         replyView = TextView(this).apply {
-            text = "PTTを押して話しかけてください"
+            text = ReplyBubble.PLACEHOLDER
             setTextColor(COLOR_TEXT)
         }
         val replyScroll = ScrollView(this)

@@ -859,6 +859,26 @@ fun sendQueueTests() {
     check("sendq cap refuses", !q.offer(
         SendQueue.Item(SendQueue.Kind.VIDEO, bytes = ByteArray(1))))
     check("sendq clear count", q.clear() == SendQueue.MAX && q.size == 0)
+    // Submit-time chat is pinned on the item (0.16.1 #5).
+    val pinned = SendQueue()
+    pinned.offer(SendQueue.Item(
+        SendQueue.Kind.PHOTO, bytes = ByteArray(1),
+        sessionId = "chat-a"))
+    pinned.offer(SendQueue.Item(
+        SendQueue.Kind.TEXT, text = "list",
+        sideChatListRequest = true, sessionId = "chat-a"))
+    pinned.offer(SendQueue.Item(
+        SendQueue.Kind.VOICE, bytes = ByteArray(1),
+        sessionId = "chat-b"))
+    check("sendq drop list requests on switch",
+        pinned.removeSideChatListRequests() == 1 &&
+            pinned.size == 2)
+    check("sendq pinned session kept",
+        pinned.poll()?.sessionId == "chat-a")
+    check("sendq pinned session fifo",
+        pinned.poll()?.sessionId == "chat-b")
+    check("sendq drop none left",
+        pinned.removeSideChatListRequests() == 0)
 }
 
 fun main() {

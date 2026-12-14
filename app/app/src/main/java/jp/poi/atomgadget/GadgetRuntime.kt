@@ -233,7 +233,7 @@ class GadgetRuntime(private val appContext: Context) {
         private const val CHUNK_MAGIC = 0xFE
         private const val CHUNK_HEADER_BYTES = 3
         private const val MAX_NOTIFY_CHUNK = 160
-        const val VERSION = "0.16.0"
+        const val VERSION = "0.16.2"
         const val SIDE_CHAT_LIST_WAIT_MS = 180_000L
         // Linux network.py CURRENT_CONNECTION_LABEL: the dummy
         // wifi_scan entry offered when already online.
@@ -342,6 +342,8 @@ class GadgetRuntime(private val appContext: Context) {
         fun onBluetoothOff()
         fun onWifiState(text: String)
         fun onReply(text: String)
+        /** Reply bubble cleared (0.16.2): voice start / chat switch. */
+        fun onReplyCleared()
         fun onPttState(text: String)
         fun onHeadsetState(text: String)
         fun onHeadsetDetail(text: String)
@@ -713,6 +715,15 @@ class GadgetRuntime(private val appContext: Context) {
         }
         stopCapture(flush = false)
         stopMemoCapture(send = false)
+        // Drop queued sends and any pending single-shot
+        // location fix (0.16.1 review #3/#5): nothing may
+        // send or keep GPS alive after stop().
+        synchronized(sendQueueLock) {
+            sendQueue.clear()
+            memoTurnInFlight = false
+        }
+        notifySendQueue()
+        locationFetcher.stop()
         wifiSession.stop()
         synchronized(ttsLock) {
             speechQueue.clear()
@@ -1259,6 +1270,9 @@ class GadgetRuntime(private val appContext: Context) {
             // W3 routing: Wi-Fi session up -> voice memo;
             // otherwise the BLE LC3 path below, unchanged.
             startMemoCapture()
+            // Clear only once capture actually started
+            // (0.16.2): a failed press keeps the last reply.
+            if (memoCapture != null) clearReplyBubble("voice input")
             return memoCapture != null
         }
         if (isSetUp()) {
@@ -1268,6 +1282,7 @@ class GadgetRuntime(private val appContext: Context) {
                 return false
             }
             conn.mg.pttDown()
+            clearReplyBubble("voice input")
             return true
         }
         log("$source: not set up; press ignored")
@@ -2117,7 +2132,12 @@ class GadgetRuntime(private val appContext: Context) {
             // Every memo-turn ending lands here exactly once
             // (review #2); the delayed, re-checked release lets
             // TTS finish without leaking the lock on failures.
-            memoTurnInFlight = false
+            // memoTurnInFlight is cleared inside
+            // drainSendQueue under sendQueueLock (0.16.1
+            // review #1): clearing it here let a racing
+            // submitSend claim the turn, after which the
+            // drain posted in parallel, failed, and dropped
+            // the whole queue.
             drainSendQueue()
             refreshAvatar()
             scheduleWakeLockRelease()
@@ -2348,7 +2368,10 @@ class GadgetRuntime(private val appContext: Context) {
         }
         val wav = VoiceMemo.wrapWav(pcm, CAPTURE_RATE_HZ)
         val result = submitSend(
-            SendQueue.Item(SendQueue.Kind.VOICE, bytes = wav)
+            SendQueue.Item(
+                SendQueue.Kind.VOICE, bytes = wav,
+                sessionId = sideChatId()
+            )
         )
         log(
             "memo: recorded ${"%.1f".format(seconds)}s, wav=${wav.size}B, " +
@@ -2392,6 +2415,16 @@ class GadgetRuntime(private val appContext: Context) {
      * for the new chat. Log carries only the short prefix.
      */
     fun setSideChatId(id: String) {
+        // Queued media keeps its submit-time chat (review
+        // #5); a queued list request cannot complete after
+        // the subscription retargets, so drop it.
+        val droppedList = synchronized(sendQueueLock) {
+            sendQueue.removeSideChatListRequests()
+        }
+        if (droppedList > 0) {
+            log("queue: dropped $droppedList queued list request(s), chat switched")
+            notifySendQueue()
+        }
         uiPrefs().edit().putString("side_chat_session_id", id).apply()
         synchronized(historyLock) {
             // Invalidate any in-flight history fetch: it belongs
@@ -2405,6 +2438,11 @@ class GadgetRuntime(private val appContext: Context) {
                 if (id.isEmpty()) "cleared (main)"
                 else "set (${id.take(8)}…, len=${id.length})"
         )
+        // The bubble still shows the previous chat's reply
+        // (0.16.2); history was just cleared, clear it too.
+        // The refetched history fills the history screen;
+        // the bubble waits for the next reply.
+        clearReplyBubble("side chat switch")
         uiListener?.onHistoryUpdated()
         // Off the caller's thread (0.13.10, review #1): this is
         // called from the settings UI, and reconnectSubscribe
@@ -2448,6 +2486,10 @@ class GadgetRuntime(private val appContext: Context) {
     }
 
     private fun submitSend(item: SendQueue.Item): SubmitResult {
+        // Hold the CPU for the send + reply wait on every
+        // media path, not just voice memos (0.16.1 review
+        // #7); onTurnEnded schedules the idle release.
+        acquireWakeLock()
         synchronized(sendQueueLock) {
             if (memoTurnInFlight) {
                 if (!sendQueue.offer(item)) {
@@ -2462,7 +2504,12 @@ class GadgetRuntime(private val appContext: Context) {
             }
             memoTurnInFlight = true
         }
-        return if (sendNow(item)) SubmitResult.SENT else SubmitResult.REFUSED
+        val sent = sendNow(item)
+        if (!sent) {
+            // No turn will end to schedule the release.
+            scheduleWakeLockRelease()
+        }
+        return if (sent) SubmitResult.SENT else SubmitResult.REFUSED
     }
 
     /** Post one item now; memoTurnInFlight already claimed. */
@@ -2473,14 +2520,18 @@ class GadgetRuntime(private val appContext: Context) {
         }
         refreshAvatar()
         val posted = when (item.kind) {
-            SendQueue.Kind.VOICE -> wifiSession.postVoiceMemo(item.bytes!!)
-            SendQueue.Kind.TEXT -> wifiSession.postTextMessage(item.text!!)
-            SendQueue.Kind.PHOTO -> wifiSession.postPhoto(item.bytes!!)
-            SendQueue.Kind.VIDEO -> wifiSession.postVideo(item.bytes!!)
+            SendQueue.Kind.VOICE ->
+                wifiSession.postVoiceMemo(item.bytes!!, item.sessionId)
+            SendQueue.Kind.TEXT ->
+                wifiSession.postTextMessage(item.text!!, item.sessionId)
+            SendQueue.Kind.PHOTO ->
+                wifiSession.postPhoto(item.bytes!!, item.sessionId)
+            SendQueue.Kind.VIDEO ->
+                wifiSession.postVideo(item.bytes!!, item.sessionId)
         }
         if (!posted) {
             if (item.sideChatListRequest) sideChatListPendingUntilMs = 0L
-            memoTurnInFlight = false
+            synchronized(sendQueueLock) { memoTurnInFlight = false }
             refreshAvatar()
             log("queue: ${item.kind} not posted (session down, size=${item.sizeBytes})")
             updateStatus("Wi-Fiセッション切断で${item.kind.labelJa}を送信不可")
@@ -2494,8 +2545,17 @@ class GadgetRuntime(private val appContext: Context) {
 
     /** Turn ended: send the next queued item, if any. */
     private fun drainSendQueue() {
+        // Atomic claim (0.16.1 review #1): the turn slot is
+        // released only when the queue is empty, under the
+        // same lock submitSend claims it with, so a racing
+        // submit either queues behind the drained item or
+        // claims a genuinely idle slot.
         val next = synchronized(sendQueueLock) {
-            val item = sendQueue.poll() ?: return
+            val item = sendQueue.poll()
+            if (item == null) {
+                memoTurnInFlight = false
+                return
+            }
             memoTurnInFlight = true
             item
         }
@@ -2526,7 +2586,8 @@ class GadgetRuntime(private val appContext: Context) {
             SendQueue.Item(
                 SendQueue.Kind.TEXT,
                 text = SideChatList.PROMPT,
-                sideChatListRequest = true
+                sideChatListRequest = true,
+                sessionId = sideChatId()
             )
         )
         if (result == SubmitResult.SENT) {
@@ -2541,12 +2602,20 @@ class GadgetRuntime(private val appContext: Context) {
      * current chat; queued behind an in-flight turn
      * (0.15.4). No BLE fallback. Logs size only.
      */
-    fun sendPhoto(jpeg: ByteArray): SubmitResult =
-        submitSend(SendQueue.Item(SendQueue.Kind.PHOTO, bytes = jpeg))
+    fun sendPhoto(jpeg: ByteArray): SubmitResult = submitSend(
+        SendQueue.Item(
+            SendQueue.Kind.PHOTO, bytes = jpeg,
+            sessionId = sideChatId()
+        )
+    )
 
     /** Send one camera video (0.15.2); mirrors [sendPhoto]. */
-    fun sendVideo(mp4: ByteArray): SubmitResult =
-        submitSend(SendQueue.Item(SendQueue.Kind.VIDEO, bytes = mp4))
+    fun sendVideo(mp4: ByteArray): SubmitResult = submitSend(
+        SendQueue.Item(
+            SendQueue.Kind.VIDEO, bytes = mp4,
+            sessionId = sideChatId()
+        )
+    )
 
     // All guarded by historyLock (0.13.10, review #4).
     private var historyFetchInFlight = false
@@ -2690,6 +2759,21 @@ class GadgetRuntime(private val appContext: Context) {
         )
     }
 
+    /**
+     * Clear the main-screen reply bubble (0.16.2): voice
+     * input starting and side-chat switches must not leave
+     * the previous reply on screen. History is untouched;
+     * only the bubble (and its bind-time copy) resets to
+     * the placeholder. No-op notification-wise when already
+     * empty, so repeated presses stay quiet.
+     */
+    private fun clearReplyBubble(reason: String) {
+        if (lastReplyText.isEmpty()) return
+        lastReplyText = ""
+        log("ui: reply bubble cleared ($reason)")
+        uiListener?.onReplyCleared()
+    }
+
     /** Reply presentation: bounded screen text + Android TTS. */
     private fun presentReply(text: String, userText: String? = null) {
         // Side-chat list import (0.14.4): the reply to our
@@ -2700,9 +2784,14 @@ class GadgetRuntime(private val appContext: Context) {
         if (sideChatListPendingUntilMs > 0L &&
             System.currentTimeMillis() <= sideChatListPendingUntilMs
         ) {
-            sideChatListPendingUntilMs = 0L
             val entries = SideChatList.parseReply(text)
             if (entries.isNotEmpty()) {
+                // Close the window only on a successful
+                // import (0.16.1 review #6): an unrelated
+                // out-of-turn reply arriving first must not
+                // consume it and let the real JSON list be
+                // shown/spoken raw.
+                sideChatListPendingUntilMs = 0L
                 uiPrefs().edit()
                     .putString(
                         "side_chat_list_json",
@@ -2721,8 +2810,9 @@ class GadgetRuntime(private val appContext: Context) {
                 return
             }
             log(
-                "chat: side chat list reply unparseable " +
-                    "(len=${text.length}); presenting normally"
+                "chat: reply inside list window unparseable " +
+                    "(len=${text.length}); window kept, " +
+                    "presenting normally"
             )
         }
         // Embed tokens ([[hatch_widget:...]]) are chat-UI
