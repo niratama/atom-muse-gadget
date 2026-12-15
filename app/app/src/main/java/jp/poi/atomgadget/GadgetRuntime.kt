@@ -233,7 +233,7 @@ class GadgetRuntime(private val appContext: Context) {
         private const val CHUNK_MAGIC = 0xFE
         private const val CHUNK_HEADER_BYTES = 3
         private const val MAX_NOTIFY_CHUNK = 160
-        const val VERSION = "0.18.6"
+        const val VERSION = "0.18.11"
         const val SIDE_CHAT_LIST_WAIT_MS = 180_000L
         // Linux network.py CURRENT_CONNECTION_LABEL: the dummy
         // wifi_scan entry offered when already online.
@@ -374,7 +374,7 @@ class GadgetRuntime(private val appContext: Context) {
         private set
     @Volatile var confirmEnabled: Boolean = false
         private set
-    @Volatile var wifiStateText: String = "Wi-Fiセッション: 未開始"
+    @Volatile var wifiStateText: String = "未開始"
         private set
     @Volatile var lastReplyText: String = ""
         private set
@@ -1220,9 +1220,10 @@ class GadgetRuntime(private val appContext: Context) {
 
     private fun refreshTokenState() {
         val token = pairingPrefs().getString("sdk_token", null)
+        // Summary only (length, never the value), in the
+        // same shape as the other settings rows (0.18.11).
         tokenStateText =
-            if (token.isNullOrEmpty()) "SDK token: not set"
-            else "SDK token: set (len=${token.length})"
+            ConnectionSettings.tokenSummary(token?.length)
         uiListener?.onTokenState(tokenStateText)
     }
 
@@ -2187,9 +2188,9 @@ class GadgetRuntime(private val appContext: Context) {
             avatarWifiConnecting = !up && wifiSession.isRunning()
             refreshAvatar()
             wifiStateText = if (up) {
-                "Wi-Fiセッション: 接続中（PTTはボイスメモ）"
+                "接続中（PTTはボイスメモ）"
             } else {
-                "Wi-Fiセッション: 切断中（PTTはBLE）"
+                "切断中（PTTはBLE）"
             }
             uiListener?.onWifiState(wifiStateText)
             if (up) refreshChatHistory("session up")
@@ -2214,15 +2215,24 @@ class GadgetRuntime(private val appContext: Context) {
         log = { msg -> log(msg) }
     )
 
-    /** Manual/UI trigger for the Wi-Fi Noise session. */
-    fun startWifiSession(reason: String) {
+    /** True while the Wi-Fi Noise session is up (settings). */
+    fun wifiSessionUp(): Boolean = wifiSession.isUp()
+
+    /**
+     * Manual/UI trigger for the Wi-Fi Noise session.
+     * Returns false when skipped (not on a Wi-Fi network)
+     * so the settings screen can say so instead of
+     * silently doing nothing (0.18.11).
+     */
+    fun startWifiSession(reason: String): Boolean {
         if (!isOnWifiNetwork()) {
             log("wifi-session: not on a Wi-Fi network; start skipped ($reason)")
-            return
+            return false
         }
         wifiSession.start(reason)
         avatarWifiConnecting = !wifiSession.isUp() && wifiSession.isRunning()
         refreshAvatar()
+        return true
     }
 
     // ------------------------------------------------- recording meter (0.11.1)
@@ -2676,6 +2686,25 @@ class GadgetRuntime(private val appContext: Context) {
         )
     )
 
+    /**
+     * Send an NFC tag canned text (0.18.8, record 67) as a
+     * text turn in the current chat via the send queue
+     * (queued behind an in-flight turn). The text carries
+     * the owner-chosen tag name + time only, never the UID.
+     */
+    fun sendNfcTagText(text: String): SubmitResult = submitSend(
+        SendQueue.Item(
+            SendQueue.Kind.TEXT, text = text,
+            sessionId = sideChatId()
+        )
+    )
+
+    /** Local-only announcement (NFC LOCAL tag); respects TTS on/off. */
+    fun speakLocalAnnouncement(text: String) = speakReply(text)
+
+    /** True while a voice memo capture is running (NFC discard gate). */
+    fun isRecordingActive(): Boolean = avatarRecording
+
     /** Send one camera video (0.15.2); mirrors [sendPhoto]. */
     fun sendVideo(mp4: ByteArray): SubmitResult = submitSend(
         SendQueue.Item(
@@ -2851,39 +2880,42 @@ class GadgetRuntime(private val appContext: Context) {
         SystemTtsPrefs.voiceLabel(ttsVoiceName())
 
     /**
-     * Cycle to the next Japanese voice (default first).
-     * Returns false when the engine has not reported its
-     * voices yet; creating it is kicked off so a second tap
-     * (or the init log) has the list.
+     * Japanese voice names for the settings selection list
+     * (0.18.10), or null when the engine has not reported
+     * them yet; creating it is kicked off so reopening (or
+     * the init log) has the list.
      */
-    fun cycleTtsVoice(): Boolean {
+    fun ttsVoiceOptions(): List<String>? {
         val voices = jaVoiceNames
         if (voices.isEmpty()) {
-            log("memo: TTS voice cycle: voices not known yet, " +
+            log("memo: TTS voice list: voices not known yet, " +
                 "initializing system engine")
             synchronized(ttsLock) { ensureSystemTtsLocked() }
-            return false
+            return null
         }
-        val next = SystemTtsPrefs.nextVoice(ttsVoiceName(), voices)
-        uiPrefs().edit().putString("tts_voice_name", next ?: "").apply()
-        log("memo: TTS voice=${next ?: "(default)"} " +
+        return voices
+    }
+
+    /** Select a system voice (null = engine default). */
+    fun setTtsVoice(name: String?) {
+        uiPrefs().edit().putString("tts_voice_name", name ?: "").apply()
+        log("memo: TTS voice=${name ?: "(default)"} " +
             "engine=${systemTtsEngineName ?: "?"} " +
-            "jaVoices=${voices.size}")
-        previewSystemTts()
-        return true
-    }
-
-    fun cycleTtsPitch() {
-        val next = SystemTtsPrefs.nextPitch(ttsPitch())
-        uiPrefs().edit().putFloat("tts_pitch", next).apply()
-        log("memo: TTS pitch=${SystemTtsPrefs.labelFor(next)}")
+            "jaVoices=${jaVoiceNames.size}")
         previewSystemTts()
     }
 
-    fun cycleTtsRate() {
-        val next = SystemTtsPrefs.nextRate(ttsRate())
-        uiPrefs().edit().putFloat("tts_rate", next).apply()
-        log("memo: TTS rate=${SystemTtsPrefs.labelFor(next)}")
+    fun setTtsPitch(value: Float) {
+        val pitch = SystemTtsPrefs.normalizePitch(value)
+        uiPrefs().edit().putFloat("tts_pitch", pitch).apply()
+        log("memo: TTS pitch=${SystemTtsPrefs.labelFor(pitch)}")
+        previewSystemTts()
+    }
+
+    fun setTtsRate(value: Float) {
+        val rate = SystemTtsPrefs.normalizeRate(value)
+        uiPrefs().edit().putFloat("tts_rate", rate).apply()
+        log("memo: TTS rate=${SystemTtsPrefs.labelFor(rate)}")
         previewSystemTts()
     }
 
@@ -3323,7 +3355,7 @@ class GadgetRuntime(private val appContext: Context) {
         avatarWifiUp = false
         avatarWifiConnecting = false
         refreshAvatar()
-        wifiStateText = "Wi-Fiセッション: 未開始"
+        wifiStateText = "未開始"
         uiListener?.onWifiState(wifiStateText)
         refreshPttState()
     }

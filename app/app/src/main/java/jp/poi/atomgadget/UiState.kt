@@ -443,6 +443,304 @@ object SideChatList {
             ?: SideChatId.label(id)
 }
 
+/**
+ * Full-screen list overlays (0.18.9): the side-chat picker
+ * and NFC tag list used to be AlertDialog item lists, which
+ * are cramped on the 240dp-wide Atom screen (small rows, a
+ * short scrolling window, names truncated). Both are now
+ * full-screen overlay screens like history/log, sharing
+ * these row metrics: tall touch targets, a large title and
+ * a muted subtitle line. Pure constants so the sizes are
+ * pinned by test-ui.
+ */
+object FullScreenList {
+    /** Minimum row height: comfortably tappable, 2 text lines. */
+    const val ROW_MIN_HEIGHT_DP = 64
+    const val TITLE_SP = 17f
+    const val SUBTITLE_SP = 13f
+    /** Selected-row check mark column width. */
+    const val CHECK_WIDTH_DP = 36
+}
+
+/** One row of the full-screen side-chat picker (0.18.9). */
+data class ChatPickerRow(
+    val kind: Kind,
+    val title: String,
+    val subtitle: String,
+    /** True for the chat the gadget currently talks to. */
+    val selected: Boolean,
+    /** Target chat id for MAIN/CHAT rows ("" = main). */
+    val chatId: String = ""
+) {
+    enum class Kind { MAIN, CHAT, REFRESH, MANUAL }
+}
+
+/**
+ * Picker rows in display order: main chat, imported side
+ * chats, then the two actions (refresh via Muse, manual
+ * UUID entry). Exactly one of MAIN/CHAT is selected when
+ * the current id is main or in the list; a manually entered
+ * id outside the list selects none (the manual row's
+ * subtitle then shows its short id).
+ */
+object ChatPickerRows {
+    fun build(
+        entries: List<SideChatEntry>, currentId: String
+    ): List<ChatPickerRow> {
+        val rows = ArrayList<ChatPickerRow>()
+        rows.add(
+            ChatPickerRow(
+                ChatPickerRow.Kind.MAIN, "メイン",
+                if (currentId.isEmpty()) "現在地" else "メインの会話",
+                selected = currentId.isEmpty(), chatId = ""
+            )
+        )
+        for (e in entries) {
+            val selected = e.id == currentId
+            rows.add(
+                ChatPickerRow(
+                    ChatPickerRow.Kind.CHAT, e.name,
+                    if (selected) "現在地" else SideChatId.label(e.id),
+                    selected = selected, chatId = e.id
+                )
+            )
+        }
+        rows.add(
+            ChatPickerRow(
+                ChatPickerRow.Kind.REFRESH, "一覧を更新",
+                "Museに依頼して更新", selected = false
+            )
+        )
+        val manualKnown = currentId.isEmpty() ||
+            entries.any { it.id == currentId }
+        rows.add(
+            ChatPickerRow(
+                ChatPickerRow.Kind.MANUAL, "UUIDを手入力…",
+                if (manualKnown) "session_idを貼り付け"
+                else "現在地: ${SideChatId.label(currentId)}",
+                selected = false
+            )
+        )
+        return rows
+    }
+}
+
+/**
+ * Settings selection lists (0.18.10): the settings rows
+ * that used to cycle to the next value on every tap
+ * (reply font size, TTS on/off, speak-all, engine, system
+ * voice, pitch, rate) now open a full-screen list like
+ * the chat picker / NFC list (0.18.9), one row per choice
+ * with a check on the current value, so the choices are
+ * visible instead of discovered by tapping through.
+ * Voice / pitch / rate stay open after a tap so several
+ * can be auditioned in a row (each tap previews a sample);
+ * the rest apply and return to settings.
+ */
+enum class SettingChoiceKind(
+    val titleJa: String,
+    /** Stay open after applying (auditioning). */
+    val stayOpen: Boolean
+) {
+    // Connection actions (0.18.11): service start/stop and
+    // Wi-Fi session start used to be bare buttons / an
+    // immediate-action row in settings; they now open the
+    // same full-screen list as every other setting.
+    SERVICE("サービス", false),
+    WIFI_SESSION("Wi-Fiセッション", false),
+    REPLY_FONT_SIZE("返信文字サイズ", false),
+    TTS_ENABLED("読み上げ（TTS）", false),
+    SPEAK_ALL("全返信を読み上げ", false),
+    TTS_ENGINE("読み上げエンジン", false),
+    TTS_VOICE("システム声", true),
+    TTS_PITCH("声の高さ", true),
+    TTS_RATE("読み上げ速度", true)
+}
+
+/** One row of a settings selection list (0.18.10). */
+data class SettingChoiceRow(
+    val title: String,
+    val subtitle: String,
+    /** True for the currently effective value. */
+    val selected: Boolean,
+    /** Encoded choice (pref value / name / step / on-off). */
+    val value: String
+)
+
+/**
+ * Row builders for [SettingChoiceKind]. Exactly one row is
+ * selected, except voice with no known voices (empty list:
+ * the caller shows guidance + retry instead).
+ */
+object SettingChoiceRows {
+    /**
+     * Gadget service start/stop (0.18.11): the checked row
+     * is the current state, like ON/OFF. Tapping the checked
+     * row is a no-op in the caller (no double bind / stop).
+     */
+    fun service(running: Boolean): List<SettingChoiceRow> = listOf(
+        SettingChoiceRow(
+            "開始", "ガジェットサービスを常駐させる",
+            running, "start"
+        ),
+        SettingChoiceRow(
+            "停止", "常駐をやめる（接続も切れる）",
+            !running, "stop"
+        )
+    )
+
+    /**
+     * Wi-Fi session (0.18.11): there is no manual stop (the
+     * supervisor owns reconnect; forget/unpair stops it),
+     * so this is a single honest action row instead of a
+     * fake on/off. Checked while connected; tapping then
+     * asks the supervisor to reconnect.
+     */
+    fun wifiSession(up: Boolean): List<SettingChoiceRow> = listOf(
+        SettingChoiceRow(
+            if (up) "再接続する" else "接続する",
+            if (up) "現在接続中です（PTTはボイスメモ）"
+            else "Wi-Fiセッションを開始します",
+            up, "start"
+        )
+    )
+
+    fun fontSize(current: ReplyFontSize): List<SettingChoiceRow> =
+        ReplyFontSize.values().map { size ->
+            SettingChoiceRow(
+                title = size.labelJa,
+                subtitle = "${size.textSp.toInt()}sp" +
+                    if (size == ReplyFontSize.SMALL) "（既定）" else "",
+                selected = size == current,
+                value = size.prefValue
+            )
+        }
+
+    fun onOff(
+        current: Boolean,
+        onSubtitle: String,
+        offSubtitle: String
+    ): List<SettingChoiceRow> = listOf(
+        SettingChoiceRow("ON", onSubtitle, current, "on"),
+        SettingChoiceRow("OFF", offSubtitle, !current, "off")
+    )
+
+    fun engine(current: String?): List<SettingChoiceRow> {
+        val cur = SanottsPrefs.normalizeEngine(current)
+        return listOf(
+            SettingChoiceRow(
+                SanottsPrefs.labelFor(SanottsPrefs.ENGINE_SYSTEM),
+                "端末の読み上げ（Google TTSなど）",
+                cur == SanottsPrefs.ENGINE_SYSTEM,
+                SanottsPrefs.ENGINE_SYSTEM
+            ),
+            SettingChoiceRow(
+                SanottsPrefs.labelFor(SanottsPrefs.ENGINE_SANOTTS),
+                "端末内合成（つくよみちゃん）",
+                cur == SanottsPrefs.ENGINE_SANOTTS,
+                SanottsPrefs.ENGINE_SANOTTS
+            )
+        )
+    }
+
+    /**
+     * Default voice first, then the engine's Japanese
+     * voices in stable order. A stored name the engine no
+     * longer offers resolves to (and checks) the default.
+     * Empty [jaVoiceNames] = not known yet, no rows.
+     */
+    fun voice(
+        currentName: String?,
+        jaVoiceNames: List<String>
+    ): List<SettingChoiceRow> {
+        if (jaVoiceNames.isEmpty()) return emptyList()
+        val resolved = SystemTtsPrefs.resolveVoice(
+            currentName, jaVoiceNames
+        )
+        val storedMissing = !currentName.isNullOrEmpty() &&
+            resolved == null
+        return SystemTtsPrefs.voiceOptions(jaVoiceNames).map { name ->
+            SettingChoiceRow(
+                title = SystemTtsPrefs.voiceLabel(name),
+                subtitle = when {
+                    name != null -> name
+                    storedMissing ->
+                        "エンジン既定（保存済みの声が一覧にありません）"
+                    else -> "エンジン既定"
+                },
+                selected = name == resolved,
+                value = name ?: ""
+            )
+        }
+    }
+
+    fun pitch(current: Float): List<SettingChoiceRow> {
+        val cur = SystemTtsPrefs.normalizePitch(current)
+        return SystemTtsPrefs.PITCH_STEPS.map { step ->
+            SettingChoiceRow(
+                SystemTtsPrefs.labelFor(step),
+                when {
+                    step < 1.0f -> "低め"
+                    step > 1.0f -> "高め"
+                    else -> "標準"
+                },
+                step == cur, step.toString()
+            )
+        }
+    }
+
+    fun rate(current: Float): List<SettingChoiceRow> {
+        val cur = SystemTtsPrefs.normalizeRate(current)
+        return SystemTtsPrefs.RATE_STEPS.map { step ->
+            SettingChoiceRow(
+                SystemTtsPrefs.labelFor(step),
+                when {
+                    step < 1.0f -> "ゆっくり"
+                    step > 1.0f -> "速い"
+                    else -> "標準"
+                },
+                step == cur, step.toString()
+            )
+        }
+    }
+}
+
+/**
+ * Connection-section summaries (0.18.11): SDK token,
+ * service and Wi-Fi session rows in settings now read
+ * like every other row — title + short Japanese summary +
+ * chevron, detail on tap. The token summary carries the
+ * length only, never the value (same rule as the logs).
+ */
+object ConnectionSettings {
+    /** Settings summary for the stored SDK token. */
+    fun tokenSummary(storedLength: Int?): String =
+        if (storedLength == null || storedLength <= 0) "未設定"
+        else "設定済み（長さ $storedLength）"
+
+    /** Settings summary for the gadget service. */
+    fun serviceSummary(running: Boolean): String =
+        if (running) "開始中" else "停止中"
+
+    /**
+     * Guidance on the token entry screen: current state
+     * (length only) and where the value goes. Saving works
+     * with the service stopped too (written to the same
+     * store the runtime reads at start).
+     */
+    fun tokenInputNote(
+        storedLength: Int?, serviceRunning: Boolean
+    ): String =
+        "現在: ${tokenSummary(storedLength)}\n\n" +
+            "gadgets.muse.ai で発行した SDK トークン" +
+            "（mgst_...）を貼り付けて保存してください。" +
+            "入力欄は伏せ字表示で、値は画面・ログに" +
+            "出しません。" +
+            if (serviceRunning) ""
+            else "\n\nサービス停止中でも保存できます" +
+                "（次回開始時に使われます）。"
+}
+
 /** Pager pages (0.18.0): [menu | main | settings]. */
 enum class UiPage { MENU, MAIN, SETTINGS }
 

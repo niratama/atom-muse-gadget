@@ -91,6 +91,7 @@ CLANG="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-cl
   "$APP_DIR/app/src/main/java/jp/poi/atomgadget/SanottsPrefs.kt" \
   "$APP_DIR/app/src/main/java/jp/poi/atomgadget/SystemTtsPrefs.kt" \
   "$APP_DIR/app/src/main/java/jp/poi/atomgadget/SanottsTts.kt" \
+  "$APP_DIR/app/src/main/java/jp/poi/atomgadget/NfcTag.kt" \
   "$APP_DIR"/third_party/lc3-kotlin/src/com/musegadgets/lc3/*.kt
 
 # 2) aapt2 compile resources (0.10.4: accessibility config +
@@ -106,7 +107,7 @@ CLANG="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-cl
   --manifest "$APP_DIR/app/src/main/AndroidManifest.xml" \
   -A "$BUILD/assets" \
   --min-sdk-version 28 --target-sdk-version 28 \
-  --version-code 80 --version-name 0.18.6 \
+  --version-code 85 --version-name 0.18.11 \
   "$BUILD/res.zip"
 
 # 3) dex

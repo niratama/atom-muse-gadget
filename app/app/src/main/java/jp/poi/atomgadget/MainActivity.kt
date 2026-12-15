@@ -23,8 +23,15 @@ import android.graphics.Matrix
 import android.graphics.SurfaceTexture
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioTrack
 import android.media.MediaPlayer
 import android.net.Uri
+import android.nfc.NdefRecord
+import android.nfc.NfcAdapter
+import android.nfc.Tag
+import android.nfc.tech.Ndef
 import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
@@ -40,12 +47,15 @@ import android.view.TextureView
 import android.view.View
 import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
+import android.view.inputmethod.InputMethodManager
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
+import android.widget.RadioButton
+import android.widget.RadioGroup
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
@@ -83,14 +93,65 @@ import java.util.Locale
  * CameraCapture.kt). A shot is downscaled/compressed and
  * sent as an image chat turn; the reply lands on the main
  * screen with the usual display + TTS.
+ *
+ * 0.18.7: NFC read spike (record 66); 0.18.8 full NFC
+ * tags (record 67). While resumed, reader mode reads a
+ * tag UID; unregistered tags open a naming dialog
+ * (UID -> name + action in ui prefs, device-local only),
+ * registered tags either speak locally or send a canned
+ * text (name + time, never the UID) via the send queue.
+ * Same tag re-fires at most every 10 s; taps during
+ * recording / camera are discarded.
+ *
+ * 0.18.9: side-chat picker and NFC tag list are
+ * full-screen overlay lists (large rows, scroll) instead
+ * of AlertDialog item lists, which were cramped on this
+ * screen. Back returns to the opening page (menu or
+ * settings for the picker, settings for NFC).
+ *
+ * 0.18.10: settings rows that cycled on tap (font size,
+ * TTS on/off, speak-all, engine, voice, pitch, rate) open
+ * the same full-screen list with a check on the current
+ * value. Voice/pitch/rate stay open to audition several.
+ *
+ * 0.18.11: the connection section aligns with the rest —
+ * SDK token is a normal row opening a full-screen entry
+ * form (was an inline field + button in the list),
+ * service start/stop and Wi-Fi session start open the
+ * same selection list (was two bare buttons / an
+ * immediate-action row). Summaries are short Japanese
+ * like the other rows; the token value is never shown.
  */
 class MainActivity : Activity() {
 
-    private enum class Screen { MENU, MAIN, HISTORY, SETTINGS, LOG, CAMERA }
+    private enum class Screen {
+        MENU, MAIN, HISTORY, SETTINGS, LOG, CAMERA,
+        CHAT_PICKER, NFC_LIST, SETTING_CHOICE, TOKEN_INPUT
+    }
 
     private var screen = Screen.MAIN
+    /** Page a full-screen list overlay returns to (0.18.9):
+     *  the picker opens from menu or settings, NFC from
+     *  settings. Header back and system back both use it. */
+    private var listReturnScreen = Screen.MAIN
     private lateinit var menuView: View
     private lateinit var mainView: View
+    private lateinit var chatPickerView: View
+    private lateinit var chatPickerList: LinearLayout
+    private lateinit var chatPickerScroll: ScrollView
+    private lateinit var nfcListView: View
+    private lateinit var nfcList: LinearLayout
+    private lateinit var nfcListScroll: ScrollView
+    private lateinit var settingChoiceView: View
+    private lateinit var settingChoiceTitle: TextView
+    private lateinit var settingChoiceList: LinearLayout
+    private lateinit var settingChoiceScroll: ScrollView
+    private lateinit var tokenInputView: View
+    private lateinit var tokenInputList: LinearLayout
+    private lateinit var tokenNoteView: TextView
+    /** Which setting the selection list edits (0.18.10). */
+    private var settingChoiceKind =
+        SettingChoiceKind.REPLY_FONT_SIZE
     private lateinit var pageMarkerView: LinearLayout
     private lateinit var pageMarkerSegments: Array<View>
     private lateinit var pageMarkerBadge: View
@@ -162,6 +223,8 @@ class MainActivity : Activity() {
     private lateinit var ttsVoiceView: TextView
     private lateinit var ttsPitchView: TextView
     private lateinit var ttsRateView: TextView
+    private lateinit var nfcStateView: TextView
+    private lateinit var serviceStateView: TextView
     private lateinit var tokenInput: EditText
 
     private val avatarBitmaps = mutableMapOf<String, Bitmap?>()
@@ -212,6 +275,14 @@ class MainActivity : Activity() {
     /** True while motionTick.run is on the stack. */
     private var inMotionTick = false
 
+    // NFC tags (0.18.7 spike, 0.18.8 registry): adapter
+    // may be null without NFC (uses-feature required=false).
+    private var nfcAdapter: NfcAdapter? = null
+    private var nfcAdapterChecked = false
+    private var nfcOffToastShown = false
+    private val nfcDebounce = NfcTag.Debounce()
+    private var nfcDialog: AlertDialog? = null
+
     private var flickDownX = 0f
     private var flickDownY = 0f
     private var flickConsumed = false
@@ -230,6 +301,8 @@ class MainActivity : Activity() {
             statusView.text = rt.statusText
             logView.text = rt.logText()
             tokenStateView.text = rt.tokenStateText
+            refreshServiceSummary()
+            refreshTokenNote()
             micStateView.text = rt.micStateText
             wifiStateView.text = rt.wifiStateText
             pttStateView.text = rt.pttStateText
@@ -251,20 +324,33 @@ class MainActivity : Activity() {
             runtime?.uiListener = null
             runtime = null
             bound = false
+            refreshServiceSummary()
         }
     }
 
     private val uiListener = object : GadgetRuntime.UiListener {
         override fun onLog(text: String) = runOnUiThread { logView.text = text }
         override fun onStatus(text: String) = runOnUiThread { statusView.text = text }
-        override fun onTokenState(text: String) = runOnUiThread { tokenStateView.text = text }
+        override fun onTokenState(text: String) = runOnUiThread {
+            tokenStateView.text = text
+            refreshTokenNote()
+        }
         override fun onMicState(text: String) = runOnUiThread { micStateView.text = text }
         override fun onConfirmEnabled(enabled: Boolean) =
             runOnUiThread { setConfirmEnabled(enabled) }
         override fun onBluetoothOff() = runOnUiThread {
             startActivityForResult(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE), REQ_ENABLE_BT)
         }
-        override fun onWifiState(text: String) = runOnUiThread { wifiStateView.text = text }
+        override fun onWifiState(text: String) = runOnUiThread {
+            wifiStateView.text = text
+            // Keep an open Wi-Fi choice list honest (row
+            // flips 接続する -> 再接続する on connect).
+            if (screen == Screen.SETTING_CHOICE &&
+                settingChoiceKind == SettingChoiceKind.WIFI_SESSION
+            ) {
+                rebuildSettingChoice(scrollToSelected = false)
+            }
+        }
         override fun onReply(text: String) = runOnUiThread {
             replyView.text = text
             // 0.18.0: reply while on menu/settings stays put
@@ -301,6 +387,9 @@ class MainActivity : Activity() {
         }
         override fun onSideChatListUpdated() = runOnUiThread {
             refreshSideChatSummary()
+            // A refresh requested from the picker lands while
+            // it may still be open; rebuild in place (0.18.9).
+            if (screen == Screen.CHAT_PICKER) rebuildChatPicker()
         }
         override fun onSendQueueChanged(count: Int) = runOnUiThread {
             sendQueueCount = count
@@ -320,7 +409,11 @@ class MainActivity : Activity() {
                 }
             }
             if (active && !voiceRecording &&
-                (screen == Screen.MENU || screen == Screen.SETTINGS)
+                (screen == Screen.MENU || screen == Screen.SETTINGS ||
+                    screen == Screen.CHAT_PICKER ||
+                    screen == Screen.NFC_LIST ||
+                    screen == Screen.SETTING_CHOICE ||
+                    screen == Screen.TOKEN_INPUT)
             ) {
                 // Recording start returns to main (0.18.0).
                 showScreen(Screen.MAIN)
@@ -414,11 +507,14 @@ class MainActivity : Activity() {
         refreshCameraState()
         refreshLocationState()
         refreshTtsUi()
+        refreshNfcSummary()
         if (screen == Screen.CAMERA) startCameraIfReady()
+        enableNfcReader()
     }
 
     override fun onPause() {
         resumed = false
+        disableNfcReader()
         // Pause avatar animation: screen off / covered costs
         // no ticker wakeups. Restore system brightness.
         stopAvatarMotion()
@@ -447,6 +543,769 @@ class MainActivity : Activity() {
         super.onDestroy()
     }
 
+    // ---- NFC tags (0.18.7 spike, 0.18.8 registry, record 67) ----
+    // Reader mode only while resumed (foreground), so a tag
+    // left against the phone cannot fire in a pocket / with
+    // the screen off. Platform sound suppressed; we beep
+    // ourselves (BeepTone START, same as headset toggle).
+    // Registry (UID -> name/action) lives in ui prefs on
+    // this device only; logs never carry UID or tag name.
+
+    private fun enableNfcReader() {
+        if (!nfcAdapterChecked) {
+            nfcAdapterChecked = true
+            nfcAdapter = try {
+                NfcAdapter.getDefaultAdapter(this)
+            } catch (e: Exception) {
+                Log.w("AtomGadget", "nfc: adapter lookup failed: ${e.message}")
+                null
+            }
+            Log.i(
+                "AtomGadget",
+                "nfc: adapter present=${nfcAdapter != null} " +
+                    "enabled=${nfcAdapter?.isEnabled}"
+            )
+        }
+        val adapter = nfcAdapter ?: return
+        if (!adapter.isEnabled) {
+            if (!nfcOffToastShown) {
+                nfcOffToastShown = true
+                Toast.makeText(
+                    this, "NFCがOFFです（設定でONに）", Toast.LENGTH_LONG
+                ).show()
+            }
+            return
+        }
+        try {
+            adapter.enableReaderMode(
+                this,
+                { tag -> onNfcTag(tag) },
+                NfcAdapter.FLAG_READER_NFC_A or
+                    NfcAdapter.FLAG_READER_NFC_B or
+                    NfcAdapter.FLAG_READER_NFC_F or
+                    NfcAdapter.FLAG_READER_NFC_V or
+                    NfcAdapter.FLAG_READER_NO_PLATFORM_SOUNDS,
+                null
+            )
+        } catch (e: Exception) {
+            Log.w("AtomGadget", "nfc: enableReaderMode failed: ${e.message}")
+        }
+    }
+
+    private fun disableNfcReader() {
+        try {
+            nfcAdapter?.disableReaderMode(this)
+        } catch (e: Exception) {
+            Log.w("AtomGadget", "nfc: disableReaderMode failed: ${e.message}")
+        }
+        nfcDialog?.dismiss()
+        nfcDialog = null
+    }
+
+    // ---- NFC registry (ui prefs, device-local only) ----
+
+    private fun nfcEntries(): List<NfcTag.Entry> =
+        NfcTag.parse(uiPrefs().getString("nfc_tags", null))
+
+    private fun saveNfcEntries(entries: List<NfcTag.Entry>) {
+        uiPrefs().edit()
+            .putString("nfc_tags", NfcTag.serialize(entries))
+            .apply()
+        refreshNfcSummary()
+        // Edit/delete from the full-screen list (or a fresh
+        // registration while it is open) reflects at once.
+        if (::nfcList.isInitialized && screen == Screen.NFC_LIST) {
+            rebuildNfcList()
+        }
+    }
+
+    private fun refreshNfcSummary() {
+        if (!::nfcStateView.isInitialized) return
+        val n = nfcEntries().size
+        nfcStateView.text = if (n == 0) {
+            "未登録（タグをかざすと登録できます）"
+        } else {
+            "${n}件登録（タップで一覧・編集）"
+        }
+    }
+
+    /** Reader callback: binder thread, not the UI thread. */
+    private fun onNfcTag(tag: Tag) {
+        val uid = tag.id ?: ByteArray(0)
+        if (uid.isEmpty()) {
+            Log.i("AtomGadget", "nfc: read with empty uid; discarded")
+            return
+        }
+        val entry = NfcTag.find(nfcEntries(), uid)
+        val window = if (entry != null) {
+            NfcTag.REGISTERED_DEBOUNCE_MS
+        } else {
+            NfcTag.UNREGISTERED_DEBOUNCE_MS
+        }
+        if (!nfcDebounce.accept(uid, SystemClock.uptimeMillis(), window)) {
+            return // held tag / anti-repeat window
+        }
+        val count = nfcDebounce.count
+        val sameAsPrev = nfcDebounce.sameAsPrev
+        val info = readNfcTag(tag, uid)
+        Log.i("AtomGadget", NfcTag.logLine(info, count, sameAsPrev))
+        runOnUiThread {
+            if (!resumed) return@runOnUiThread
+            noteInteraction()
+            hideScreensaver()
+            // Plan: taps during recording / camera are
+            // discarded, not queued (simple conflict rule).
+            if (screen == Screen.CAMERA || voiceRecording ||
+                runtime?.isRecordingActive() == true
+            ) {
+                Log.i("AtomGadget", "nfc: discarded (recording/camera)")
+                Toast.makeText(
+                    this, "録音・カメラ中はNFCタグを無視しました",
+                    Toast.LENGTH_SHORT
+                ).show()
+                return@runOnUiThread
+            }
+            beepNfc()
+            if (entry == null) {
+                showNfcEditDialog(
+                    uidKey = NfcTag.uidKey(uid), existing = null,
+                    info = info, count = count, sameAsPrev = sameAsPrev
+                )
+            } else {
+                fireNfcTag(entry)
+            }
+        }
+    }
+
+    /** Registered tag tapped: local speech or canned send. */
+    private fun fireNfcTag(entry: NfcTag.Entry) {
+        when (entry.action) {
+            NfcTag.Action.LOCAL -> {
+                val rt = runtime
+                if (rt != null) {
+                    rt.speakLocalAnnouncement(
+                        NfcTag.localSpeech(entry.name)
+                    )
+                    Log.i(
+                        "AtomGadget",
+                        NfcTag.actionLogLine(entry, "spoken")
+                    )
+                } else {
+                    Log.i(
+                        "AtomGadget",
+                        NfcTag.actionLogLine(entry, "no-runtime")
+                    )
+                }
+                Toast.makeText(
+                    this, "NFCタグ『${entry.name}』", Toast.LENGTH_SHORT
+                ).show()
+            }
+            NfcTag.Action.SEND -> {
+                val time = SimpleDateFormat("HH:mm", Locale.JAPAN)
+                    .format(Date())
+                val text = NfcTag.cannedText(entry.name, time)
+                val result = runtime?.sendNfcTagText(text)
+                Log.i(
+                    "AtomGadget",
+                    NfcTag.actionLogLine(
+                        entry,
+                        result?.name?.lowercase(Locale.US) ?: "no-runtime"
+                    )
+                )
+                val msg = when (result) {
+                    SubmitResult.SENT ->
+                        "NFCタグ『${entry.name}』を送信しました"
+                    SubmitResult.QUEUED ->
+                        "NFCタグ『${entry.name}』を送信待ちに追加しました"
+                    SubmitResult.REFUSED ->
+                        "NFCタグ『${entry.name}』を送信できませんでした" +
+                            "（接続を確認）"
+                    null -> "サービス未開始のため送信できませんでした"
+                }
+                Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    /**
+     * Settings > NFCタグ (0.18.9): full-screen list, large
+     * rows; tap a tag to rename / change action / delete
+     * (edit dialog). Empty state explains registration
+     * in place instead of a popup.
+     */
+    private fun showNfcTagList() {
+        listReturnScreen = Screen.SETTINGS
+        showScreen(Screen.NFC_LIST)
+    }
+
+    private fun rebuildNfcList() {
+        if (!::nfcList.isInitialized) return
+        nfcList.removeAllViews()
+        val entries = nfcEntries()
+        if (entries.isEmpty()) {
+            nfcList.addView(listEmptyText(
+                "まだ登録がありません。\n\n" +
+                    "アプリ表示中にタグをかざすと、名前と動作" +
+                    "（ローカル読み上げ／Museへ送信）を" +
+                    "登録できます。UIDは端末内だけに保存され、" +
+                    "送信文には名前と時刻だけが入ります。"
+            ))
+            return
+        }
+        for (e in entries) {
+            nfcList.addView(listRow(
+                title = e.name,
+                subtitle = NfcTag.listSubtitle(e),
+                selected = false
+            ) {
+                showNfcEditDialog(e.uidKey, e, null, 0, null)
+            })
+        }
+    }
+
+    /**
+     * Settings selection list (0.18.10): rows that used to
+     * cycle on tap open this full-screen list instead, with
+     * a check on the current value. Voice/pitch/rate stay
+     * open after a tap (sample preview each time, so several
+     * can be auditioned); the rest apply and return.
+     */
+    private fun showSettingChoice(kind: SettingChoiceKind) {
+        settingChoiceKind = kind
+        listReturnScreen = Screen.SETTINGS
+        showScreen(Screen.SETTING_CHOICE)
+    }
+
+    private fun rebuildSettingChoice(scrollToSelected: Boolean) {
+        if (!::settingChoiceList.isInitialized) return
+        val kind = settingChoiceKind
+        settingChoiceTitle.text = kind.titleJa
+        settingChoiceList.removeAllViews()
+        // System-voice tuning only takes effect on the
+        // system engine; say so while sanoTTS is selected.
+        if ((kind == SettingChoiceKind.TTS_VOICE ||
+                kind == SettingChoiceKind.TTS_PITCH ||
+                kind == SettingChoiceKind.TTS_RATE) &&
+            ttsEngine() != SanottsPrefs.ENGINE_SYSTEM
+        ) {
+            settingChoiceList.addView(listNoteText(
+                "現在はsanoTTSを使用中です。この設定は" +
+                    "読み上げエンジンを「システム」に戻した" +
+                    "ときに使われます。"
+            ))
+        }
+        val rows = when (kind) {
+            SettingChoiceKind.SERVICE ->
+                SettingChoiceRows.service(runtime != null)
+            SettingChoiceKind.WIFI_SESSION -> {
+                val rt = runtime
+                if (rt == null) {
+                    settingChoiceList.addView(listEmptyText(
+                        "サービスが開始されていないため、" +
+                            "Wi-Fiセッションを開始できません。\n\n" +
+                            "設定に戻ってサービスを開始して" +
+                            "から選んでください。"
+                    ))
+                    return
+                }
+                SettingChoiceRows.wifiSession(rt.wifiSessionUp())
+            }
+            SettingChoiceKind.REPLY_FONT_SIZE ->
+                SettingChoiceRows.fontSize(replyFontSize())
+            SettingChoiceKind.TTS_ENABLED ->
+                SettingChoiceRows.onOff(
+                    ttsEnabled(),
+                    "返信を読み上げる", "読み上げない"
+                )
+            SettingChoiceKind.SPEAK_ALL ->
+                SettingChoiceRows.onOff(
+                    speakAllEnabled(),
+                    "ターン外の返信も表示・読み上げ",
+                    "自分のターンへの返信だけ"
+                )
+            SettingChoiceKind.TTS_ENGINE ->
+                SettingChoiceRows.engine(ttsEngine())
+            SettingChoiceKind.TTS_VOICE -> {
+                val rt = runtime
+                val names = rt?.ttsVoiceOptions()
+                if (names == null) {
+                    settingChoiceList.addView(listEmptyText(
+                        if (rt == null) {
+                            "サービスが開始されていないため、" +
+                                "声の一覧を取得できません。\n\n" +
+                                "設定に戻ってサービスを開始して" +
+                                "から選んでください。保存済みの声: " +
+                                SystemTtsPrefs.voiceLabel(
+                                    uiPrefs().getString(
+                                        "tts_voice_name", null
+                                    )
+                                )
+                        } else {
+                            "声の一覧を取得中です。少し待って" +
+                                "「もう一度取得」を押してください。"
+                        }
+                    ))
+                    if (rt != null) {
+                        settingChoiceList.addView(listRow(
+                            title = "もう一度取得",
+                            subtitle = "取得できたら一覧を表示",
+                            selected = false
+                        ) {
+                            rebuildSettingChoice(
+                                scrollToSelected = true
+                            )
+                        })
+                    }
+                    return
+                }
+                SettingChoiceRows.voice(
+                    rt.ttsVoiceName(), names
+                )
+            }
+            SettingChoiceKind.TTS_PITCH ->
+                SettingChoiceRows.pitch(
+                    runtime?.ttsPitch()
+                        ?: SystemTtsPrefs.normalizePitch(
+                            uiPrefs().getFloat(
+                                "tts_pitch",
+                                SystemTtsPrefs.DEFAULT_PITCH
+                            )
+                        )
+                )
+            SettingChoiceKind.TTS_RATE ->
+                SettingChoiceRows.rate(
+                    runtime?.ttsRate()
+                        ?: SystemTtsPrefs.normalizeRate(
+                            uiPrefs().getFloat(
+                                "tts_rate",
+                                SystemTtsPrefs.DEFAULT_RATE
+                            )
+                        )
+                )
+        }
+        for (row in rows) {
+            settingChoiceList.addView(listRow(
+                title = row.title,
+                subtitle = row.subtitle,
+                selected = row.selected
+            ) {
+                applySettingChoice(kind, row)
+            })
+        }
+        if (scrollToSelected) {
+            val selectedIdx = rows.indexOfFirst { it.selected }
+            if (selectedIdx > 0 &&
+                ::settingChoiceScroll.isInitialized
+            ) {
+                settingChoiceScroll.post {
+                    settingChoiceScroll.scrollTo(
+                        0,
+                        selectedIdx *
+                            dp(FullScreenList.ROW_MIN_HEIGHT_DP + 1)
+                    )
+                }
+            }
+        }
+    }
+
+    private fun applySettingChoice(
+        kind: SettingChoiceKind, row: SettingChoiceRow
+    ) {
+        val rt = runtime
+        when (kind) {
+            SettingChoiceKind.SERVICE -> {
+                // Checked row = current state; tapping it is
+                // a no-op (no double bind / double stop).
+                if (row.value == "start" && rt == null) {
+                    startGadgetService()
+                } else if (row.value == "stop" && rt != null) {
+                    stopGadgetService()
+                }
+            }
+            SettingChoiceKind.WIFI_SESSION -> {
+                val started =
+                    rt?.startWifiSession("manual button") ?: false
+                Toast.makeText(
+                    this,
+                    if (started) "Wi-Fiセッションを開始しています"
+                    else "Wi-Fiに接続されていないため開始できません",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+            SettingChoiceKind.REPLY_FONT_SIZE -> {
+                uiPrefs().edit()
+                    .putString("reply_font_size", row.value)
+                    .apply()
+                applyReplyFontSize()
+            }
+            SettingChoiceKind.TTS_ENABLED ->
+                setTtsEnabled(row.value == "on")
+            SettingChoiceKind.SPEAK_ALL ->
+                setSpeakAllEnabled(row.value == "on")
+            SettingChoiceKind.TTS_ENGINE -> {
+                if (rt != null) rt.setTtsEngine(row.value)
+                else uiPrefs().edit()
+                    .putString("tts_engine", row.value).apply()
+                refreshTtsUi()
+            }
+            SettingChoiceKind.TTS_VOICE -> {
+                // Rows only exist with a runtime (see above).
+                rt?.setTtsVoice(row.value.ifEmpty { null })
+                refreshTtsUi()
+            }
+            SettingChoiceKind.TTS_PITCH -> {
+                val value = row.value.toFloatOrNull()
+                    ?: SystemTtsPrefs.DEFAULT_PITCH
+                if (rt != null) rt.setTtsPitch(value)
+                else uiPrefs().edit()
+                    .putFloat("tts_pitch", value).apply()
+                refreshTtsUi()
+            }
+            SettingChoiceKind.TTS_RATE -> {
+                val value = row.value.toFloatOrNull()
+                    ?: SystemTtsPrefs.DEFAULT_RATE
+                if (rt != null) rt.setTtsRate(value)
+                else uiPrefs().edit()
+                    .putFloat("tts_rate", value).apply()
+                refreshTtsUi()
+            }
+        }
+        if (kind.stayOpen) {
+            // Move the check in place; the sample preview
+            // (system engine) plays over this screen.
+            rebuildSettingChoice(scrollToSelected = false)
+        } else {
+            showScreen(Screen.SETTINGS)
+        }
+    }
+
+    /**
+     * SDK token entry (0.18.11): a normal settings row
+     * opens this full-screen form (same scaffold as the
+     * lists), instead of an inline field + button sitting
+     * in the settings list. The field is password-masked,
+     * cleared on open and on save; the note shows the
+     * stored length only, never the value.
+     */
+    private fun showTokenInput() {
+        listReturnScreen = Screen.SETTINGS
+        showScreen(Screen.TOKEN_INPUT)
+    }
+
+    /** Stored SDK token length (value never leaves prefs). */
+    private fun storedTokenLength(): Int? =
+        getSharedPreferences("pairing", Context.MODE_PRIVATE)
+            .getString("sdk_token", null)?.length
+
+    private fun refreshTokenNote() {
+        if (!::tokenNoteView.isInitialized) return
+        tokenNoteView.text = ConnectionSettings.tokenInputNote(
+            storedTokenLength(), runtime != null
+        )
+    }
+
+    private fun refreshServiceSummary() {
+        if (!::serviceStateView.isInitialized) return
+        serviceStateView.text =
+            ConnectionSettings.serviceSummary(runtime != null)
+    }
+
+    private fun saveSdkTokenFromInput() {
+        val value = tokenInput.text.toString().trim()
+        if (value.isEmpty()) {
+            Toast.makeText(
+                this, "トークンを入力してください",
+                Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
+        val rt = runtime
+        if (rt != null) {
+            rt.storeSdkToken(value, "manual entry")
+        } else {
+            // Service stopped: write the same store the
+            // runtime reads at start, like the other
+            // settings' prefs fallback. (Before 0.18.11
+            // this silently did nothing.)
+            getSharedPreferences("pairing", Context.MODE_PRIVATE)
+                .edit().putString("sdk_token", value).apply()
+            tokenStateView.text =
+                ConnectionSettings.tokenSummary(value.length)
+        }
+        tokenInput.text.clear()
+        hideKeyboard()
+        Toast.makeText(
+            this, "SDKトークンを保存しました",
+            Toast.LENGTH_SHORT
+        ).show()
+        showScreen(Screen.SETTINGS)
+    }
+
+    private fun hideKeyboard() {
+        try {
+            val imm = getSystemService(
+                Context.INPUT_METHOD_SERVICE
+            ) as InputMethodManager
+            imm.hideSoftInputFromWindow(
+                window.decorView.windowToken, 0
+            )
+        } catch (e: Exception) { /* ignore */ }
+    }
+
+    /**
+     * Register (existing=null, from a tap) or edit a tag:
+     * name field + action radio. Existing tags also get a
+     * delete button. Full UID is shown on screen only.
+     */
+    private fun showNfcEditDialog(
+        uidKey: String,
+        existing: NfcTag.Entry?,
+        info: NfcTag.Info?,
+        count: Int,
+        sameAsPrev: Boolean?
+    ) {
+        val pad = dp(20)
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad, dp(8), pad, 0)
+        }
+        val detail = if (info != null) {
+            NfcTag.screenText(info, count, sameAsPrev)
+        } else {
+            "UID: " + uidKey.chunked(2)
+                .joinToString(":") { it.uppercase(Locale.US) } +
+                "\n※UIDは端末内だけに保存されます。"
+        }
+        col.addView(TextView(this).apply {
+            text = detail
+            textSize = 12f
+        })
+        val input = EditText(this).apply {
+            hint = "名前（例：薬箱、玄関）"
+            setText(existing?.name ?: "")
+            setSelection(text.length)
+            inputType = android.text.InputType.TYPE_CLASS_TEXT
+        }
+        col.addView(input)
+        val sendRadio = RadioButton(this).apply {
+            text = NfcTag.Action.SEND.labelJa
+            id = View.generateViewId()
+        }
+        val localRadio = RadioButton(this).apply {
+            text = NfcTag.Action.LOCAL.labelJa
+            id = View.generateViewId()
+        }
+        val radios = RadioGroup(this).apply {
+            orientation = RadioGroup.VERTICAL
+            addView(sendRadio)
+            addView(localRadio)
+            check(
+                if (existing?.action == NfcTag.Action.LOCAL) {
+                    localRadio.id
+                } else {
+                    sendRadio.id
+                }
+            )
+        }
+        col.addView(radios)
+        val builder = AlertDialog.Builder(this)
+            .setTitle(
+                if (existing == null) "NFCタグを登録" else "NFCタグを編集"
+            )
+            .setView(col)
+            .setPositiveButton(
+                if (existing == null) "登録" else "保存", null
+            )
+            .setNegativeButton("キャンセル", null)
+        if (existing != null) {
+            builder.setNeutralButton("削除") { _, _ ->
+                saveNfcEntries(nfcEntries().let {
+                    NfcTag.remove(it, uidKey)
+                })
+                Log.i(
+                    "AtomGadget",
+                    "nfc: deleted nameLen=${existing.name.length} " +
+                        "count=${nfcEntries().size}"
+                )
+                Toast.makeText(
+                    this, "NFCタグ『${existing.name}』を削除しました",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+        nfcDialog?.dismiss()
+        val dialog = builder.create()
+        nfcDialog = dialog
+        dialog.setOnShowListener {
+            // Override so an invalid name keeps the dialog open.
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+                .setOnClickListener {
+                    val name = NfcTag.normalizeName(
+                        input.text.toString()
+                    )
+                    if (name == null) {
+                        Toast.makeText(
+                            this,
+                            "名前を入力してください" +
+                                "（${NfcTag.MAX_NAME_CHARS}文字以内）",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        return@setOnClickListener
+                    }
+                    val action = if (
+                        radios.checkedRadioButtonId == localRadio.id
+                    ) {
+                        NfcTag.Action.LOCAL
+                    } else {
+                        NfcTag.Action.SEND
+                    }
+                    val entry = NfcTag.Entry(uidKey, name, action)
+                    val before = nfcEntries()
+                    val after = NfcTag.upsert(before, entry)
+                    if (existing == null &&
+                        after.none { it.uidKey == uidKey }
+                    ) {
+                        Toast.makeText(
+                            this,
+                            "登録上限（${NfcTag.MAX_TAGS}件）に" +
+                                "達しています",
+                            Toast.LENGTH_LONG
+                        ).show()
+                        return@setOnClickListener
+                    }
+                    saveNfcEntries(after)
+                    Log.i(
+                        "AtomGadget",
+                        "nfc: ${if (existing == null) "registered" else "updated"} " +
+                            "action=${action.prefValue} " +
+                            "nameLen=${name.length} count=${after.size}"
+                    )
+                    Toast.makeText(
+                        this,
+                        if (existing == null) {
+                            "NFCタグ『$name』を登録しました" +
+                                "（次回かざすと動作します）"
+                        } else {
+                            "NFCタグ『$name』を保存しました"
+                        },
+                        Toast.LENGTH_LONG
+                    ).show()
+                    dialog.dismiss()
+                }
+        }
+        dialog.show()
+    }
+
+    private fun readNfcTag(tag: Tag, uid: ByteArray): NfcTag.Info {
+        val techs = tag.techList?.toList() ?: emptyList()
+        val ndef = try {
+            Ndef.get(tag)
+        } catch (e: Exception) {
+            null
+        } ?: return NfcTag.Info(uid, techs, ndefPresent = false)
+        var writable: Boolean? = null
+        var maxSize: Int? = null
+        var records = emptyList<NfcTag.RecordInfo>()
+        var error: String? = null
+        try {
+            ndef.connect()
+            writable = ndef.isWritable
+            maxSize = ndef.maxSize
+            val message = ndef.ndefMessage ?: ndef.cachedNdefMessage
+            records = message?.records?.map { recordInfo(it) }
+                ?: emptyList()
+        } catch (e: Exception) {
+            // Class name only: messages can echo tag bytes.
+            error = e.javaClass.simpleName
+        } finally {
+            try { ndef.close() } catch (e: Exception) { /* ignore */ }
+        }
+        return NfcTag.Info(
+            uid = uid,
+            techs = techs,
+            ndefPresent = true,
+            ndefWritable = writable,
+            ndefMaxSize = maxSize,
+            records = records,
+            readError = error
+        )
+    }
+
+    private fun recordInfo(record: NdefRecord): NfcTag.RecordInfo {
+        val type = try {
+            String(record.type, Charsets.US_ASCII)
+        } catch (e: Exception) {
+            "?"
+        }
+        // Screen-only preview for the two record kinds a
+        // human would recognise; other payloads stay lengths.
+        val preview = try {
+            when {
+                record.tnf == NdefRecord.TNF_WELL_KNOWN &&
+                    record.type.contentEquals(NdefRecord.RTD_TEXT) -> {
+                    val payload = record.payload
+                    if (payload.isEmpty()) null else {
+                        val langLen = payload[0].toInt() and 0x3F
+                        val utf16 = payload[0].toInt() and 0x80 != 0
+                        val start = 1 + langLen
+                        if (start >= payload.size) null else String(
+                            payload, start, payload.size - start,
+                            if (utf16) Charsets.UTF_16 else Charsets.UTF_8
+                        )
+                    }
+                }
+                record.tnf == NdefRecord.TNF_WELL_KNOWN &&
+                    record.type.contentEquals(NdefRecord.RTD_URI) ->
+                    record.toUri()?.toString()
+                else -> null
+            }
+        } catch (e: Exception) {
+            null
+        }
+        return NfcTag.RecordInfo(
+            tnf = record.tnf.toInt(),
+            type = type,
+            payloadLen = record.payload?.size ?: 0,
+            preview = preview
+        )
+    }
+
+    private fun beepNfc() {
+        Thread {
+            var track: AudioTrack? = null
+            try {
+                val pcm = BeepTone.render(BeepTone.Kind.START)
+                track = AudioTrack.Builder()
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(
+                                AudioAttributes.CONTENT_TYPE_SONIFICATION
+                            )
+                            .build()
+                    )
+                    .setAudioFormat(
+                        AudioFormat.Builder()
+                            .setSampleRate(BeepTone.SAMPLE_RATE)
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                            .build()
+                    )
+                    .setBufferSizeInBytes(pcm.size * 2)
+                    .setTransferMode(AudioTrack.MODE_STATIC)
+                    .build()
+                track.write(pcm, 0, pcm.size)
+                track.play()
+                Thread.sleep(pcm.size * 1000L / BeepTone.SAMPLE_RATE + 100)
+            } catch (e: Exception) {
+                Log.w("AtomGadget", "nfc: beep failed: ${e.message}")
+            } finally {
+                try { track?.stop() } catch (e: Exception) { /* ignore */ }
+                try { track?.release() } catch (e: Exception) { /* ignore */ }
+            }
+        }.apply { isDaemon = true; name = "nfc-beep" }.start()
+    }
+
     override fun onBackPressed() {
         when {
             screensaverShowing -> {
@@ -454,6 +1313,11 @@ class MainActivity : Activity() {
                 noteInteraction()
             }
             screen == Screen.LOG -> showScreen(Screen.SETTINGS)
+            screen == Screen.CHAT_PICKER ||
+                screen == Screen.NFC_LIST ||
+                screen == Screen.SETTING_CHOICE ||
+                screen == Screen.TOKEN_INPUT ->
+                showScreen(listReturnScreen)
             screen != Screen.MAIN -> showScreen(Screen.MAIN)
             else -> super.onBackPressed()
         }
@@ -542,6 +1406,11 @@ class MainActivity : Activity() {
         val intent = Intent(this, GadgetService::class.java)
         startForegroundService(intent)
         bindService(intent, connection, Context.BIND_AUTO_CREATE)
+        // Optimistic summary until bind lands (connection
+        // callback then refreshes to 開始中).
+        if (::serviceStateView.isInitialized && runtime == null) {
+            serviceStateView.text = "開始中…"
+        }
     }
 
     private fun stopGadgetService() {
@@ -552,7 +1421,12 @@ class MainActivity : Activity() {
         }
         runtime = null
         stopService(Intent(this, GadgetService::class.java))
-        statusView.text = "service stopped"
+        statusView.text = "サービス停止中"
+        wifiStateView.text = "未開始"
+        tokenStateView.text =
+            ConnectionSettings.tokenSummary(storedTokenLength())
+        refreshServiceSummary()
+        refreshTokenNote()
     }
 
     // ---------------------------------------------------------- prefs
@@ -1251,31 +2125,44 @@ class MainActivity : Activity() {
     }
 
     /**
-     * Side-chat picker (0.14.4): main-screen button opens
-     * the imported list; switching reuses setSideChatId.
-     * 一覧を更新 asks Muse for a fresh JSON list (reply is
-     * imported by the runtime); UUID手入力 keeps the old
-     * paste dialog as fallback.
+     * Side-chat picker (0.14.4, full-screen since 0.18.9):
+     * menu button / settings row opens the imported list
+     * as large rows; the current chat carries a check.
+     * Switching reuses setSideChatId and returns to the
+     * opening page. 一覧を更新 asks Muse for a fresh JSON
+     * list (reply is imported by the runtime and rebuilds
+     * this list in place); UUID手入力 keeps the old paste
+     * dialog as fallback.
      */
     private fun showSideChatPicker() {
-        val entries = sideChatEntries()
-        val current = sideChatId()
-        val labels = ArrayList<String>()
-        labels.add(if (current.isEmpty()) "✓ メイン" else "メイン")
-        for (e in entries) {
-            labels.add(if (e.id == current) "✓ ${e.name}" else e.name)
+        listReturnScreen = when (screen) {
+            Screen.SETTINGS, Screen.MENU -> screen
+            else -> Screen.MAIN
         }
-        labels.add("一覧を更新（Museに依頼）")
-        labels.add("UUIDを手入力…")
-        AlertDialog.Builder(this)
-            .setTitle("チャット切り替え")
-            .setItems(labels.toTypedArray()) { _, which ->
-                when {
-                    which == 0 -> applySideChatId("")
-                    which <= entries.size ->
-                        applySideChatId(entries[which - 1].id)
-                    which == entries.size + 1 -> {
-                        val ok = runtime?.requestSideChatList() ?: false
+        showScreen(Screen.CHAT_PICKER)
+    }
+
+    private fun rebuildChatPicker() {
+        if (!::chatPickerList.isInitialized) return
+        chatPickerList.removeAllViews()
+        val rows = ChatPickerRows.build(
+            sideChatEntries(), sideChatId()
+        )
+        for (row in rows) {
+            chatPickerList.addView(listRow(
+                title = row.title,
+                subtitle = row.subtitle,
+                selected = row.selected
+            ) {
+                when (row.kind) {
+                    ChatPickerRow.Kind.MAIN,
+                    ChatPickerRow.Kind.CHAT -> {
+                        applySideChatId(row.chatId)
+                        showScreen(listReturnScreen)
+                    }
+                    ChatPickerRow.Kind.REFRESH -> {
+                        val ok = runtime?.requestSideChatList()
+                            ?: false
                         Toast.makeText(
                             this,
                             if (ok) "一覧を依頼しました。返信で更新されます"
@@ -1283,11 +2170,22 @@ class MainActivity : Activity() {
                             Toast.LENGTH_LONG
                         ).show()
                     }
-                    else -> showSideChatDialog()
+                    ChatPickerRow.Kind.MANUAL -> showSideChatDialog()
                 }
+            })
+        }
+        // Keep the current chat in view on open: rows are
+        // uniform, so scroll by index * row height.
+        val selectedIdx = rows.indexOfFirst { it.selected }
+        if (selectedIdx > 0 && ::chatPickerScroll.isInitialized) {
+            chatPickerScroll.post {
+                chatPickerScroll.scrollTo(
+                    0,
+                    selectedIdx *
+                        dp(FullScreenList.ROW_MIN_HEIGHT_DP + 1)
+                )
             }
-            .setNegativeButton("キャンセル", null)
-            .show()
+        }
     }
 
     private fun applySideChatId(id: String) {
@@ -1341,6 +2239,13 @@ class MainActivity : Activity() {
                 else "サイドチャットに切り替えました",
                 Toast.LENGTH_SHORT
             ).show()
+            // Opened from the full-screen picker (0.18.9):
+            // a successful switch leaves the list, like a
+            // row tap. Invalid input keeps the dialog (and
+            // never reaches here).
+            if (screen == Screen.CHAT_PICKER) {
+                showScreen(listReturnScreen)
+            }
         }
         AlertDialog.Builder(this)
             .setTitle("サイドチャット")
@@ -1586,7 +2491,11 @@ class MainActivity : Activity() {
     // ---------------------------------------------------------- screens
     private fun pageOf(s: Screen): UiPage = when (s) {
         Screen.MENU -> UiPage.MENU
-        Screen.SETTINGS, Screen.LOG -> UiPage.SETTINGS
+        Screen.SETTINGS, Screen.LOG, Screen.NFC_LIST,
+        Screen.SETTING_CHOICE, Screen.TOKEN_INPUT ->
+            UiPage.SETTINGS
+        // Picker is an overlay over its opening page.
+        Screen.CHAT_PICKER -> pageOf(listReturnScreen)
         else -> UiPage.MAIN
     }
 
@@ -1645,6 +2554,26 @@ class MainActivity : Activity() {
             if (next == Screen.LOG) View.VISIBLE else View.GONE
         cameraView.visibility =
             if (next == Screen.CAMERA) View.VISIBLE else View.GONE
+        chatPickerView.visibility =
+            if (next == Screen.CHAT_PICKER) View.VISIBLE
+            else View.GONE
+        nfcListView.visibility =
+            if (next == Screen.NFC_LIST) View.VISIBLE
+            else View.GONE
+        settingChoiceView.visibility =
+            if (next == Screen.SETTING_CHOICE) View.VISIBLE
+            else View.GONE
+        tokenInputView.visibility =
+            if (next == Screen.TOKEN_INPUT) View.VISIBLE
+            else View.GONE
+        if (next != Screen.TOKEN_INPUT &&
+            previous == Screen.TOKEN_INPUT
+        ) {
+            // Never leave a typed token sitting in the
+            // field (or the keyboard up) after leaving.
+            tokenInput.text.clear()
+            hideKeyboard()
+        }
         when (next) {
             Screen.HISTORY -> {
                 rebuildHistory()
@@ -1663,12 +2592,30 @@ class MainActivity : Activity() {
                 refreshTtsUi()
                 replyFontSizeView.text = replyFontSize().labelJa
                 refreshSideChatSummary()
+                refreshNfcSummary()
+                refreshServiceSummary()
+                if (runtime == null) {
+                    tokenStateView.text =
+                        ConnectionSettings.tokenSummary(
+                            storedTokenLength()
+                        )
+                    wifiStateView.text = "未開始"
+                }
             }
             Screen.LOG -> {
                 logView.text = runtime?.logText() ?: logView.text
                 logScroll.post { logScroll.fullScroll(View.FOCUS_DOWN) }
             }
             Screen.CAMERA -> startCameraIfReady()
+            Screen.CHAT_PICKER -> rebuildChatPicker()
+            Screen.NFC_LIST -> rebuildNfcList()
+            Screen.SETTING_CHOICE ->
+                rebuildSettingChoice(scrollToSelected = true)
+            Screen.TOKEN_INPUT -> {
+                tokenInput.text.clear()
+                refreshTokenNote()
+                tokenInput.requestFocus()
+            }
             Screen.MAIN, Screen.MENU -> Unit
         }
         refreshPageDots()
@@ -1846,7 +2793,13 @@ class MainActivity : Activity() {
     private fun headerBar(
         title: String,
         backTo: Screen = Screen.MAIN,
-        onRefresh: (() -> Unit)? = null
+        onRefresh: (() -> Unit)? = null,
+        // Dynamic back target (0.18.9 list overlays return
+        // to their opening page, known only at open time).
+        onBack: (() -> Unit)? = null,
+        // Caller-owned title view (0.18.10 selection list
+        // retitles per setting); created here when null.
+        titleView: TextView? = null
     ): View {
         // Fixed-height bar. The back chevron is drawn, not text:
         // the "‹" glyph's ink sits low in its em box, so line-box
@@ -1864,9 +2817,11 @@ class MainActivity : Activity() {
             contentDescription = "戻る"
             isClickable = true
             isFocusable = true
-            setOnClickListener { showScreen(backTo) }
+            setOnClickListener {
+                if (onBack != null) onBack() else showScreen(backTo)
+            }
         }, LinearLayout.LayoutParams(dp(48), dp(56)))
-        bar.addView(TextView(this).apply {
+        bar.addView((titleView ?: TextView(this)).apply {
             text = title
             textSize = 18f
             includeFontPadding = false
@@ -1896,6 +2851,149 @@ class MainActivity : Activity() {
         }
         return bar
     }
+
+    /** Parts of a full-screen list overlay (0.18.9). */
+    private class ListScreen(
+        val view: View,
+        val list: LinearLayout,
+        val scroll: ScrollView,
+        val titleView: TextView
+    )
+
+    /**
+     * Full-screen list scaffold (0.18.9): header bar with
+     * dynamic back + scrolling column of large rows.
+     */
+    private fun fullScreenListView(title: String): ListScreen {
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(COLOR_BG)
+        }
+        val titleView = TextView(this)
+        col.addView(headerBar(
+            title,
+            onBack = { showScreen(listReturnScreen) },
+            titleView = titleView
+        ))
+        val list = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(4), 0, dp(16))
+        }
+        val scroll = ScrollView(this)
+        scroll.addView(list)
+        col.addView(
+            scroll,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
+            )
+        )
+        return ListScreen(col, list, scroll, titleView)
+    }
+
+    /**
+     * One large list row (0.18.9): optional accent check
+     * (current chat), title + muted subtitle, chevron.
+     * Selected rows get a surface background so the
+     * current place reads at a glance. Title wraps to two
+     * lines instead of truncating early like the old
+     * dialog items did.
+     */
+    private fun listRow(
+        title: String,
+        subtitle: String,
+        selected: Boolean,
+        onClick: () -> Unit
+    ): View {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(FullScreenList.ROW_MIN_HEIGHT_DP)
+            setPadding(dp(8), dp(10), dp(16), dp(10))
+            if (selected) setBackgroundColor(COLOR_SURFACE)
+            isClickable = true
+            isFocusable = true
+            contentDescription =
+                if (selected) "$title（現在地）" else title
+            setOnClickListener { onClick() }
+        }
+        row.addView(TextView(this).apply {
+            text = if (selected) "✓" else ""
+            textSize = 20f
+            setTextColor(COLOR_ACCENT)
+            gravity = Gravity.CENTER
+            includeFontPadding = false
+        }, LinearLayout.LayoutParams(
+            dp(FullScreenList.CHECK_WIDTH_DP),
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ))
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        col.addView(TextView(this).apply {
+            text = title
+            textSize = FullScreenList.TITLE_SP
+            setTextColor(COLOR_TEXT)
+            if (selected) setTypeface(typeface, Typeface.BOLD)
+            maxLines = 2
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        })
+        if (subtitle.isNotEmpty()) {
+            col.addView(TextView(this).apply {
+                text = subtitle
+                textSize = FullScreenList.SUBTITLE_SP
+                setTextColor(
+                    if (selected) COLOR_ACCENT else COLOR_MUTED
+                )
+                maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.END
+            })
+        }
+        row.addView(
+            col,
+            LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+            )
+        )
+        row.addView(TextView(this).apply {
+            text = "›"
+            textSize = 22f
+            setTextColor(COLOR_MUTED)
+            includeFontPadding = false
+        })
+        // Row + divider as one unit for the list column.
+        val wrap = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        wrap.addView(row)
+        wrap.addView(View(this).apply {
+            setBackgroundColor(COLOR_DIVIDER)
+        }, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(1)
+        ).apply {
+            leftMargin = dp(8 + FullScreenList.CHECK_WIDTH_DP)
+        })
+        return wrap
+    }
+
+    /** Empty-state / guidance text inside a full-screen list. */
+    private fun listEmptyText(text: String): TextView =
+        TextView(this).apply {
+            this.text = text
+            textSize = 15f
+            setTextColor(COLOR_MUTED)
+            setPadding(dp(20), dp(24), dp(20), dp(24))
+            setLineSpacing(0f, 1.3f)
+        }
+
+    /** Short note above the rows of a full-screen list. */
+    private fun listNoteText(text: String): TextView =
+        TextView(this).apply {
+            this.text = text
+            textSize = 13f
+            setTextColor(COLOR_WARN)
+            setPadding(dp(20), dp(10), dp(20), dp(10))
+            setLineSpacing(0f, 1.3f)
+        }
 
     /**
      * Material Symbols vector drawable by resource name
@@ -1986,12 +3084,35 @@ class MainActivity : Activity() {
         settingsView = buildSettingsView()
         logScreenView = buildLogView()
         cameraView = buildCameraView()
+        val picker = fullScreenListView("チャット切り替え")
+        chatPickerView = picker.view
+        chatPickerList = picker.list
+        chatPickerScroll = picker.scroll
+        val nfc = fullScreenListView("NFCタグ")
+        nfcListView = nfc.view
+        nfcList = nfc.list
+        nfcListScroll = nfc.scroll
+        val choice = fullScreenListView(
+            SettingChoiceKind.REPLY_FONT_SIZE.titleJa
+        )
+        settingChoiceView = choice.view
+        settingChoiceTitle = choice.titleView
+        settingChoiceList = choice.list
+        settingChoiceScroll = choice.scroll
+        val token = fullScreenListView("SDKトークン")
+        tokenInputView = token.view
+        tokenInputList = token.list
+        buildTokenInputForm()
         root.addView(menuView, matchParent())
         root.addView(mainView, matchParent())
         root.addView(historyView, matchParent())
         root.addView(settingsView, matchParent())
         root.addView(logScreenView, matchParent())
         root.addView(cameraView, matchParent())
+        root.addView(chatPickerView, matchParent())
+        root.addView(nfcListView, matchParent())
+        root.addView(settingChoiceView, matchParent())
+        root.addView(tokenInputView, matchParent())
         pageMarkerView = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -2034,6 +3155,10 @@ class MainActivity : Activity() {
         settingsView.visibility = View.GONE
         logScreenView.visibility = View.GONE
         cameraView.visibility = View.GONE
+        chatPickerView.visibility = View.GONE
+        nfcListView.visibility = View.GONE
+        settingChoiceView.visibility = View.GONE
+        tokenInputView.visibility = View.GONE
         setContentView(root)
         statusView.text = "starting"
         setAvatar(AvatarState.DARK)
@@ -2608,6 +3733,47 @@ class MainActivity : Activity() {
         return col
     }
 
+    /**
+     * Token entry form (0.18.11) inside the full-screen
+     * list scaffold: guidance note (length only), masked
+     * field, and a large save row like the list rows.
+     */
+    private fun buildTokenInputForm() {
+        tokenNoteView = listEmptyText("")
+        tokenInputList.addView(tokenNoteView)
+        tokenInput = EditText(this).apply {
+            hint = "SDK token (mgst_...)"
+            textSize = 15f
+            setTextColor(COLOR_TEXT)
+            setHintTextColor(COLOR_MUTED)
+            background = roundedBg(COLOR_SURFACE, 10f)
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or
+                android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+            // Paste-friendly single line; no suggestions
+            // for a credential.
+            maxLines = 1
+        }
+        tokenInputList.addView(
+            tokenInput,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                leftMargin = dp(16); rightMargin = dp(16)
+                bottomMargin = dp(8)
+            }
+        )
+        tokenInputList.addView(listRow(
+            title = "保存する",
+            subtitle = "入力したトークンを保存して設定に戻る",
+            selected = false
+        ) {
+            saveSdkTokenFromInput()
+        })
+        refreshTokenNote()
+    }
+
     private fun buildSettingsView(): View {
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -2628,60 +3794,24 @@ class MainActivity : Activity() {
         )
 
         list.addView(sectionHeader("接続"))
-        // SDK token entry (was in the old detail view).
-        tokenStateView = settingRow(list, "SDKトークン", "")
-        tokenInput = EditText(this).apply {
-            hint = "SDK token (mgst_...)"
-            textSize = 13f
-            setTextColor(COLOR_TEXT)
-            setHintTextColor(COLOR_MUTED)
-            background = roundedBg(COLOR_SURFACE, 10f)
-            setPadding(dp(12), dp(8), dp(12), dp(8))
-            inputType = android.text.InputType.TYPE_CLASS_TEXT or
-                android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+        // Connection rows align with the rest (0.18.11):
+        // title + summary + chevron, detail on tap. Token
+        // opens the full-screen entry form; service and
+        // Wi-Fi open the selection list.
+        tokenStateView = settingRow(
+            list, "SDKトークン",
+            ConnectionSettings.tokenSummary(storedTokenLength())
+        ) {
+            showTokenInput()
         }
-        list.addView(
-            tokenInput,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                leftMargin = dp(16); rightMargin = dp(16)
-            }
-        )
-        list.addView(
-            darkButton("SDKトークンを保存") {
-                val value = tokenInput.text.toString().trim()
-                if (value.isNotEmpty()) {
-                    runtime?.storeSdkToken(value, "manual entry")
-                    tokenInput.text.clear()
-                }
-            },
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                leftMargin = dp(16); rightMargin = dp(16)
-                topMargin = dp(6)
-            }
-        )
-        // Service start/stop.
-        val serviceRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(dp(16), dp(12), dp(16), dp(4))
+        serviceStateView = settingRow(
+            list, "サービス",
+            ConnectionSettings.serviceSummary(runtime != null)
+        ) {
+            showSettingChoice(SettingChoiceKind.SERVICE)
         }
-        serviceRow.addView(
-            darkButton("サービス開始") { startGadgetService() },
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        )
-        serviceRow.addView(
-            darkButton("サービス停止") { stopGadgetService() },
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-                .apply { leftMargin = dp(8) }
-        )
-        list.addView(serviceRow)
         wifiStateView = settingRow(list, "Wi-Fiセッション", "未開始") {
-            runtime?.startWifiSession("manual button")
+            showSettingChoice(SettingChoiceKind.WIFI_SESSION)
         }
         sideChatView = settingRow(
             list, "サイドチャット",
@@ -2710,67 +3840,43 @@ class MainActivity : Activity() {
         }
 
         list.addView(sectionHeader("表示・音声"))
+        // Selection rows (0.18.10): tap opens a full-screen
+        // choice list with a check, instead of cycling.
         replyFontSizeView = settingRow(
             list, "返信文字サイズ", replyFontSize().labelJa
         ) {
-            val next = replyFontSize().next()
-            uiPrefs().edit()
-                .putString("reply_font_size", next.prefValue).apply()
-            applyReplyFontSize()
+            showSettingChoice(SettingChoiceKind.REPLY_FONT_SIZE)
         }
         ttsStateView = settingRow(list, "読み上げ（TTS）", "ON") {
-            setTtsEnabled(!ttsEnabled())
+            showSettingChoice(SettingChoiceKind.TTS_ENABLED)
         }
         speakAllStateView = settingRow(list, "全返信を読み上げ", "OFF") {
-            setSpeakAllEnabled(!speakAllEnabled())
+            showSettingChoice(SettingChoiceKind.SPEAK_ALL)
         }
         ttsEngineView = settingRow(
             list, "読み上げエンジン", SanottsPrefs.labelFor(ttsEngine())
         ) {
-            val next = SanottsPrefs.nextEngine(ttsEngine())
-            val rt = runtime
-            if (rt != null) rt.setTtsEngine(next)
-            else uiPrefs().edit().putString("tts_engine", next).apply()
-            refreshTtsUi()
+            showSettingChoice(SettingChoiceKind.TTS_ENGINE)
         }
-        // System TTS tuning (0.17.1): tap to cycle presets;
-        // each change speaks a short sample (system engine).
+        // System TTS tuning (0.17.1): voice/pitch/rate from
+        // the selection list; each tap there speaks a short
+        // sample (system engine) and stays open to compare.
         ttsVoiceView = settingRow(list, "システム声", "既定") {
-            val rt = runtime
-            if (rt != null && !rt.cycleTtsVoice()) {
-                // Engine initializing; its init log lists voices.
-                ttsVoiceView.text = "取得中…もう一度"
-            } else {
-                refreshTtsUi()
-            }
+            showSettingChoice(SettingChoiceKind.TTS_VOICE)
         }
         ttsPitchView = settingRow(list, "声の高さ", "1.00×") {
-            val rt = runtime
-            if (rt != null) rt.cycleTtsPitch()
-            else uiPrefs().edit().putFloat(
-                "tts_pitch",
-                SystemTtsPrefs.nextPitch(
-                    uiPrefs().getFloat(
-                        "tts_pitch", SystemTtsPrefs.DEFAULT_PITCH
-                    )
-                )
-            ).apply()
-            refreshTtsUi()
+            showSettingChoice(SettingChoiceKind.TTS_PITCH)
         }
         ttsRateView = settingRow(list, "読み上げ速度", "1.00×") {
-            val rt = runtime
-            if (rt != null) rt.cycleTtsRate()
-            else uiPrefs().edit().putFloat(
-                "tts_rate",
-                SystemTtsPrefs.nextRate(
-                    uiPrefs().getFloat(
-                        "tts_rate", SystemTtsPrefs.DEFAULT_RATE
-                    )
-                )
-            ).apply()
-            refreshTtsUi()
+            showSettingChoice(SettingChoiceKind.TTS_RATE)
         }
         settingRow(list, "音声クレジット", "sanoTTS-jp（つくよみちゃん）")
+
+        list.addView(sectionHeader("NFCタグ"))
+        nfcStateView = settingRow(list, "登録タグ", "") {
+            showNfcTagList()
+        }
+        refreshNfcSummary()
 
         list.addView(sectionHeader("デバッグ"))
         statusView = settingRow(list, "状態", "starting")

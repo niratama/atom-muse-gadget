@@ -18,6 +18,8 @@ mkdir -p "$OUT"
   -d "$OUT/ui-test.jar" \
   "$SRC/AvatarState.kt" \
   "$SRC/UiState.kt" \
+  "$SRC/SystemTtsPrefs.kt" \
+  "$SRC/SanottsPrefs.kt" \
   "$SRC/Pairing.kt" \
   "$APP_DIR/app/src/test/UiTest.kt"
 

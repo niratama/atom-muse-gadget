@@ -57,6 +57,13 @@ object DeviceGuide {
           video ignores the flag it may look sideways even though it
           is correctly oriented, so do not tell the owner it is
           sideways or ask for a reshoot based on unrotated pixels.
+        - NFC tags: the owner can register NFC tags on the
+          device; tapping a registered tag may send a canned
+          text like "NFCタグ『薬箱』がかざされました（08:30）"
+          (tag name + time). Treat it as a record / check-in
+          event (medication taken, arrived home, work started,
+          depending on the tag name), acknowledge it briefly,
+          and note it for later recall. It is not a question.
         - Send queue: while a reply is still in progress the owner
           can record or shoot more; up to 5 sends queue and go out
           automatically, in order, as each turn finishes. Queued

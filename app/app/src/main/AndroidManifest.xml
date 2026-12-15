@@ -10,6 +10,12 @@
         android:name="android.hardware.camera"
         android:required="false" />
     <uses-permission android:name="android.permission.CAMERA" />
+    <!-- NFC read spike (0.18.7): normal permission, no
+         runtime prompt; hardware not required for install -->
+    <uses-feature
+        android:name="android.hardware.nfc"
+        android:required="false" />
+    <uses-permission android:name="android.permission.NFC" />
 
     <!-- targetSdk 28 legacy Bluetooth permission model -->
     <uses-permission android:name="android.permission.BLUETOOTH" />

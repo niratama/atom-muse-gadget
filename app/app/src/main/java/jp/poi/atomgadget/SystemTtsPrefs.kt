@@ -10,8 +10,10 @@ import kotlin.math.abs
  * The spike trials (VOICEVOX RTF~4, sanoTTS alphabet drops,
  * Marmalade/Kokoro choppy on the P23) left the stock Google
  * TTS as the only realtime option, so tuning it is the
- * practical path. Values are stepped presets cycled by
- * tapping the settings rows — no sliders on a 240px screen.
+ * practical path. Values are stepped presets picked from
+ * a full-screen selection list (0.18.10; originally cycled
+ * by tapping the settings rows) — no sliders on a 240px
+ * screen.
  */
 object SystemTtsPrefs {
     /** Pitch presets (1.0 = engine default). */
@@ -46,9 +48,9 @@ object SystemTtsPrefs {
         String.format(java.util.Locale.US, "%.2f×", value)
 
     /**
-     * Voice cycling: options are engine-default (null) plus
-     * the Japanese voice names the engine reported, sorted
-     * for a stable order. A stored name the engine no longer
+     * Voice options: engine-default (null) plus the
+     * Japanese voice names the engine reported, sorted for
+     * a stable order. A stored name the engine no longer
      * offers resolves to default instead of sticking.
      */
     fun voiceOptions(jaVoiceNames: List<String>): List<String?> =

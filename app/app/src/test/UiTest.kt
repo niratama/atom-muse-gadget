@@ -266,6 +266,159 @@ fun main() {
             ReplyBubble.PLACEHOLDER.isEmpty())
     }
 
+    // Full-screen list overlays (0.18.9): large rows,
+    // current-chat check, refresh/manual actions last.
+    run {
+        check("list rows tall and readable",
+            FullScreenList.ROW_MIN_HEIGHT_DP >= 56 &&
+            FullScreenList.TITLE_SP >= 16f &&
+            FullScreenList.SUBTITLE_SP >= 12f &&
+            FullScreenList.TITLE_SP > FullScreenList.SUBTITLE_SP)
+        val a = "123e4567-e89b-12d3-a456-426614174000"
+        val b = "123e4567-e89b-12d3-a456-426614174001"
+        val entries = listOf(
+            SideChatEntry("Atom", a), SideChatEntry("Tips", b)
+        )
+        val mainRows = ChatPickerRows.build(entries, "")
+        check("picker main first and selected",
+            mainRows.first().kind == ChatPickerRow.Kind.MAIN &&
+            mainRows.first().selected &&
+            mainRows.count { it.selected } == 1)
+        check("picker order chats then actions",
+            mainRows.map { it.kind } == listOf(
+                ChatPickerRow.Kind.MAIN, ChatPickerRow.Kind.CHAT,
+                ChatPickerRow.Kind.CHAT, ChatPickerRow.Kind.REFRESH,
+                ChatPickerRow.Kind.MANUAL
+            ))
+        val sideRows = ChatPickerRows.build(entries, b)
+        check("picker current side chat checked",
+            sideRows.single { it.selected }.title == "Tips" &&
+            sideRows.single { it.selected }.subtitle == "現在地" &&
+            !sideRows.first().selected)
+        check("picker unselected subtitle short id",
+            sideRows[1].subtitle == "123e4567…")
+        val manualId = "123e4567-e89b-12d3-a456-426614174099"
+        val manualRows = ChatPickerRows.build(entries, manualId)
+        check("picker manual id outside list selects none",
+            manualRows.none { it.selected } &&
+            manualRows.last().subtitle.contains("123e4567…"))
+        val emptyRows = ChatPickerRows.build(emptyList(), "")
+        check("picker empty list still has actions",
+            emptyRows.size == 3 && emptyRows.first().selected &&
+            emptyRows.last().kind == ChatPickerRow.Kind.MANUAL)
+    }
+
+    // Settings selection lists (0.18.10): one checked row
+    // per list, choices visible instead of tap-cycling.
+    run {
+        val font = SettingChoiceRows.fontSize(ReplyFontSize.MEDIUM)
+        check("choice font rows",
+            font.map { it.value } == listOf("small", "medium", "large") &&
+            font.single { it.selected }.title == "中" &&
+            font[0].subtitle.contains("15sp"))
+        val on = SettingChoiceRows.onOff(true, "on-sub", "off-sub")
+        val off = SettingChoiceRows.onOff(false, "on-sub", "off-sub")
+        check("choice onoff checked",
+            on.single { it.selected }.value == "on" &&
+            off.single { it.selected }.value == "off" &&
+            on[0].subtitle == "on-sub" && on[1].subtitle == "off-sub")
+        val engine = SettingChoiceRows.engine("sanotts")
+        check("choice engine rows",
+            engine.map { it.value } == listOf("system", "sanotts") &&
+            engine.single { it.selected }.title == "sanoTTS")
+        check("choice engine bogus is system",
+            SettingChoiceRows.engine("bogus")
+                .single { it.selected }.value == "system")
+        val voices = listOf(
+            "ja-jp-x-jad-lstm-embedded", "ja-JP-language"
+        )
+        val voiceRows = SettingChoiceRows.voice(
+            "ja-jp-x-jad-lstm-embedded", voices
+        )
+        check("choice voice default first",
+            voiceRows.first().value == "" &&
+            voiceRows.first().title == "既定" &&
+            !voiceRows.first().selected)
+        check("choice voice current checked",
+            voiceRows.single { it.selected }.value ==
+                "ja-jp-x-jad-lstm-embedded" &&
+            voiceRows.single { it.selected }.subtitle ==
+                "ja-jp-x-jad-lstm-embedded")
+        check("choice voice sorted stable",
+            voiceRows.map { it.value } == listOf(
+                "", "ja-JP-language", "ja-jp-x-jad-lstm-embedded"
+            ))
+        val missing = SettingChoiceRows.voice("gone", voices)
+        check("choice voice missing falls to default",
+            missing.single { it.selected }.value == "" &&
+            missing.first().subtitle.contains("一覧にありません"))
+        check("choice voice unknown empty",
+            SettingChoiceRows.voice(null, emptyList()).isEmpty())
+        val pitch = SettingChoiceRows.pitch(1.15f)
+        check("choice pitch rows",
+            pitch.size == SystemTtsPrefs.PITCH_STEPS.size &&
+            pitch.single { it.selected }.title == "1.15×" &&
+            pitch.single { it.selected }.value.toFloat() == 1.15f)
+        check("choice pitch snaps stored",
+            SettingChoiceRows.pitch(1.2f)
+                .single { it.selected }.title == "1.15×")
+        val rate = SettingChoiceRows.rate(0.9f)
+        check("choice rate rows",
+            rate.size == SystemTtsPrefs.RATE_STEPS.size &&
+            rate.single { it.selected }.title == "0.90×" &&
+            rate.single { it.title == "1.00×" }.subtitle == "標準")
+        // Connection section alignment (0.18.11): service
+        // start/stop and Wi-Fi start are selection rows
+        // like the rest; token/service summaries are short
+        // Japanese, token length only.
+        val svcOn = SettingChoiceRows.service(true)
+        val svcOff = SettingChoiceRows.service(false)
+        check("choice service rows",
+            svcOn.map { it.value } == listOf("start", "stop") &&
+            svcOn.single { it.selected }.title == "開始" &&
+            svcOff.single { it.selected }.title == "停止")
+        val wifiUp = SettingChoiceRows.wifiSession(true)
+        val wifiDown = SettingChoiceRows.wifiSession(false)
+        check("choice wifi single action row",
+            wifiUp.size == 1 && wifiDown.size == 1 &&
+            wifiUp.single().value == "start" &&
+            wifiDown.single().value == "start")
+        check("choice wifi up checked reconnect",
+            wifiUp.single().selected &&
+            wifiUp.single().title == "再接続する" &&
+            wifiUp.single().subtitle.contains("接続中"))
+        check("choice wifi down unchecked connect",
+            !wifiDown.single().selected &&
+            wifiDown.single().title == "接続する")
+        check("connection token summary",
+            ConnectionSettings.tokenSummary(null) == "未設定" &&
+            ConnectionSettings.tokenSummary(0) == "未設定" &&
+            ConnectionSettings.tokenSummary(48) ==
+                "設定済み（長さ 48）")
+        check("connection service summary",
+            ConnectionSettings.serviceSummary(true) == "開始中" &&
+            ConnectionSettings.serviceSummary(false) == "停止中")
+        check("connection token note length only",
+            ConnectionSettings.tokenInputNote(48, true)
+                .contains("長さ 48") &&
+            ConnectionSettings.tokenInputNote(null, false)
+                .contains("サービス停止中でも保存できます") &&
+            !ConnectionSettings.tokenInputNote(48, true)
+                .contains("停止中でも"))
+        check("choice connection kinds return",
+            !SettingChoiceKind.SERVICE.stayOpen &&
+            !SettingChoiceKind.WIFI_SESSION.stayOpen &&
+            SettingChoiceKind.SERVICE.titleJa == "サービス" &&
+            SettingChoiceKind.WIFI_SESSION.titleJa ==
+                "Wi-Fiセッション")
+        check("choice audition kinds stay open",
+            SettingChoiceKind.TTS_VOICE.stayOpen &&
+            SettingChoiceKind.TTS_PITCH.stayOpen &&
+            SettingChoiceKind.TTS_RATE.stayOpen &&
+            !SettingChoiceKind.REPLY_FONT_SIZE.stayOpen &&
+            !SettingChoiceKind.TTS_ENGINE.stayOpen)
+    }
+
     println("ui: $checks checks, failures=$failures")
     if (failures > 0) kotlin.system.exitProcess(1)
 }
