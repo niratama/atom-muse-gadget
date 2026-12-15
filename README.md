@@ -1,74 +1,133 @@
 # atom-muse-gadget
 
-初代 Unihertz Atom（Android 9）を、Muse の BLE ガジェットとして動かすための
-Android アプリです。公式の Muse Gadget SDK（ESP32 / Linux 向け）のプロトコルを
-調査し、Android アプリとして再実装しました。
+初代 Unihertz Atom（Android 9 / API 28）を Muse のガジェットとして動かす
+Android アプリです。公式 Muse Gadget SDK（ESP32 / Linux 向け）の
+プロトコルを調査し、Android アプリとして再実装しました。
 
-側面の PTT ボタンを押して話しかけるガジェットです。Phase 1 は電話中継型
-（Atom ⇄ スマートフォンの Muse アプリ、BLE）、Phase 2 で Atom 自身の
-Wi-Fi から直接 Noise セッションを張る直結型になりました（BLE は
-フォールバックとして併存）。
+側面の PTT ボタン（または有線イヤホンのセンターボタン）を押して
+話しかけると、Atom 自身の Wi-Fi から Noise セッションを張って
+ボイスメモを送り、返信を画面表示＋音声読み上げします。
+BLE 経路（スマートフォンの Muse アプリ中継）はフォールバックとして
+併存しています。
 
-## 状態（2026-12-14、v0.16.3）
+プラットフォームの制約やプロトコルの癖など、実装上の注意は
+[docs/implementation-notes.md](docs/implementation-notes.md) に分けてあります。
+開発経緯の詳細な記録は別リポジトリ（private）で管理しています。
 
-- Phase 2 Wi-Fi 直結: wifi 申告（W0）、X25519 + Noise XX セッションと
-  link.register（W1）、ボイスメモ往復＋返信表示・日本語 TTS（W3）、
-  ブート自動開始・BT/Wi-Fi 復旧などの実用化（W4）まで実機確認済み
-- イヤホンボタン（ユーザー補助経由、クリックでトグル録音＋ビープ音）、
-  アバター表示・モーション・状態別割り当て、UI リデザイン（返信バブル・
-  履歴・コピー・スクリーンセーバー）、サイドチャット切替、全返信読み上げ、
-  TTS キュー、ペアリング案内まで実装済み（v0.11〜v0.13 系）
-- アバター状態アニメーションの MP4 動画再生・待機タッチ反応、サイド
-  チャット一覧 JSON 取り込み＋メイン画面ピッカー（v0.14 系）
-- カメラ撮影（写真は画像のみ送信、動画は最大10秒・無音 MP4、端末向き
-  反映）、ターン中の送信キュー（v0.15 系）
-- `device.guide`（端末説明 Markdown、動画回転フラグの注意書き）と
-  `device.location`（最終既知位置を精度・鮮度つきで即返し＋単発測位）
-  （v0.15.5〜v0.16 系）
-- BLE 経路の実効上限は約 420 B/s（DLE 未交渉・接続間隔 48.75 ms、
-  HCI スヌープで確定）。リアルタイム音声は Wi-Fi 経路が本命
-- 以下は Phase 1 時点の記録（2026-12-12、v0.5.0-m2）
+## 現在の状態（2026-12-15、v0.18.6）
 
-- ペアリング v5（ECDH + AES-256-GCM、PTT 押下による確認）: 実機で完走
-- provision_v2 による資格情報の受け取り・保存: 完了
-- 運用プロトコル（musegadgets）: token proof **VALID**、Muse アプリで
-  「接続済み・設定完了」
-- デバイスセッション（cmd 0x89）: hello → credentials → state open →
-  link.register まで実機で確立
-- PTT シグナリング（gesture / change_data_type / stop_mic）: 実機で確認済み
-- 音声フレーム: LC3（16 kHz mono、10 ms / 40 B）で実装済み（v0.5.0）。
-  Muse アプリが audio_codec=LC3 を設定することは実機で確認済み。
-  PTT 発話が文字起こしまで届くかの実機確認が次の作業
+実機（初代 Atom）で確認済みの範囲です。
 
-## 実装メモ（プラットフォームの制約）
+- **Wi-Fi 直結（Phase 2）**: wifi 申告、X25519 + Noise XX セッション、
+  link.register、ボイスメモ往復、返信表示、ブート自動開始、
+  BT / Wi-Fi 復旧。常駐はフォアグラウンドサービス
+- **BLE フォールバック（Phase 1）**: ペアリング v5、provision_v2、
+  token proof、デバイスセッション、LC3 音声（16 kHz）。
+  実効上限は約 420 B/s（DLE 未交渉）のため、リアルタイム音声は
+  Wi-Fi 経路が本命です
+- **入力**: 側面 PTT（ホールド）、イヤホンボタン（ユーザー補助経由、
+  クリックでトグル録音＋ビープ音）、カメラ撮影
+  （写真は画像のみ送信、動画は最大10秒・無音 MP4、端末向き反映）、
+  ターン中の送信キュー（最大5件、FIFO）
+- **画面**: 左右フリックの3ページ
+  （左＝チャット切替・Note 準備中、中央＝メイン、右＝設定）。
+  メインは状態別アバター動画（待機タッチ反応あり）、返信枠
+  （文字サイズ選択可）、履歴、カメラ、読み上げ ON/OFF。
+  サイドチャットは一覧 JSON 取り込みで切り替え可能
+- **読み上げ**: システム TTS（声・高さ・速度を設定で調整可能）と
+  sanoTTS-jp（端末内合成、設定で切替。既定はシステム）。
+  sanoTTS 経路では英数字・記号を読み替え前処理します
+- **独自コマンド**: `device.guide`（端末説明 Markdown）、
+  `device.location`（最終既知位置を精度・鮮度つきで即返し＋単発測位）、
+  `device.health`、`display.card`（受理のみ、描画は未実装）
 
-Atom（MediaTek スタック）で踏んだ、再現性のある制約です。
-
-- 広告アドレスは RPA で約15分ごとに回転し、アプリからアドレス種別を選ぶ
-  公開 API はない。セットアップは1つのアドレスの有効期間内に終える必要が
-  あり、アプリ再起動や再インストールで CDM の紐付けは無効になる。
-- GATT サービスは `onServiceAdded` を待って1つずつ追加すること。一括で
-  `addService` を呼ぶと CCCD の handle 対応が壊れ、通知購読の書き込みが
-  フレームワークで消失する場合がある。
-- `request_status` の応答は change_data_type（コーデックラベル）のフレームを
-  先頭に置くこと。対応コマンド一覧と取り違えられる並びにすると、アプリ側が
-  誤ったコマンド集合を確定させる。
-- セットアップ JSON は Link サービスだけでなく musegadgets サービスにも
-  トンネルされる場合がある（Control 書き込み / Data 通知）。
+未実装・残件は TODO（private 記録側）を参照してください。
+Note 機能（長時間録音＋転送して要約依頼）は計画のみで、
+左メニューの項目はまだ準備中です。
 
 ## ビルド
 
-Gradle は使わず、`app/build-manual.sh` が kotlinc → d8 → aapt2 → apksigner を
-直接回します。必要なもの: JDK 17、Android SDK（platform 34 / build-tools）。
-署名鍵 `app/debug.keystore` はリポジトリに含めていません（ローカル管理）。
-上書きインストールでデータを保持するには、常に同じ鍵で署名してください。
+Gradle は使わず、`app/build-manual.sh` が
+kotlinc → d8 → aapt2 → zipalign → apksigner を直接回します。
 
-ベクトル検証は `app/test-pairing.sh` / `app/test-mg.sh` で、公式 SDK の
-テストベクトルを参照します（SDK のクローンが別途必要です）。
-LC3 は `app/test-lc3.sh`、Noise 相互運用は `app/test-noise.sh`、
-ボイスメモ／返信追跡は `app/test-voice.sh`、W4 判定ロジックは
-`app/test-w4.sh`、イヤホンは `app/test-headset.sh`、アバターは
-`app/test-avatar.sh`、UI 判定は `app/test-ui.sh` です。
+必要なもの（スクリプト内のパスは `~/tools/` 前提です。
+環境が違う場合はスクリプト冒頭のパスを読み替えてください）:
+
+- JDK 17（`~/tools/jdk-17.0.21.1+2`、`JAVA_HOME` で上書き可）
+- kotlinc（`~/tools/kotlinc`）
+- Android SDK platform 34 / build-tools 34.0.0（`~/tools/android-sdk`）
+- Android NDK r27（`~/tools/android-ndk-r27`、sanoTTS のネイティブ
+  ライブラリ `libsanotts.so` のビルドに使用）
+
+### sanoTTS-jp の素材取得（ビルド前に必須）
+
+sanoTTS-jp のモデル重みと漢字辞書は、ライセンスとサイズの都合で
+**リポジトリに含めていません**。初回ビルド前に取得スクリプトを
+実行してください:
+
+```sh
+app/fetch-sanotts.sh   # app/sanotts/ へ取得（gitignore 済み）
+app/build-manual.sh    # app/atomgadget-m0-debug.apk を生成
+```
+
+`fetch-sanotts.sh` が上流
+[ayutaz/sanoTTS-jp](https://github.com/ayutaz/sanoTTS-jp) の
+リリースから取得するもの（サイズ照合つき）:
+
+| ファイル | 版 | サイズ | 用途 |
+|---|---|---|---|
+| `sanoTTS-jp-arduino.zip` | v1.2.0 | 308,005 B | C99 コア＋G2P＋取り込み Open JTalk |
+| `saanotts-jp-v4-int8.bin` | v1.0.0 | 654,032 B | int8 モデル重み |
+| `k1-dict-438750.bin` | v1.0.0 | 13,702,320 B | 漢字辞書 |
+
+重みは MIT ではなく専用ライセンス
+（`LicenseRef-sanoTTS-jp-Model-1.0`、帰属表示必須・生成音声の
+用途制限伝播）のため git に入れていません。ビルド時に
+`assets/sanotts/` へ `model.bin` / `dict.bin` / `NOTICE.txt` として
+組み込まれ、初回使用時に端末の filesDir へ約14.4 MB 展開されます。
+素材が無い状態で `build-manual.sh` を実行すると、
+`run app/fetch-sanotts.sh` と表示して止まります。
+
+### 署名とインストール
+
+署名鍵 `app/debug.keystore` はリポジトリに含めていません
+（無ければビルド時に自動生成）。上書きインストールで
+identity・トークン・設定などのデータを保持するには、
+常に同じ鍵で署名してください。鍵を失うと
+`INSTALL_FAILED_UPDATE_INCOMPATIBLE` で更新できなくなります。
+
+```sh
+adb install -r app/atomgadget-m0-debug.apk
+```
+
+インストール時に `force-stop` しないでください
+（イヤホンボタン用のユーザー補助設定が OFF になります）。
+`install -r` のみの上書きでは設定は保持されます。
+
+### テスト
+
+純 JVM テストが `app/test-*.sh` にあります（Android 不要、
+exit 0 = 全合格）:
+
+- プロトコル: `test-pairing.sh` / `test-mg.sh` / `test-noise.sh`
+  （公式 SDK のテストベクトルと Linux Python 参照実装を使うため、
+  SDK クローン `muse-gadget-sdk/` が別途必要。
+  noise は `cryptography` 入り Python も必要）
+- 音声・セッション: `test-lc3.sh` / `test-voice.sh` / `test-w4.sh` /
+  `test-headset.sh`
+- UI・機能: `test-avatar.sh` / `test-ui.sh` / `test-camera.sh` /
+  `test-guide.sh` / `test-location.sh`
+- TTS: `test-sanotts.sh` / `test-system-tts.sh`
+
+## ブランチ
+
+- `main`: 現行版（v0.18.6）。sanoTTS-jp はここにマージ済みです
+- `voicevox-spike`: VOICEVOX core（猫使アル/ビィ）試行。
+  声は良かったものの実機合成が RTF 4.0
+  （7.2秒の音声に約29秒）で実用外のため**未マージ**。
+  大容量バイナリ（モデル・辞書、約166 MB）は
+  `app/voicevox/` に置く想定で gitignore 対象です
+  （取得はブランチ側の `app/fetch-voicevox.sh`）
 
 ## ライセンスと出典
 
@@ -80,9 +139,19 @@ LC3 は `app/test-lc3.sh`、Noise 相互運用は `app/test-noise.sh`、
 参照実装を調査して Android（Kotlin）向けに再実装したもので、ペアリングと
 デバイスセッションのロジックは ESP32 / Python 参照実装の移植を含みます。
 
-LC3 コーデックは SDK 同梱の `android/lc3-kotlin`（Meta による
-Google liblc3 v1.1.3 の Kotlin 翻訳、Apache License 2.0）を
-`app/third_party/lc3-kotlin/` に無改変で取り込んでいます
-（LICENSE / NOTICE 同梱、由来は同ディレクトリの `VENDORED.md`）。
+同梱・組み込みの第三者コンポーネント:
 
-作業記録（実機デバッグの経緯）は別リポジトリ（private）で管理しています。
+- LC3 コーデック: SDK 同梱の `android/lc3-kotlin`（Meta による
+  Google liblc3 v1.1.3 の Kotlin 翻訳、Apache License 2.0）を
+  `app/third_party/lc3-kotlin/` に無改変で取り込み
+  （LICENSE / NOTICE 同梱、由来は同ディレクトリの `VENDORED.md`）
+- Material Symbols アイコン（photo_camera / history / volume_up /
+  volume_off / chat / speech_to_text / videocam / stop / close /
+  cameraswitch / headphones、outlined）: Google LLC、
+  Apache License 2.0。SVG からベクタードロアブル
+  （`app/app/src/main/res/drawable/ic_*.xml`）へ変換して同梱し、
+  各ファイルにライセンス表記を入れています
+- sanoTTS-jp: コードは MIT（取り込み Open JTalk 部は修正 BSD）、
+  モデル重みは専用ライセンス `LicenseRef-sanoTTS-jp-Model-1.0`
+  （上記「素材取得」参照）。APK には `assets/sanotts/NOTICE.txt`
+  を同梱し、設定画面にクレジットを表示します

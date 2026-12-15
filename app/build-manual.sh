@@ -96,7 +96,9 @@ CLANG="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-cl
 # 2) aapt2 compile resources (0.10.4: accessibility config +
 #    strings; before this the app had no res/ at all), then
 #    link (manifest + resources) -> base APK. No R class is
-#    generated or referenced: code never touches R.
+#    generated or referenced: code never touches R (the
+#    Material icon drawables, 0.18.5, are resolved by name
+#    via Resources.getIdentifier).
 "$BT/aapt2" compile --dir "$APP_DIR/app/src/main/res" \
   -o "$BUILD/res.zip"
 "$BT/aapt2" link -o "$BUILD/base.apk" \
@@ -104,7 +106,7 @@ CLANG="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-cl
   --manifest "$APP_DIR/app/src/main/AndroidManifest.xml" \
   -A "$BUILD/assets" \
   --min-sdk-version 28 --target-sdk-version 28 \
-  --version-code 73 --version-name 0.17.2 \
+  --version-code 80 --version-name 0.18.6 \
   "$BUILD/res.zip"
 
 # 3) dex

@@ -8,7 +8,7 @@ package jp.poi.atomgadget
  *   Turns store reply + timestamp, plus the own-turn user
  *   utterance in [ChatTurn.userText] when the message.user
  *   transcript was captured (0.13.2); reply-only otherwise.
- * - ReplyFrameSize: bubble text size / height setting.
+ * - ReplyFontSize: bubble text size setting (frame height fixed).
  * - ReplyBubble: main-screen bubble empty-state text.
  * - UiBrightness / ScreensaverPolicy: window brightness and the
  *   idle screensaver decision.
@@ -99,43 +99,91 @@ object ChatHistory {
     }
 }
 
-/** Reply bubble size setting (small / medium / large). */
-enum class ReplyFrameSize(
+/**
+ * Reply bubble font size setting (small / medium / large).
+ *
+ * 0.18.2: only the font size is selectable. Since 0.18.3
+ * the frame height is whatever remains under the square
+ * avatar (see [MainLayout]).
+ * Default is SMALL (15sp, the size the owner was using);
+ * a stored former reply_frame_size value still maps to
+ * the same-named font size (see MainActivity).
+ */
+enum class ReplyFontSize(
     val prefValue: String,
     val labelJa: String,
-    val textSp: Float,
-    /** Bubble height cap as a fraction of screen height. */
-    val heightFraction: Float
+    val textSp: Float
 ) {
-    SMALL("small", "小", 13f, 0.18f),
-    MEDIUM("medium", "中", 15f, 0.26f),
-    LARGE("large", "大", 18f, 0.38f);
+    SMALL("small", "小", 15f),
+    MEDIUM("medium", "中", 18f),
+    LARGE("large", "大", 20f);
 
-    fun next(): ReplyFrameSize = when (this) {
+    fun next(): ReplyFontSize = when (this) {
         SMALL -> MEDIUM
         MEDIUM -> LARGE
         LARGE -> SMALL
     }
 
     companion object {
-        fun fromPref(value: String?): ReplyFrameSize =
-            values().firstOrNull { it.prefValue == value } ?: MEDIUM
+        fun fromPref(value: String?): ReplyFontSize =
+            values().firstOrNull { it.prefValue == value } ?: SMALL
     }
+}
+
+/**
+ * Main-screen vertical split (0.18.3): the avatar is back
+ * to its original square (height == width, full-bleed),
+ * and the reply frame takes the remaining flexible height
+ * instead of a fixed share that squeezed the avatar.
+ */
+object MainLayout {
+    /**
+     * Gap between avatar and reply bubble (0.18.4): none.
+     * The state label between them is GONE while idle, so
+     * the bubble sits directly under the square avatar.
+     */
+    const val AVATAR_REPLY_GAP_DP = 0
+
+    /** Reply bubble side margin (0.18.4): minimal. */
+    const val REPLY_SIDE_MARGIN_DP = 4
+
+    /**
+     * Reply bubble bottom padding (0.18.4): the bubble
+     * background extends to the screen bottom, behind the
+     * overlaid bottom buttons; this padding keeps the
+     * scrolling text viewport above them (camera 72dp +
+     * button-row bottom padding 8dp + marker bar ~5dp +
+     * breathing room).
+     */
+    const val REPLY_BOTTOM_PADDING_DP = 92
+
+    /** Page marker bar segment height (0.18.4, was dots). */
+    const val PAGE_MARKER_HEIGHT_DP = 3
+
+    /** Square avatar height for a given frame width. */
+    fun avatarHeightPx(widthPx: Int): Int = widthPx.coerceAtLeast(0)
+
+    /** Reply frame height: all flexible space left over. */
+    fun replyHeightPx(
+        totalPx: Int, avatarPx: Int, fixedPx: Int
+    ): Int = (totalPx - avatarPx - fixedPx).coerceAtLeast(0)
 }
 
 /**
  * Main-screen reply bubble empty state (0.16.2): the bubble
  * is cleared when voice input starts and after a side-chat
  * switch, so a stale reply never sits on screen while the
- * owner is talking or looking at another chat. Cleared and
- * never-replied-yet share this placeholder.
+ * owner is talking or looking at another chat. Since 0.18.1
+ * the cleared state is simply empty — the old "PTTを押して
+ * 話しかけてください" prompt was dropped once history got
+ * its own bottom-left button (the bubble is no longer the
+ * history entry point).
  */
 object ReplyBubble {
-    const val PLACEHOLDER = "PTTを押して話しかけてください"
+    const val PLACEHOLDER = ""
 
-    /** Bubble text for [lastReplyText]; placeholder when empty. */
-    fun displayText(lastReplyText: String): String =
-        lastReplyText.ifEmpty { PLACEHOLDER }
+    /** Bubble text for [lastReplyText]; empty when cleared. */
+    fun displayText(lastReplyText: String): String = lastReplyText
 }
 
 /**
@@ -393,4 +441,32 @@ object SideChatList {
         if (id.isNullOrEmpty()) "Main"
         else entries.firstOrNull { it.id == id }?.name
             ?: SideChatId.label(id)
+}
+
+/** Pager pages (0.18.0): [menu | main | settings]. */
+enum class UiPage { MENU, MAIN, SETTINGS }
+
+/**
+ * Horizontal-flick pager (0.18.0). A flick counts only when
+ * horizontal travel is at least [MIN_TRAVEL_PX] (caller
+ * passes dp-scaled value via minTravelPx) and at least twice
+ * the vertical travel, so vertical scrolls (settings/history),
+ * taps (reply->history, avatar touch) and long-press copy
+ * are never stolen. Left flick (dx<0) moves to the page on
+ * the right; ends do not wrap.
+ */
+object PagerPolicy {
+    fun target(
+        current: UiPage, dxPx: Float, dyPx: Float, minTravelPx: Float
+    ): UiPage? {
+        val adx = kotlin.math.abs(dxPx)
+        if (adx < minTravelPx) return null
+        if (adx < 2f * kotlin.math.abs(dyPx)) return null
+        val pages = UiPage.values()
+        val next = current.ordinal + if (dxPx < 0) 1 else -1
+        return pages.getOrNull(next)
+    }
+
+    /** Reply arrived off-main: stay, show badge (owner choice). */
+    fun badgeOnReply(current: UiPage): Boolean = current != UiPage.MAIN
 }

@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Material Symbols "close" (outlined), Google LLC.
+     Apache License 2.0: https://www.apache.org/licenses/LICENSE-2.0
+     Source: https://github.com/google/material-design-icons
+     (symbols/web/close/materialsymbolsoutlined/close_24px.svg).
+     Converted from SVG (viewBox 0 -960 960 960) to a vector
+     drawable; the group translates the negative-Y path into
+     the 960x960 viewport. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="960"
+    android:viewportHeight="960">
+    <group android:translateY="960">
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="m256-200-56-56 224-224-224-224 56-56 224 224 224-224 56 56-224 224 224 224-56 56-224-224-224 224Z"/>
+    </group>
+</vector>

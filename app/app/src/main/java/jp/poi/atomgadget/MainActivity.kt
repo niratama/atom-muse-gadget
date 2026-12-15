@@ -13,6 +13,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
@@ -85,17 +86,24 @@ import java.util.Locale
  */
 class MainActivity : Activity() {
 
-    private enum class Screen { MAIN, HISTORY, SETTINGS, LOG, CAMERA }
+    private enum class Screen { MENU, MAIN, HISTORY, SETTINGS, LOG, CAMERA }
 
     private var screen = Screen.MAIN
+    private lateinit var menuView: View
     private lateinit var mainView: View
+    private lateinit var pageMarkerView: LinearLayout
+    private lateinit var pageMarkerSegments: Array<View>
+    private lateinit var pageMarkerBadge: View
+    private var unreadReplyBadge = false
+    private var voiceRecording = false
     private lateinit var historyView: View
     private lateinit var settingsView: View
     private lateinit var logScreenView: View
     private lateinit var cameraView: View
     private lateinit var cameraPreview: TextureView
     private lateinit var cameraStatusView: TextView
-    private lateinit var shutterButton: TextView
+    private lateinit var shutterButton: FrameLayout
+    private lateinit var shutterIconView: ImageView
     private val cameraCapture by lazy { CameraCapture(this) }
     private var cameraFrontFacing = false
     /** Camera screen mode (0.15.2): false photo, true video. */
@@ -104,8 +112,8 @@ class MainActivity : Activity() {
     private var cameraRecordStartedAtMs = 0L
     private lateinit var cameraModePhotoButton: TextView
     private lateinit var cameraModeVideoButton: TextView
-    private lateinit var cameraFlipButton: TextView
-    private lateinit var cameraCancelButton: TextView
+    private lateinit var cameraFlipButton: FrameLayout
+    private lateinit var cameraCancelButton: FrameLayout
     private lateinit var logScroll: ScrollView
     private lateinit var historyList: LinearLayout
     private lateinit var historyScroll: ScrollView
@@ -115,10 +123,9 @@ class MainActivity : Activity() {
     /** Double-buffered video surfaces over the poster PNG. */
     private lateinit var avatarVideoViews: Array<TextureView>
     private lateinit var avatarBorderView: View
-    private lateinit var headsetIconView: TextView
+    private lateinit var headsetIconView: ImageView
     private lateinit var stateLabelView: TextView
     private lateinit var replyBubble: LinearLayout
-    private lateinit var bubbleSpacer: View
     private lateinit var replyView: TextView
     private lateinit var meterRow: LinearLayout
     private lateinit var recordingView: TextView
@@ -127,7 +134,8 @@ class MainActivity : Activity() {
     private lateinit var confirmPromptView: TextView
     private lateinit var a11yPromptView: TextView
     private lateinit var a11yPromptButton: Button
-    private lateinit var ttsButtonIcon: TextView
+    private lateinit var ttsButtonIcon: FrameLayout
+    private lateinit var ttsIconView: ImageView
     private lateinit var screensaverView: FrameLayout
     private lateinit var screensaverClock: TextView
     private lateinit var screensaverDate: TextView
@@ -146,7 +154,7 @@ class MainActivity : Activity() {
     private lateinit var headsetStateView: TextView
     private lateinit var headsetConnView: TextView
     private lateinit var accessibilityStateView: TextView
-    private lateinit var replySizeView: TextView
+    private lateinit var replyFontSizeView: TextView
     private lateinit var sideChatView: TextView
     private lateinit var ttsStateView: TextView
     private lateinit var speakAllStateView: TextView
@@ -204,6 +212,9 @@ class MainActivity : Activity() {
     /** True while motionTick.run is on the stack. */
     private var inMotionTick = false
 
+    private var flickDownX = 0f
+    private var flickDownY = 0f
+    private var flickConsumed = false
     private var sendQueueCount = 0
     private var runtime: GadgetRuntime? = null
     private var bound = false
@@ -256,13 +267,19 @@ class MainActivity : Activity() {
         override fun onWifiState(text: String) = runOnUiThread { wifiStateView.text = text }
         override fun onReply(text: String) = runOnUiThread {
             replyView.text = text
+            // 0.18.0: reply while on menu/settings stays put
+            // and badges the main dot (owner choice).
+            if (PagerPolicy.badgeOnReply(pageOf(screen))) {
+                unreadReplyBadge = true
+                refreshPageDots()
+            }
             noteInteraction()
             hideScreensaver()
             if (screen == Screen.HISTORY) rebuildHistory()
         }
         override fun onReplyCleared() = runOnUiThread {
-            // Voice start / side-chat switch (0.16.2): back
-            // to the placeholder instead of the stale reply.
+            // Voice start / side-chat switch (0.16.2): clear
+            // to empty instead of the stale reply (0.18.1).
             // No interaction/screensaver side effects: voice
             // start wakes via the recording meter, and a
             // chat switch is already a UI interaction.
@@ -293,6 +310,22 @@ class MainActivity : Activity() {
             active: Boolean, fraction: Float, elapsedMs: Long
         ) = runOnUiThread {
             meterRow.visibility = if (active) View.VISIBLE else View.GONE
+            // State label overlays the avatar bottom (0.18.4);
+            // lift it above the recording meter row.
+            if (::stateLabelView.isInitialized) {
+                (stateLabelView.layoutParams as?
+                    FrameLayout.LayoutParams)?.let { lp ->
+                    lp.bottomMargin = dp(if (active) 36 else 6)
+                    stateLabelView.layoutParams = lp
+                }
+            }
+            if (active && !voiceRecording &&
+                (screen == Screen.MENU || screen == Screen.SETTINGS)
+            ) {
+                // Recording start returns to main (0.18.0).
+                showScreen(Screen.MAIN)
+            }
+            voiceRecording = active
             if (active) {
                 // PTT / headset toggle wakes the screensaver.
                 noteInteraction()
@@ -447,7 +480,33 @@ class MainActivity : Activity() {
             }
             return true
         }
-        if (ev.action == MotionEvent.ACTION_DOWN) noteInteraction()
+        if (ev.action == MotionEvent.ACTION_DOWN) {
+            noteInteraction()
+            flickDownX = ev.rawX; flickDownY = ev.rawY
+            flickConsumed = false
+        }
+        // Horizontal flick paging (0.18.0). Only on pager
+        // pages, never while recording or in camera/history/
+        // log overlays. Decision on UP with PagerPolicy
+        // (horizontal >=48dp and >=2x vertical), so taps,
+        // long-press and vertical scrolls pass through; a
+        // consumed flick swallows UP so no click fires under it.
+        if (ev.action == MotionEvent.ACTION_UP && !flickConsumed &&
+            (screen == Screen.MENU || screen == Screen.MAIN ||
+                screen == Screen.SETTINGS) &&
+            !voiceRecording && avatarState != AvatarState.RECORDING
+        ) {
+            val target = PagerPolicy.target(
+                pageOf(screen),
+                ev.rawX - flickDownX, ev.rawY - flickDownY,
+                dp(48).toFloat()
+            )
+            if (target != null) {
+                flickConsumed = true
+                showScreen(screenOf(target))
+                return true
+            }
+        }
         return super.dispatchTouchEvent(ev)
     }
 
@@ -499,8 +558,15 @@ class MainActivity : Activity() {
     // ---------------------------------------------------------- prefs
     private fun uiPrefs() = getSharedPreferences("ui", Context.MODE_PRIVATE)
 
-    private fun replyFrameSize(): ReplyFrameSize =
-        ReplyFrameSize.fromPref(uiPrefs().getString("reply_frame_size", null))
+    private fun replyFontSize(): ReplyFontSize =
+        // 0.18.2: font size only (frame fixed at large).
+        // Fall back to the former reply_frame_size pref so
+        // an existing small/medium/large choice carries
+        // over as the same-named font size; default small.
+        ReplyFontSize.fromPref(
+            uiPrefs().getString("reply_font_size", null)
+                ?: uiPrefs().getString("reply_frame_size", null)
+        )
 
     private fun ttsEnabled(): Boolean =
         runtime?.isTtsEnabled() ?: uiPrefs().getBoolean("tts_enabled", true)
@@ -518,7 +584,7 @@ class MainActivity : Activity() {
     private fun refreshTtsUi() {
         if (!::ttsButtonIcon.isInitialized) return
         val on = ttsEnabled()
-        ttsButtonIcon.text = if (on) "🔊" else "🔇"
+        setIcon(ttsIconView, if (on) "ic_volume_up" else "ic_volume_off")
         ttsButtonIcon.background = circleBg(
             if (on) COLOR_ACCENT else COLOR_MUTED, filled = false
         )
@@ -998,9 +1064,11 @@ class MainActivity : Activity() {
             base == null -> "送信待ち${sendQueueCount}件"
             else -> "$base・送信待ち${sendQueueCount}件"
         }
-        // Hidden while idle; INVISIBLE keeps the layout still.
+        // Hidden while idle. Overlaid on the avatar bottom
+        // since 0.18.4, so showing it never moves the
+        // reply bubble or the square avatar.
         stateLabelView.visibility =
-            if (label == null) View.INVISIBLE else View.VISIBLE
+            if (label == null) View.GONE else View.VISIBLE
         if (label != null) stateLabelView.text = label
         stateLabelView.setTextColor(
             if (state == AvatarState.RECORDING) COLOR_RECORDING
@@ -1446,11 +1514,11 @@ class MainActivity : Activity() {
         if (!::shutterButton.isInitialized) return
         shutterButton.isEnabled = true
         shutterButton.alpha = 1f
-        shutterButton.text = when {
-            cameraRecording -> "⏹"
-            cameraVideoMode -> "🎥"
-            else -> "📷"
-        }
+        setIcon(shutterIconView, when {
+            cameraRecording -> "ic_stop"
+            cameraVideoMode -> "ic_videocam"
+            else -> "ic_photo_camera"
+        })
         shutterButton.contentDescription = when {
             cameraRecording -> "録画停止して送信"
             cameraVideoMode -> "録画開始"
@@ -1516,6 +1584,41 @@ class MainActivity : Activity() {
     }
 
     // ---------------------------------------------------------- screens
+    private fun pageOf(s: Screen): UiPage = when (s) {
+        Screen.MENU -> UiPage.MENU
+        Screen.SETTINGS, Screen.LOG -> UiPage.SETTINGS
+        else -> UiPage.MAIN
+    }
+
+    private fun screenOf(page: UiPage): Screen = when (page) {
+        UiPage.MENU -> Screen.MENU
+        UiPage.MAIN -> Screen.MAIN
+        UiPage.SETTINGS -> Screen.SETTINGS
+    }
+
+    /**
+     * Page marker (0.18.4): a thin segmented bar instead of
+     * dots, to save vertical height. Current page segment
+     * is accent, others muted; unread-reply badge is a
+     * small red dot after the bar.
+     */
+    private fun refreshPageDots() {
+        if (!::pageMarkerView.isInitialized) return
+        val page = pageOf(screen)
+        UiPage.values().forEachIndexed { i, p ->
+            pageMarkerSegments[i].background = roundedBg(
+                if (p == page) COLOR_ACCENT else COLOR_MUTED, 2f
+            )
+        }
+        pageMarkerBadge.visibility =
+            if (unreadReplyBadge && page != UiPage.MAIN)
+                View.VISIBLE else View.GONE
+        pageMarkerView.visibility =
+            if (screen == Screen.MENU || screen == Screen.MAIN ||
+                screen == Screen.SETTINGS
+            ) View.VISIBLE else View.GONE
+    }
+
     private fun showScreen(next: Screen) {
         val previous = screen
         screen = next
@@ -1529,6 +1632,9 @@ class MainActivity : Activity() {
             motionHandler.removeCallbacks(cameraRecordTicker)
             cameraCapture.close()
         }
+        if (next == Screen.MAIN) unreadReplyBadge = false
+        menuView.visibility =
+            if (next == Screen.MENU) View.VISIBLE else View.GONE
         mainView.visibility =
             if (next == Screen.MAIN) View.VISIBLE else View.GONE
         historyView.visibility =
@@ -1555,7 +1661,7 @@ class MainActivity : Activity() {
                 refreshCameraState()
                 refreshLocationState()
                 refreshTtsUi()
-                replySizeView.text = replyFrameSize().labelJa
+                replyFontSizeView.text = replyFontSize().labelJa
                 refreshSideChatSummary()
             }
             Screen.LOG -> {
@@ -1563,8 +1669,9 @@ class MainActivity : Activity() {
                 logScroll.post { logScroll.fullScroll(View.FOCUS_DOWN) }
             }
             Screen.CAMERA -> startCameraIfReady()
-            Screen.MAIN -> Unit
+            Screen.MAIN, Screen.MENU -> Unit
         }
+        refreshPageDots()
         // Video only plays on the main screen (0.14.0).
         if (next == Screen.MAIN) resumeAvatarVideo()
         else pauseAvatarVideo()
@@ -1790,42 +1897,81 @@ class MainActivity : Activity() {
         return bar
     }
 
+    /**
+     * Material Symbols vector drawable by resource name
+     * (0.18.5, res/drawable/ic_*.xml, Apache-2.0; see
+     * 64-MATERIAL-ICONS.md). No R class is generated by the
+     * manual build, so resolve by name and cache the ids.
+     */
+    private val iconResIds = mutableMapOf<String, Int>()
+
+    private fun iconResId(name: String): Int =
+        iconResIds.getOrPut(name) {
+            resources.getIdentifier(name, "drawable", packageName)
+        }
+
+    private fun setIcon(view: ImageView, name: String) {
+        view.setImageResource(iconResId(name))
+    }
+
+    private fun iconView(name: String, sizeDp: Int): ImageView =
+        ImageView(this).apply {
+            setIcon(this, name)
+            imageTintList = ColorStateList.valueOf(COLOR_TEXT)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            layoutParams = FrameLayout.LayoutParams(
+                dp(sizeDp), dp(sizeDp), Gravity.CENTER
+            )
+        }
+
     private fun roundButton(
         icon: String,
         caption: String,
         enabled: Boolean,
+        sizeDp: Int = 52,
+        showLabel: Boolean = false,
         onClick: () -> Unit
-    ): Pair<LinearLayout, TextView> {
+    ): Pair<LinearLayout, FrameLayout> {
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
             alpha = if (enabled) 1f else 0.35f
         }
-        val circle = TextView(this).apply {
-            text = icon
-            textSize = 22f
-            gravity = Gravity.CENTER
+        val circle = FrameLayout(this).apply {
             background = circleBg(COLOR_MUTED, filled = true)
             contentDescription = caption
             isEnabled = enabled
             if (enabled) {
                 isClickable = true
+                isFocusable = true
                 setOnClickListener { onClick() }
             }
         }
-        col.addView(circle, LinearLayout.LayoutParams(dp(52), dp(52)))
-        col.addView(TextView(this).apply {
-            text = caption
-            textSize = 10f
-            setTextColor(COLOR_MUTED)
-            gravity = Gravity.CENTER
-            maxLines = 1
-            ellipsize = android.text.TextUtils.TruncateAt.END
-            includeFontPadding = false
-        }, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT
-        ))
+        // Icon about half the circle, like the old emoji.
+        circle.addView(iconView(icon, sizeDp * 55 / 100))
+        col.addView(circle, LinearLayout.LayoutParams(dp(sizeDp), dp(sizeDp)))
+        // No visible caption since 0.18.1 on the main page
+        // (owner: labels unnecessary); the left menu shows
+        // one under each icon since 0.18.6 (owner: menu
+        // icons read better with labels). [caption] also
+        // remains the circle's contentDescription.
+        if (showLabel) {
+            col.addView(
+                TextView(this).apply {
+                    text = caption
+                    textSize = 12f
+                    setTextColor(COLOR_TEXT)
+                    gravity = Gravity.CENTER
+                    maxLines = 1
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                    includeFontPadding = false
+                },
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(6) }
+            )
+        }
         return col to circle
     }
 
@@ -1834,18 +1980,56 @@ class MainActivity : Activity() {
         val root = FrameLayout(this).apply {
             setBackgroundColor(COLOR_BG)
         }
+        menuView = buildMenuView()
         mainView = buildMainView()
         historyView = buildHistoryView()
         settingsView = buildSettingsView()
         logScreenView = buildLogView()
         cameraView = buildCameraView()
+        root.addView(menuView, matchParent())
         root.addView(mainView, matchParent())
         root.addView(historyView, matchParent())
         root.addView(settingsView, matchParent())
         root.addView(logScreenView, matchParent())
         root.addView(cameraView, matchParent())
+        pageMarkerView = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            contentDescription = "ページ"
+        }
+        pageMarkerSegments = Array(UiPage.values().size) {
+            View(this).also { seg ->
+                pageMarkerView.addView(
+                    seg,
+                    LinearLayout.LayoutParams(
+                        dp(20), dp(MainLayout.PAGE_MARKER_HEIGHT_DP)
+                    ).apply {
+                        leftMargin = dp(2); rightMargin = dp(2)
+                    }
+                )
+            }
+        }
+        pageMarkerBadge = View(this).apply {
+            background = roundedBg(COLOR_RECORDING, 4f)
+            visibility = View.GONE
+        }
+        pageMarkerView.addView(
+            pageMarkerBadge,
+            LinearLayout.LayoutParams(dp(7), dp(7)).apply {
+                leftMargin = dp(4)
+            }
+        )
+        root.addView(
+            pageMarkerView,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            ).apply { bottomMargin = dp(2) }
+        )
         screensaverView = buildScreensaverView()
         root.addView(screensaverView, matchParent())
+        menuView.visibility = View.GONE
         historyView.visibility = View.GONE
         settingsView.visibility = View.GONE
         logScreenView.visibility = View.GONE
@@ -1855,6 +2039,7 @@ class MainActivity : Activity() {
         setAvatar(AvatarState.DARK)
         refreshBatteryOptSummary()
         refreshTtsUi()
+        refreshPageDots()
     }
 
     private fun matchParent() = FrameLayout.LayoutParams(
@@ -1862,13 +2047,53 @@ class MainActivity : Activity() {
         FrameLayout.LayoutParams.MATCH_PARENT
     )
 
+    /** Left page (0.18.0): low-frequency icon menu. */
+    private fun buildMenuView(): View {
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(16), dp(48), dp(16), dp(16))
+        }
+        col.addView(TextView(this).apply {
+            text = "メニュー"
+            textSize = 18f
+            setTextColor(COLOR_TEXT)
+            setTypeface(typeface, Typeface.BOLD)
+            gravity = Gravity.CENTER
+        })
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setPadding(0, dp(32), 0, 0)
+        }
+        val (chatBtn, _) = roundButton(
+            "ic_chat", "チャット切替", true, 64, showLabel = true
+        ) {
+            showSideChatPicker()
+        }
+        // Note placeholder until the Note feature lands (TODO).
+        val (noteBtn, _) = roundButton(
+            "ic_speech_to_text", "Note（準備中）", false, 64, showLabel = true
+        ) {}
+        for (btn in listOf(chatBtn, noteBtn)) {
+            row.addView(
+                btn,
+                LinearLayout.LayoutParams(
+                    0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+                ).apply { gravity = Gravity.TOP }
+            )
+        }
+        col.addView(row)
+        return col
+    }
+
     private fun buildMainView(): View {
         val frame = FrameLayout(this)
         val main = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
         }
 
-        // Avatar, large (weight-shared with the reply bubble).
+        // Avatar: original square, full width (0.18.3).
         avatarView = ImageView(this).apply {
             scaleType = ImageView.ScaleType.CENTER_CROP
             adjustViewBounds = false
@@ -1908,7 +2133,7 @@ class MainActivity : Activity() {
         // Black panel (0.14.0): clips are pure-black
         // background. UI background is pure black too
         // since 0.14.2, so no rectangle edge shows.
-        val avatarFrame = FrameLayout(this).apply {
+        val avatarFrame = SquareFrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
             // Touch reaction (0.14.3): tap while idle plays
             // the petted clip once, then back to idle.
@@ -1953,23 +2178,36 @@ class MainActivity : Activity() {
                 Gravity.BOTTOM
             )
         )
-        main.addView(
-            avatarFrame,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, 0, AVATAR_WEIGHT
-            )
-        )
-
-        // State label under the avatar, hidden while idle.
+        // State label (0.18.4): overlaid at the avatar's
+        // bottom edge instead of a reserved row under it,
+        // so there is no gap before the reply bubble and
+        // the layout never shifts. Pill background keeps it
+        // readable over the clip; lifted above the meter
+        // row while recording (onRecordingLevel).
         stateLabelView = TextView(this).apply {
             textSize = 14f
             gravity = Gravity.CENTER
-            visibility = View.INVISIBLE
+            visibility = View.GONE
+            setPadding(dp(10), dp(2), dp(10), dp(2))
+            background = roundedBg(0xAA000000.toInt(), 12f)
+            isClickable = false
         }
-        main.addView(
+        avatarFrame.addView(
             stateLabelView,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            ).apply { bottomMargin = dp(6) }
+        )
+        // Height == width via SquareFrameLayout.onMeasure;
+        // the reply bubble (weight 1 below) adapts to the
+        // remaining space instead of squeezing the avatar.
+        main.addView(
+            avatarFrame,
             LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(24)
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
             )
         )
 
@@ -2009,7 +2247,8 @@ class MainActivity : Activity() {
         }
         main.addView(confirmButton)
 
-        // Reply bubble; tap -> chat history.
+        // Reply bubble; long-press copies (0.18.1: history
+        // moved to its own bottom-left button).
         replyView = TextView(this).apply {
             text = ReplyBubble.PLACEHOLDER
             setTextColor(COLOR_TEXT)
@@ -2017,10 +2256,10 @@ class MainActivity : Activity() {
         val replyScroll = ScrollView(this)
         replyScroll.addView(replyView)
         // 0.13.1: the ScrollView (and its TextView) consumed
-        // every tap inside the bubble, so the bubble's click
-        // listener only fired on its padding. Detect a tap
-        // (small move, short press) on the scroll surface
-        // itself; real scroll drags still scroll.
+        // every tap inside the bubble. Detect a long press
+        // (small move, held) on the scroll surface itself;
+        // real scroll drags still scroll. Short taps do
+        // nothing since 0.18.1 (history has its own button).
         var downX = 0f; var downY = 0f; var downAt = 0L
         // Registered on the ScrollView only, in raw (screen)
         // coordinates (0.13.10): the old dual registration on
@@ -2029,7 +2268,7 @@ class MainActivity : Activity() {
         // TextView is not clickable, so touches fall through
         // to the ScrollView's listener; returning false keeps
         // real scroll drags scrolling.
-        val tapToHistory = View.OnTouchListener { _, ev ->
+        val longPressCopy = View.OnTouchListener { _, ev ->
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     downX = ev.rawX; downY = ev.rawY
@@ -2044,11 +2283,9 @@ class MainActivity : Activity() {
                             SystemClock.uptimeMillis() - downAt
                         if (moved < dp(12) && heldMs >= 500) {
                             // Long-press copies the reply
-                            // (0.13.4); tap still opens history.
+                            // (0.13.4). Empty bubble: copyText
+                            // no-ops.
                             copyText(replyView.text.toString())
-                        } else if (moved < dp(12) && heldMs < 400) {
-                            Log.i("AtomGadget", "ui: history open")
-                            showScreen(Screen.HISTORY)
                         }
                     }
                     downAt = 0L
@@ -2057,17 +2294,18 @@ class MainActivity : Activity() {
             }
             false
         }
-        replyScroll.setOnTouchListener(tapToHistory)
+        replyScroll.setOnTouchListener(longPressCopy)
         replyBubble = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = roundedBg(COLOR_BUBBLE, 18f)
-            setPadding(dp(14), dp(10), dp(14), dp(10))
-            isClickable = true
-            contentDescription = "返信（タップで履歴、長押しでコピー）"
-            setOnClickListener {
-                Log.i("AtomGadget", "ui: history open")
-                showScreen(Screen.HISTORY)
-            }
+            // Bottom padding keeps text above the overlaid
+            // bottom buttons while the bubble background
+            // extends behind them to the screen bottom.
+            setPadding(
+                dp(12), dp(10), dp(12),
+                dp(MainLayout.REPLY_BOTTOM_PADDING_DP)
+            )
+            contentDescription = "返信（長押しでコピー）"
         }
         replyBubble.addView(
             replyScroll,
@@ -2081,60 +2319,73 @@ class MainActivity : Activity() {
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
             ).apply {
-                leftMargin = dp(10); rightMargin = dp(10)
-                topMargin = dp(4); bottomMargin = dp(4)
+                // Minimal margins on all sides (0.18.4).
+                leftMargin = dp(MainLayout.REPLY_SIDE_MARGIN_DP)
+                rightMargin = dp(MainLayout.REPLY_SIDE_MARGIN_DP)
+                topMargin = dp(MainLayout.AVATAR_REPLY_GAP_DP)
+                bottomMargin = 0
             }
         )
-        // Spacer absorbs what a small bubble does not use, so
-        // changing the frame size never resizes the avatar.
-        bubbleSpacer = View(this)
-        main.addView(
-            bubbleSpacer,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, 0, 0.01f
-            )
-        )
-        // After the spacer exists (0.13.10, review #6): calling
-        // this before bubbleSpacer was added left its weight at
-        // the 0.01f placeholder until the size was first
-        // changed in settings, so the avatar started oversized.
-        applyReplyFrameSize()
+        applyReplyFontSize()
 
-        // Bottom round buttons: settings / chat / camera / TTS.
-        val bottom = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            setPadding(0, dp(4), 0, dp(8))
+        // Bottom (0.18.0): large camera centered, TTS right.
+        // Settings/chat moved to the flick pages. History
+        // button bottom-left since 0.18.1 (was bubble tap).
+        // Overlaid on the reply bubble (0.18.4): the bubble
+        // background runs behind the buttons to the screen
+        // bottom; its bottom padding keeps text clear.
+        val bottom = FrameLayout(this).apply {
+            setPadding(dp(10), dp(4), dp(10), dp(8))
         }
-        val (settingsBtn, _) = roundButton("⚙", "設定", true) {
-            showScreen(Screen.SETTINGS)
+        val (historyBtn, _) = roundButton("ic_history", "履歴", true) {
+            Log.i("AtomGadget", "ui: history open")
+            showScreen(Screen.HISTORY)
         }
-        val (chatBtn, _) = roundButton("💬", "チャット切替", true) {
-            showSideChatPicker()
-        }
-        val (cameraBtn, _) = roundButton("📷", "カメラ", true) {
+        val (cameraBtn, _) = roundButton("ic_photo_camera", "カメラ", true, 72) {
             openCameraScreen()
         }
-        val (ttsBtn, ttsIcon) = roundButton("🔊", "読み上げ", true) {
+        val (ttsBtn, ttsCircle) = roundButton("ic_volume_up", "読み上げ", true) {
             setTtsEnabled(!ttsEnabled())
         }
-        ttsButtonIcon = ttsIcon
-        for (btn in listOf(settingsBtn, chatBtn, cameraBtn, ttsBtn)) {
-            bottom.addView(
-                btn,
-                LinearLayout.LayoutParams(
-                    0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
-                ).apply { gravity = Gravity.TOP }
+        ttsButtonIcon = ttsCircle
+        ttsIconView = ttsCircle.getChildAt(0) as ImageView
+        bottom.addView(
+            historyBtn,
+            FrameLayout.LayoutParams(
+                dp(64), FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.START or Gravity.BOTTOM
             )
-        }
-        main.addView(bottom)
+        )
+        bottom.addView(
+            cameraBtn,
+            FrameLayout.LayoutParams(
+                dp(96), FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER_HORIZONTAL or Gravity.BOTTOM
+            )
+        )
+        bottom.addView(
+            ttsBtn,
+            FrameLayout.LayoutParams(
+                dp(64), FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.END or Gravity.BOTTOM
+            )
+        )
         frame.addView(main, matchParent())
+        frame.addView(
+            bottom,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM
+            )
+        )
 
         // Headset-connected icon, top-left.
-        headsetIconView = TextView(this).apply {
-            text = "🎧"
-            textSize = 15f
-            gravity = Gravity.CENTER
+        headsetIconView = ImageView(this).apply {
+            setIcon(this, "ic_headphones")
+            imageTintList = ColorStateList.valueOf(COLOR_TEXT)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            setPadding(dp(6), dp(6), dp(6), dp(6))
             background = circleBg(COLOR_ACCENT, filled = true)
             contentDescription = "イヤホン接続中"
             visibility = View.INVISIBLE
@@ -2148,26 +2399,15 @@ class MainActivity : Activity() {
         return frame
     }
 
-    private fun applyReplyFrameSize() {
+    private fun applyReplyFontSize() {
         if (!::replyBubble.isInitialized) return
-        val size = replyFrameSize()
+        val size = replyFontSize()
         replyView.textSize = size.textSp
-        // Bubble shares the flexible height with the avatar by
-        // weight, so small/medium/large scale on any screen and
-        // the prompt/confirm rows can still take their space.
-        val lp = replyBubble.layoutParams as LinearLayout.LayoutParams
-        lp.weight = size.heightFraction * 100f
-        replyBubble.layoutParams = lp
-        if (::bubbleSpacer.isInitialized) {
-            val sp = bubbleSpacer.layoutParams as LinearLayout.LayoutParams
-            sp.weight = maxOf(
-                0.01f,
-                ReplyFrameSize.LARGE.heightFraction * 100f - lp.weight
-            )
-            bubbleSpacer.layoutParams = sp
-        }
-        if (::replySizeView.isInitialized) {
-            replySizeView.text = size.labelJa
+        // Frame height adapts to the space under the square
+        // avatar (0.18.3, weight 1 in buildMainView); only
+        // the font size is selectable.
+        if (::replyFontSizeView.isInitialized) {
+            replyFontSizeView.text = size.labelJa
         }
     }
 
@@ -2230,25 +2470,20 @@ class MainActivity : Activity() {
             setPadding(dp(8), dp(10), dp(8), dp(14))
         }
         fun cameraAction(icon: String, caption: String, onClick: () -> Unit) =
-            TextView(this).apply {
-                text = icon
-                textSize = 22f
-                gravity = Gravity.CENTER
+            FrameLayout(this).apply {
                 background = circleBg(COLOR_MUTED, filled = true)
                 contentDescription = caption
                 isClickable = true
                 isFocusable = true
                 setOnClickListener { onClick() }
+                addView(iconView(icon, 28))
             }
-        cameraCancelButton = cameraAction("✕", "キャンセル") {
+        cameraCancelButton = cameraAction("ic_close", "キャンセル") {
             // Mid-record cancel discards (showScreen closes
             // the camera without sending).
             showScreen(Screen.MAIN)
         }
-        shutterButton = TextView(this).apply {
-            text = "📷"
-            textSize = 30f
-            gravity = Gravity.CENTER
+        shutterButton = FrameLayout(this).apply {
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
                 setColor(COLOR_ACCENT)
@@ -2258,8 +2493,13 @@ class MainActivity : Activity() {
             isClickable = true
             isFocusable = true
             setOnClickListener { onShutterTapped() }
+            shutterIconView = iconView("ic_photo_camera", 40)
+            // Dark glyph on the accent-filled shutter circle.
+            shutterIconView.imageTintList =
+                ColorStateList.valueOf(Color.BLACK)
+            addView(shutterIconView)
         }
-        cameraFlipButton = cameraAction("🔄", "カメラ切替") {
+        cameraFlipButton = cameraAction("ic_cameraswitch", "カメラ切替") {
             if (cameraRecording) return@cameraAction
             cameraFrontFacing = !cameraFrontFacing
             cameraCapture.close()
@@ -2376,7 +2616,7 @@ class MainActivity : Activity() {
         col.addView(headerBar("設定"))
         val list = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(0, 0, 0, dp(16))
+            setPadding(0, 0, 0, dp(12))
         }
         val scroll = ScrollView(this)
         scroll.addView(list)
@@ -2470,13 +2710,13 @@ class MainActivity : Activity() {
         }
 
         list.addView(sectionHeader("表示・音声"))
-        replySizeView = settingRow(
-            list, "返信枠サイズ", replyFrameSize().labelJa
+        replyFontSizeView = settingRow(
+            list, "返信文字サイズ", replyFontSize().labelJa
         ) {
-            val next = replyFrameSize().next()
+            val next = replyFontSize().next()
             uiPrefs().edit()
-                .putString("reply_frame_size", next.prefValue).apply()
-            applyReplyFrameSize()
+                .putString("reply_font_size", next.prefValue).apply()
+            applyReplyFontSize()
         }
         ttsStateView = settingRow(list, "読み上げ（TTS）", "ON") {
             setTtsEnabled(!ttsEnabled())
@@ -2700,9 +2940,6 @@ class MainActivity : Activity() {
         private const val REQ_ENABLE_BT = 2
         private const val REQ_CAMERA = 3
 
-        // Avatar vs reply-bubble flexible-height share.
-        private const val AVATAR_WEIGHT = 55f
-
         // Dark palette (0.13.0).
         private val COLOR_BG = Color.BLACK // pure black: matches avatar video background (0.14.2)
         private val COLOR_SURFACE = Color.rgb(0x1E, 0x2A, 0x33)
@@ -2720,6 +2957,25 @@ class MainActivity : Activity() {
          *  face. Set on screen-off, consumed on resume. */
         @Volatile
         private var screenWasOff = false
+    }
+
+    /**
+     * Avatar frame (0.18.3): always square — measured height
+     * equals measured width, restoring the original avatar
+     * size. The reply bubble below takes the rest.
+     */
+    private class SquareFrameLayout(context: Context) :
+        FrameLayout(context) {
+        override fun onMeasure(
+            widthMeasureSpec: Int, heightMeasureSpec: Int
+        ) {
+            val width = MeasureSpec.getSize(widthMeasureSpec)
+            val square = MeasureSpec.makeMeasureSpec(
+                MainLayout.avatarHeightPx(width),
+                MeasureSpec.EXACTLY
+            )
+            super.onMeasure(widthMeasureSpec, square)
+        }
     }
 
     /**

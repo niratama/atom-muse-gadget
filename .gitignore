@@ -21,3 +21,6 @@ app/local.properties
 # sanoTTS-jp spike binaries (record 54; app/fetch-sanotts.sh)
 app/sanotts/
 app/.manual-build/
+
+# VOICEVOX spike binaries (branch voicevox-spike; app/fetch-voicevox.sh there)
+app/voicevox/

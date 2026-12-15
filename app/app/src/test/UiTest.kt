@@ -40,22 +40,67 @@ fun main() {
     check("history reply-only default",
         ChatTurn(1L, "x").userText == null)
 
-    // Reply frame size setting.
-    check("frame size from pref",
-        ReplyFrameSize.fromPref("small") == ReplyFrameSize.SMALL &&
-        ReplyFrameSize.fromPref("large") == ReplyFrameSize.LARGE)
-    check("frame size default medium",
-        ReplyFrameSize.fromPref(null) == ReplyFrameSize.MEDIUM &&
-        ReplyFrameSize.fromPref("bogus") == ReplyFrameSize.MEDIUM)
-    check("frame size cycle",
-        ReplyFrameSize.SMALL.next() == ReplyFrameSize.MEDIUM &&
-        ReplyFrameSize.MEDIUM.next() == ReplyFrameSize.LARGE &&
-        ReplyFrameSize.LARGE.next() == ReplyFrameSize.SMALL)
-    check("frame size grows",
-        ReplyFrameSize.SMALL.textSp < ReplyFrameSize.MEDIUM.textSp &&
-        ReplyFrameSize.MEDIUM.textSp < ReplyFrameSize.LARGE.textSp &&
-        ReplyFrameSize.SMALL.heightFraction <
-            ReplyFrameSize.LARGE.heightFraction)
+    // Reply font size setting (0.18.2: font selectable,
+    // default small; frame adapts since 0.18.3).
+    check("font size from pref",
+        ReplyFontSize.fromPref("small") == ReplyFontSize.SMALL &&
+        ReplyFontSize.fromPref("medium") == ReplyFontSize.MEDIUM &&
+        ReplyFontSize.fromPref("large") == ReplyFontSize.LARGE)
+    check("font size default small",
+        ReplyFontSize.fromPref(null) == ReplyFontSize.SMALL &&
+        ReplyFontSize.fromPref("bogus") == ReplyFontSize.SMALL &&
+        ReplyFontSize.SMALL.textSp == 15f)
+    check("font size cycle",
+        ReplyFontSize.SMALL.next() == ReplyFontSize.MEDIUM &&
+        ReplyFontSize.MEDIUM.next() == ReplyFontSize.LARGE &&
+        ReplyFontSize.LARGE.next() == ReplyFontSize.SMALL)
+    check("font size grows",
+        ReplyFontSize.SMALL.textSp < ReplyFontSize.MEDIUM.textSp &&
+        ReplyFontSize.MEDIUM.textSp < ReplyFontSize.LARGE.textSp)
+
+    // Pager flick (0.18.0): horizontal-dominant only, no wrap.
+    check("pager left flick to settings",
+        PagerPolicy.target(UiPage.MAIN, -100f, 10f, 48f) == UiPage.SETTINGS)
+    check("pager right flick to menu",
+        PagerPolicy.target(UiPage.MAIN, 100f, -10f, 48f) == UiPage.MENU)
+    check("pager back to main",
+        PagerPolicy.target(UiPage.MENU, -100f, 0f, 48f) == UiPage.MAIN &&
+        PagerPolicy.target(UiPage.SETTINGS, 100f, 0f, 48f) == UiPage.MAIN)
+    check("pager ends do not wrap",
+        PagerPolicy.target(UiPage.MENU, 100f, 0f, 48f) == null &&
+        PagerPolicy.target(UiPage.SETTINGS, -100f, 0f, 48f) == null)
+    check("pager tap ignored",
+        PagerPolicy.target(UiPage.MAIN, 10f, 2f, 48f) == null)
+    check("pager vertical scroll ignored",
+        PagerPolicy.target(UiPage.SETTINGS, -60f, 80f, 48f) == null &&
+        PagerPolicy.target(UiPage.MAIN, -90f, 60f, 48f) == null)
+    check("pager exactly 2x counts",
+        PagerPolicy.target(UiPage.MAIN, -100f, 50f, 48f) == UiPage.SETTINGS)
+    check("pager badge off-main only",
+        PagerPolicy.badgeOnReply(UiPage.MENU) &&
+        PagerPolicy.badgeOnReply(UiPage.SETTINGS) &&
+        !PagerPolicy.badgeOnReply(UiPage.MAIN))
+    check("reply font sizes",
+        ReplyFontSize.SMALL.textSp == 15f &&
+        ReplyFontSize.MEDIUM.textSp == 18f &&
+        ReplyFontSize.LARGE.textSp == 20f)
+    // 0.18.3: avatar back to original square; reply frame
+    // takes the remaining height.
+    check("avatar square height",
+        MainLayout.avatarHeightPx(240) == 240 &&
+        MainLayout.avatarHeightPx(0) == 0 &&
+        MainLayout.avatarHeightPx(-5) == 0)
+    // 0.18.4: no gap between avatar and reply bubble.
+    check("avatar-reply gap is zero",
+        MainLayout.AVATAR_REPLY_GAP_DP == 0)
+    check("reply margins minimal, text clears buttons",
+        MainLayout.REPLY_SIDE_MARGIN_DP <= 4 &&
+        MainLayout.REPLY_BOTTOM_PADDING_DP >= 72 + 8 &&
+        MainLayout.PAGE_MARKER_HEIGHT_DP in 2..4)
+    check("reply frame adapts to remainder",
+        MainLayout.replyHeightPx(432, 240, 120) == 72 &&
+        MainLayout.replyHeightPx(432, 240, 432) == 0 &&
+        MainLayout.replyHeightPx(300, 240, 120) == 0)
 
     // Brightness policy.
     check("brightness recording bright",
@@ -211,14 +256,14 @@ fun main() {
             SideChatList.PROMPT.contains("[{\"name\""))
     }
 
-    // Reply bubble empty state (0.16.2)
+    // Reply bubble empty state (0.16.2, emptied 0.18.1)
     run {
-        check("bubble placeholder when empty",
-            ReplyBubble.displayText("") == ReplyBubble.PLACEHOLDER)
+        check("bubble empty when cleared",
+            ReplyBubble.displayText("") == "")
         check("bubble reply passthrough",
             ReplyBubble.displayText("こんにちは") == "こんにちは")
-        check("bubble placeholder non-empty",
-            ReplyBubble.PLACEHOLDER.isNotEmpty())
+        check("bubble placeholder empty",
+            ReplyBubble.PLACEHOLDER.isEmpty())
     }
 
     println("ui: $checks checks, failures=$failures")
