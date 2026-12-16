@@ -40,7 +40,8 @@ import javax.net.ssl.HttpsURLConnection
 class WifiSession(
     private val config: () -> Config?,
     private val registerMessage: (String) -> Map<String, Any?>,
-    private val invokeHandler: (String) -> Any?,
+    // Command name + params object (0.18.13 params plumbing).
+    private val invokeHandler: (String, Map<String, Any?>) -> Any?,
     private val storeWifiTokens: (access: String, refresh: String) -> Unit,
     private val onState: (up: Boolean, detail: String) -> Unit,
     // (reply text, own-turn user utterance or null) — the
@@ -1213,7 +1214,10 @@ class WifiSession(
             }
             method == "link.invoke" -> {
                 val name = msg["command"] as? String ?: ""
-                val payload = invokeHandler(name)
+                @Suppress("UNCHECKED_CAST")
+                val params = msg["params"] as? Map<String, Any?>
+                    ?: emptyMap()
+                val payload = invokeHandler(name, params)
                 val result: Map<String, Any?> = if (payload != null) {
                     linkedMapOf(
                         "method" to "link.result", "id" to msg["id"],
@@ -1470,7 +1474,7 @@ class WifiSession(
         private const val HISTORY_TIMEOUT_MS = 30_000L
         // Kept in step with GadgetRuntime.VERSION by hand (this
         // file stays Android-free for the JVM tests).
-        private const val USER_AGENT = "atomgadget/0.18.11 (Unihertz Atom; Android 9)"
+        private const val USER_AGENT = "atomgadget/0.18.13 (Unihertz Atom; Android 9)"
         private const val PING_INTERVAL_MS = 20_000L
         private const val MAX_REDIRECTS = 5
         private const val MAX_CONTROL_MESSAGE_BYTES = 256 * 1024

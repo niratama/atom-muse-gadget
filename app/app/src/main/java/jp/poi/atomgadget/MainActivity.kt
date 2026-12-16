@@ -27,6 +27,7 @@ import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
 import android.media.MediaPlayer
+import android.location.LocationManager
 import android.net.Uri
 import android.nfc.NdefRecord
 import android.nfc.NfcAdapter
@@ -49,6 +50,7 @@ import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
 import android.view.inputmethod.InputMethodManager
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
@@ -121,12 +123,25 @@ import java.util.Locale
  * same selection list (was two bare buttons / an
  * immediate-action row). Summaries are short Japanese
  * like the other rows; the token value is never shown.
+ *
+ * 0.18.12: area (geofence) reminders — settings list +
+ * registration dialog (name, centre typed or current
+ * location, radius 200/300/500 m, reminder text, once).
+ * Monitoring itself lives in the runtime
+ * (GeofenceMonitor), so it fires screen-off; coordinates
+ * are shown only in the edit dialog, never logged.
+ *
+ * 0.18.13: alarms — settings list (view/cancel; set by
+ * voice via alarm.set) and a ringing overlay with
+ * stop / snooze (5 min). Ringing lives in the runtime;
+ * PTT / headset button also stop it.
  */
 class MainActivity : Activity() {
 
     private enum class Screen {
         MENU, MAIN, HISTORY, SETTINGS, LOG, CAMERA,
-        CHAT_PICKER, NFC_LIST, SETTING_CHOICE, TOKEN_INPUT
+        CHAT_PICKER, NFC_LIST, SETTING_CHOICE, TOKEN_INPUT,
+        GEOFENCE_LIST, ALARM_LIST
     }
 
     private var screen = Screen.MAIN
@@ -142,6 +157,16 @@ class MainActivity : Activity() {
     private lateinit var nfcListView: View
     private lateinit var nfcList: LinearLayout
     private lateinit var nfcListScroll: ScrollView
+    private lateinit var geofenceListView: View
+    private lateinit var geofenceList: LinearLayout
+    private lateinit var geofenceListScroll: ScrollView
+    private lateinit var alarmListView: View
+    private lateinit var alarmList: LinearLayout
+    private lateinit var alarmListScroll: ScrollView
+    /** Ringing overlay (0.18.13), above every screen. */
+    private lateinit var alarmRingingView: View
+    private lateinit var alarmRingingLabel: TextView
+    private lateinit var alarmRingingTime: TextView
     private lateinit var settingChoiceView: View
     private lateinit var settingChoiceTitle: TextView
     private lateinit var settingChoiceList: LinearLayout
@@ -224,6 +249,8 @@ class MainActivity : Activity() {
     private lateinit var ttsPitchView: TextView
     private lateinit var ttsRateView: TextView
     private lateinit var nfcStateView: TextView
+    private lateinit var geofenceStateView: TextView
+    private lateinit var alarmStateView: TextView
     private lateinit var serviceStateView: TextView
     private lateinit var tokenInput: EditText
 
@@ -317,6 +344,8 @@ class MainActivity : Activity() {
             setAvatar(rt.avatarState)
             setConfirmEnabled(rt.confirmEnabled)
             refreshTtsUi()
+            refreshAlarmSummary()
+            showAlarmRinging(rt.ringingAlarm)
             if (screen == Screen.HISTORY) rebuildHistory()
         }
 
@@ -395,6 +424,12 @@ class MainActivity : Activity() {
             sendQueueCount = count
             updateStateLabel(avatarState)
         }
+        override fun onAlarmsChanged() = runOnUiThread {
+            refreshAlarmSummary()
+            if (screen == Screen.ALARM_LIST) rebuildAlarmList()
+        }
+        override fun onAlarmRinging(entry: Alarm.Entry?) =
+            runOnUiThread { showAlarmRinging(entry) }
         override fun onRecordingLevel(
             active: Boolean, fraction: Float, elapsedMs: Long
         ) = runOnUiThread {
@@ -412,6 +447,8 @@ class MainActivity : Activity() {
                 (screen == Screen.MENU || screen == Screen.SETTINGS ||
                     screen == Screen.CHAT_PICKER ||
                     screen == Screen.NFC_LIST ||
+                    screen == Screen.GEOFENCE_LIST ||
+                    screen == Screen.ALARM_LIST ||
                     screen == Screen.SETTING_CHOICE ||
                     screen == Screen.TOKEN_INPUT)
             ) {
@@ -508,6 +545,7 @@ class MainActivity : Activity() {
         refreshLocationState()
         refreshTtsUi()
         refreshNfcSummary()
+        refreshGeofenceSummary()
         if (screen == Screen.CAMERA) startCameraIfReady()
         enableNfcReader()
     }
@@ -761,6 +799,490 @@ class MainActivity : Activity() {
                 showNfcEditDialog(e.uidKey, e, null, 0, null)
             })
         }
+    }
+
+    // ---- Area reminders (0.18.12, record 71) ----
+    // Registry in ui prefs (same key the runtime monitor
+    // reads); every edit saves + asks the runtime to
+    // reconcile its subscription. Coordinates appear only
+    // in the edit dialog fields, never in logs or the list.
+
+    private fun geofenceEntries(): List<Geofence.Entry> =
+        Geofence.parse(
+            uiPrefs().getString("geofence_reminders", null)
+        )
+
+    private fun saveGeofenceEntries(
+        entries: List<Geofence.Entry>
+    ) {
+        uiPrefs().edit()
+            .putString(
+                "geofence_reminders",
+                Geofence.serialize(entries)
+            )
+            .apply()
+        refreshGeofenceSummary()
+        if (::geofenceList.isInitialized &&
+            screen == Screen.GEOFENCE_LIST
+        ) {
+            rebuildGeofenceList()
+        }
+        runtime?.refreshGeofence()
+    }
+
+    private fun refreshGeofenceSummary() {
+        if (!::geofenceStateView.isInitialized) return
+        geofenceStateView.text =
+            Geofence.summary(geofenceEntries())
+    }
+
+    /** Settings > エリアリマインダー: full-screen list. */
+    private fun showGeofenceList() {
+        listReturnScreen = Screen.SETTINGS
+        showScreen(Screen.GEOFENCE_LIST)
+    }
+
+    private fun rebuildGeofenceList() {
+        if (!::geofenceList.isInitialized) return
+        geofenceList.removeAllViews()
+        val entries = geofenceEntries()
+        geofenceList.addView(listRow(
+            title = "＋ 新規登録",
+            subtitle = "名前・中心・半径・リマインド文",
+            selected = false
+        ) {
+            showGeofenceEditDialog(null)
+        })
+        if (entries.isEmpty()) {
+            geofenceList.addView(listEmptyText(
+                "まだ登録がありません。\n\n" +
+                    "エリアに入ると、定型文を現在のチャットへ" +
+                    "送ってリマインドを返してもらいます。" +
+                    "中心座標は端末内だけに保存され、" +
+                    "送信文とログには出しません。" +
+                    "有効なエリアがある間だけ位置を見ます。"
+            ))
+            return
+        }
+        for (e in entries) {
+            geofenceList.addView(listRow(
+                title = e.name,
+                subtitle = Geofence.listSubtitle(e),
+                selected = e.enabled
+            ) {
+                showGeofenceEditDialog(e)
+            })
+        }
+    }
+
+    // ---- Alarms (0.18.13, record 72) ----
+    // Set by voice (alarm.set invoke); here the owner
+    // views and cancels. Registry is ui prefs "alarms",
+    // the same store the runtime schedules from; cancel
+    // goes through the runtime so AlarmManager and a
+    // ringing alarm stay consistent.
+
+    private fun alarmEntries(): List<Alarm.Entry> =
+        runtime?.alarms() ?: Alarm.parse(
+            uiPrefs().getString("alarms", null)
+        )
+
+    private fun alarmTimeFormat(): (Long) -> String {
+        val fmt = SimpleDateFormat("M/d HH:mm", Locale.JAPAN)
+        return { ms -> fmt.format(Date(ms)) }
+    }
+
+    private fun refreshAlarmSummary() {
+        if (!::alarmStateView.isInitialized) return
+        alarmStateView.text =
+            Alarm.summary(alarmEntries(), alarmTimeFormat())
+    }
+
+    /** Settings > アラーム: full-screen list. */
+    private fun showAlarmList() {
+        listReturnScreen = Screen.SETTINGS
+        showScreen(Screen.ALARM_LIST)
+    }
+
+    private fun rebuildAlarmList() {
+        if (!::alarmList.isInitialized) return
+        alarmList.removeAllViews()
+        val entries = alarmEntries()
+        if (entries.isEmpty()) {
+            alarmList.addView(listEmptyText(
+                "まだアラームがありません。\n\n" +
+                    "PTTで「7時に起こして」「10分タイマー」" +
+                    "のように頼むと、端末側で鳴るアラームが" +
+                    "設定されます。オフラインでも鳴ります。"
+            ))
+            return
+        }
+        val format = alarmTimeFormat()
+        for (e in entries) {
+            alarmList.addView(listRow(
+                title = e.label,
+                subtitle = Alarm.listSubtitle(e, format),
+                selected = false
+            ) {
+                AlertDialog.Builder(this)
+                    .setTitle("アラームを取消")
+                    .setMessage(
+                        "${format(e.atMs)}『${e.label}』を" +
+                            "取消しますか？"
+                    )
+                    .setPositiveButton("取消する") { _, _ ->
+                        runtime?.cancelAlarm(e.id)
+                        Toast.makeText(
+                            this, "アラームを取消しました",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        refreshAlarmSummary()
+                        rebuildAlarmList()
+                    }
+                    .setNegativeButton("戻る", null)
+                    .show()
+            })
+        }
+    }
+
+    /**
+     * Ringing overlay show/hide (runtime callback + bind
+     * paint). Above every screen including the
+     * screensaver; stop/snooze are big touch targets,
+     * PTT/headset stop lives in the runtime.
+     */
+    private fun showAlarmRinging(entry: Alarm.Entry?) {
+        if (!::alarmRingingView.isInitialized) return
+        if (entry == null) {
+            alarmRingingView.visibility = View.GONE
+            return
+        }
+        alarmRingingLabel.text = entry.label
+        alarmRingingTime.text = SimpleDateFormat(
+            "HH:mm", Locale.JAPAN
+        ).format(Date(entry.atMs))
+        alarmRingingView.visibility = View.VISIBLE
+        noteInteraction()
+        hideScreensaver()
+        // Wake the display for the ringing screen
+        // (manifest turnScreenOn covers cold start).
+        setTurnScreenOn(true)
+        setShowWhenLocked(true)
+    }
+
+    /** Ringing overlay view, built once in buildUi. */
+    private fun buildAlarmRingingView(): View {
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setBackgroundColor(COLOR_BG)
+            setPadding(dp(24), dp(48), dp(24), dp(24))
+            isClickable = true
+        }
+        col.addView(TextView(this).apply {
+            text = "アラーム"
+            textSize = 16f
+            setTextColor(COLOR_ACCENT)
+            setTypeface(typeface, Typeface.BOLD)
+            gravity = Gravity.CENTER
+        })
+        alarmRingingTime = TextView(this).apply {
+            textSize = 48f
+            setTextColor(COLOR_TEXT)
+            setTypeface(typeface, Typeface.BOLD)
+            gravity = Gravity.CENTER
+        }
+        col.addView(alarmRingingTime)
+        alarmRingingLabel = TextView(this).apply {
+            textSize = 20f
+            setTextColor(COLOR_TEXT)
+            gravity = Gravity.CENTER
+            setPadding(0, dp(8), 0, dp(32))
+        }
+        col.addView(alarmRingingLabel)
+        col.addView(
+            darkButton("停止") {
+                runtime?.stopAlarmRinging("screen button")
+            },
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(64)
+            )
+        )
+        col.addView(
+            darkButton("スヌーズ（5分）") {
+                runtime?.snoozeAlarm()
+            },
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(64)
+            ).apply { topMargin = dp(16) }
+        )
+        col.addView(TextView(this).apply {
+            text = "PTTボタンでも止まります"
+            textSize = 12f
+            setTextColor(COLOR_MUTED)
+            gravity = Gravity.CENTER
+            setPadding(0, dp(24), 0, 0)
+        })
+        return col
+    }
+
+    /**
+     * Register (existing=null) or edit an area: name,
+     * centre latitude/longitude (typed, or filled from the
+     * current location), radius radio, reminder text,
+     * once / enabled checks. Existing entries also get a
+     * delete button. Invalid input keeps the dialog open.
+     * Editing resets inside/candidate so the new area is
+     * judged fresh.
+     */
+    private fun showGeofenceEditDialog(
+        existing: Geofence.Entry?
+    ) {
+        val pad = dp(20)
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad, dp(8), pad, 0)
+        }
+        fun field(
+            hint: String, value: String, numeric: Boolean
+        ): EditText {
+            val input = EditText(this).apply {
+                this.hint = hint
+                setText(value)
+                setSelection(text.length)
+                inputType = if (numeric) {
+                    android.text.InputType.TYPE_CLASS_NUMBER or
+                        android.text.InputType
+                            .TYPE_NUMBER_FLAG_DECIMAL or
+                        android.text.InputType
+                            .TYPE_NUMBER_FLAG_SIGNED
+                } else {
+                    android.text.InputType.TYPE_CLASS_TEXT
+                }
+            }
+            col.addView(input)
+            return input
+        }
+        val nameInput = field(
+            "名前（例：川口駅）", existing?.name ?: "", false
+        )
+        val latInput = field(
+            "中心の緯度（例：35.000000）",
+            existing?.latitude?.toString() ?: "", true
+        )
+        val lonInput = field(
+            "中心の経度（例：139.000000）",
+            existing?.longitude?.toString() ?: "", true
+        )
+        col.addView(darkButton("現在地を中心にする") {
+            val loc = lastKnownLocation()
+            if (loc == null) {
+                Toast.makeText(
+                    this,
+                    "現在地を取得できません" +
+                        "（位置情報の許可・ONを確認）",
+                    Toast.LENGTH_LONG
+                ).show()
+            } else {
+                latInput.setText(loc.first.toString())
+                lonInput.setText(loc.second.toString())
+                Toast.makeText(
+                    this, "現在地を中心に入れました",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        })
+        val messageInput = field(
+            "リマインド文（例：アニメイトでリストバンド回収）",
+            existing?.message ?: "", false
+        )
+        val radiusRadios = RadioGroup(this).apply {
+            orientation = RadioGroup.HORIZONTAL
+        }
+        val radiusButtons = Geofence.RADII_M.map { radius ->
+            RadioButton(this).apply {
+                text = "${radius}m"
+                id = View.generateViewId()
+                tag = radius
+            }.also { radiusRadios.addView(it) }
+        }
+        radiusRadios.check(
+            radiusButtons.firstOrNull {
+                it.tag == (existing?.radiusM
+                    ?: Geofence.DEFAULT_RADIUS_M)
+            }?.id ?: radiusButtons[1].id
+        )
+        col.addView(TextView(this).apply {
+            text = "半径"
+            textSize = 13f
+            setTextColor(COLOR_MUTED)
+            setPadding(0, dp(8), 0, 0)
+        })
+        col.addView(radiusRadios)
+        val onceCheck = CheckBox(this).apply {
+            text = "一回だけ（発火後に自動で無効）"
+            isChecked = existing?.once ?: true
+        }
+        col.addView(onceCheck)
+        val enabledCheck = CheckBox(this).apply {
+            text = "有効（位置を監視する）"
+            isChecked = existing?.enabled ?: true
+        }
+        col.addView(enabledCheck)
+        col.addView(TextView(this).apply {
+            text = "※中心座標は端末内だけに保存されます。"
+            textSize = 12f
+            setTextColor(COLOR_MUTED)
+            setPadding(0, dp(8), 0, dp(8))
+        })
+        val scroll = ScrollView(this)
+        scroll.addView(col)
+        val builder = AlertDialog.Builder(this)
+            .setTitle(
+                if (existing == null) "エリアを登録"
+                else "エリアを編集"
+            )
+            .setView(scroll)
+            .setPositiveButton(
+                if (existing == null) "登録" else "保存", null
+            )
+            .setNegativeButton("キャンセル", null)
+        if (existing != null) {
+            builder.setNeutralButton("削除") { _, _ ->
+                saveGeofenceEntries(
+                    Geofence.remove(
+                        geofenceEntries(), existing.id
+                    )
+                )
+                Log.i(
+                    "AtomGadget",
+                    "geofence: deleted " +
+                        "nameLen=${existing.name.length} " +
+                        "count=${geofenceEntries().size}"
+                )
+                Toast.makeText(
+                    this,
+                    "エリア『${existing.name}』を削除しました",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+        val dialog = builder.create()
+        dialog.setOnShowListener {
+            // Override so invalid input keeps the dialog open.
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+                .setOnClickListener {
+                    val radius = radiusButtons.firstOrNull {
+                        it.id == radiusRadios.checkedRadioButtonId
+                    }?.tag as? Int ?: Geofence.DEFAULT_RADIUS_M
+                    val entry = Geofence.validated(
+                        id = existing?.id
+                            ?: System.currentTimeMillis()
+                                .toString(16),
+                        name = nameInput.text.toString(),
+                        latitude = latInput.text.toString()
+                            .trim().toDoubleOrNull()
+                            ?: Double.NaN,
+                        longitude = lonInput.text.toString()
+                            .trim().toDoubleOrNull()
+                            ?: Double.NaN,
+                        radiusM = radius,
+                        message = messageInput.text.toString(),
+                        once = onceCheck.isChecked,
+                        enabled = enabledCheck.isChecked
+                    )
+                    if (entry == null) {
+                        Toast.makeText(
+                            this,
+                            "名前（${Geofence.MAX_NAME_CHARS}文字以内）・" +
+                                "緯度経度・リマインド文" +
+                                "（${Geofence.MAX_MESSAGE_CHARS}文字以内）" +
+                                "を確認してください",
+                            Toast.LENGTH_LONG
+                        ).show()
+                        return@setOnClickListener
+                    }
+                    val after = Geofence.upsert(
+                        geofenceEntries(), entry
+                    )
+                    if (existing == null &&
+                        after.none { it.id == entry.id }
+                    ) {
+                        Toast.makeText(
+                            this,
+                            "登録上限（${Geofence.MAX_ENTRIES}件）に" +
+                                "達しています",
+                            Toast.LENGTH_LONG
+                        ).show()
+                        return@setOnClickListener
+                    }
+                    saveGeofenceEntries(after)
+                    Log.i(
+                        "AtomGadget",
+                        "geofence: " +
+                            (if (existing == null) "registered"
+                            else "updated") +
+                            " nameLen=${entry.name.length} " +
+                            "radius=${entry.radiusM} " +
+                            "once=${entry.once} " +
+                            "enabled=${entry.enabled} " +
+                            "count=${after.size}"
+                    )
+                    val permissionNote = if (
+                        entry.enabled && checkSelfPermission(
+                            Manifest.permission
+                                .ACCESS_FINE_LOCATION
+                        ) != PackageManager.PERMISSION_GRANTED
+                    ) {
+                        "（位置情報の許可が必要です）"
+                    } else {
+                        ""
+                    }
+                    Toast.makeText(
+                        this,
+                        "エリア『${entry.name}』を" +
+                            (if (existing == null) "登録"
+                            else "保存") +
+                            "しました$permissionNote",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    dialog.dismiss()
+                }
+        }
+        dialog.show()
+    }
+
+    /**
+     * Best last-known location for "現在地を中心にする",
+     * or null without permission / any fix. Coordinates go
+     * into the dialog fields only (owner's eyes), no log.
+     */
+    private fun lastKnownLocation(): Pair<Double, Double>? {
+        if (checkSelfPermission(
+                Manifest.permission.ACCESS_FINE_LOCATION
+            ) != PackageManager.PERMISSION_GRANTED
+        ) return null
+        val lm = getSystemService(
+            Context.LOCATION_SERVICE
+        ) as? LocationManager ?: return null
+        var best: android.location.Location? = null
+        for (provider in listOf(
+            LocationManager.GPS_PROVIDER,
+            LocationManager.NETWORK_PROVIDER,
+            LocationManager.PASSIVE_PROVIDER
+        )) {
+            try {
+                val loc = lm.getLastKnownLocation(provider)
+                    ?: continue
+                val cur = best
+                if (cur == null || loc.time > cur.time) {
+                    best = loc
+                }
+            } catch (e: Exception) {
+                // Permission/provider race; try the next.
+            }
+        }
+        return best?.let { it.latitude to it.longitude }
     }
 
     /**
@@ -1308,6 +1830,10 @@ class MainActivity : Activity() {
 
     override fun onBackPressed() {
         when {
+            // Ringing alarm: choose stop/snooze (or PTT);
+            // back must not silently dismiss it.
+            ::alarmRingingView.isInitialized &&
+                alarmRingingView.visibility == View.VISIBLE -> Unit
             screensaverShowing -> {
                 hideScreensaver()
                 noteInteraction()
@@ -1315,6 +1841,8 @@ class MainActivity : Activity() {
             screen == Screen.LOG -> showScreen(Screen.SETTINGS)
             screen == Screen.CHAT_PICKER ||
                 screen == Screen.NFC_LIST ||
+                screen == Screen.GEOFENCE_LIST ||
+                screen == Screen.ALARM_LIST ||
                 screen == Screen.SETTING_CHOICE ||
                 screen == Screen.TOKEN_INPUT ->
                 showScreen(listReturnScreen)
@@ -2492,6 +3020,7 @@ class MainActivity : Activity() {
     private fun pageOf(s: Screen): UiPage = when (s) {
         Screen.MENU -> UiPage.MENU
         Screen.SETTINGS, Screen.LOG, Screen.NFC_LIST,
+        Screen.GEOFENCE_LIST,
         Screen.SETTING_CHOICE, Screen.TOKEN_INPUT ->
             UiPage.SETTINGS
         // Picker is an overlay over its opening page.
@@ -2560,6 +3089,12 @@ class MainActivity : Activity() {
         nfcListView.visibility =
             if (next == Screen.NFC_LIST) View.VISIBLE
             else View.GONE
+        geofenceListView.visibility =
+            if (next == Screen.GEOFENCE_LIST) View.VISIBLE
+            else View.GONE
+        alarmListView.visibility =
+            if (next == Screen.ALARM_LIST) View.VISIBLE
+            else View.GONE
         settingChoiceView.visibility =
             if (next == Screen.SETTING_CHOICE) View.VISIBLE
             else View.GONE
@@ -2593,6 +3128,8 @@ class MainActivity : Activity() {
                 replyFontSizeView.text = replyFontSize().labelJa
                 refreshSideChatSummary()
                 refreshNfcSummary()
+                refreshGeofenceSummary()
+                refreshAlarmSummary()
                 refreshServiceSummary()
                 if (runtime == null) {
                     tokenStateView.text =
@@ -2609,6 +3146,8 @@ class MainActivity : Activity() {
             Screen.CAMERA -> startCameraIfReady()
             Screen.CHAT_PICKER -> rebuildChatPicker()
             Screen.NFC_LIST -> rebuildNfcList()
+            Screen.GEOFENCE_LIST -> rebuildGeofenceList()
+            Screen.ALARM_LIST -> rebuildAlarmList()
             Screen.SETTING_CHOICE ->
                 rebuildSettingChoice(scrollToSelected = true)
             Screen.TOKEN_INPUT -> {
@@ -3092,6 +3631,14 @@ class MainActivity : Activity() {
         nfcListView = nfc.view
         nfcList = nfc.list
         nfcListScroll = nfc.scroll
+        val geofence = fullScreenListView("エリアリマインダー")
+        geofenceListView = geofence.view
+        geofenceList = geofence.list
+        geofenceListScroll = geofence.scroll
+        val alarm = fullScreenListView("アラーム")
+        alarmListView = alarm.view
+        alarmList = alarm.list
+        alarmListScroll = alarm.scroll
         val choice = fullScreenListView(
             SettingChoiceKind.REPLY_FONT_SIZE.titleJa
         )
@@ -3111,6 +3658,8 @@ class MainActivity : Activity() {
         root.addView(cameraView, matchParent())
         root.addView(chatPickerView, matchParent())
         root.addView(nfcListView, matchParent())
+        root.addView(geofenceListView, matchParent())
+        root.addView(alarmListView, matchParent())
         root.addView(settingChoiceView, matchParent())
         root.addView(tokenInputView, matchParent())
         pageMarkerView = LinearLayout(this).apply {
@@ -3150,6 +3699,10 @@ class MainActivity : Activity() {
         )
         screensaverView = buildScreensaverView()
         root.addView(screensaverView, matchParent())
+        // Ringing overlay sits above the screensaver too.
+        alarmRingingView = buildAlarmRingingView()
+        alarmRingingView.visibility = View.GONE
+        root.addView(alarmRingingView, matchParent())
         menuView.visibility = View.GONE
         historyView.visibility = View.GONE
         settingsView.visibility = View.GONE
@@ -3157,6 +3710,8 @@ class MainActivity : Activity() {
         cameraView.visibility = View.GONE
         chatPickerView.visibility = View.GONE
         nfcListView.visibility = View.GONE
+        geofenceListView.visibility = View.GONE
+        alarmListView.visibility = View.GONE
         settingChoiceView.visibility = View.GONE
         tokenInputView.visibility = View.GONE
         setContentView(root)
@@ -3877,6 +4432,18 @@ class MainActivity : Activity() {
             showNfcTagList()
         }
         refreshNfcSummary()
+
+        list.addView(sectionHeader("エリアリマインダー"))
+        geofenceStateView = settingRow(list, "登録エリア", "") {
+            showGeofenceList()
+        }
+        refreshGeofenceSummary()
+
+        list.addView(sectionHeader("アラーム"))
+        alarmStateView = settingRow(list, "登録アラーム", "") {
+            showAlarmList()
+        }
+        refreshAlarmSummary()
 
         list.addView(sectionHeader("デバッグ"))
         statusView = settingRow(list, "状態", "starting")

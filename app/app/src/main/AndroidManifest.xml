@@ -36,6 +36,8 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <!-- W4 practicality (0.10.0): auto-start the service after reboot -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <!-- Alarm ringing vibration (0.18.13): normal permission -->
+    <uses-permission android:name="android.permission.VIBRATE" />
 
     <application
         android:allowBackup="false"
@@ -46,6 +48,8 @@
         <activity
             android:name=".MainActivity"
             android:exported="true"
+            android:showWhenLocked="true"
+            android:turnScreenOn="true"
             android:screenOrientation="portrait">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
@@ -86,5 +90,11 @@
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
             </intent-filter>
         </receiver>
+
+        <!-- Alarm trigger (0.18.13): only our own
+             AlarmManager PendingIntents reach it. -->
+        <receiver
+            android:name=".AlarmReceiver"
+            android:exported="false" />
     </application>
 </manifest>

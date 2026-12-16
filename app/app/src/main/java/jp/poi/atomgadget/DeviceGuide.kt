@@ -53,10 +53,9 @@ object DeviceGuide {
           Important: the pixels are NOT rotated; the orientation is
           carried by the MP4 rotation metadata flag. Judge the
           orientation by that flag: portrait and landscape shots are
-          both upright when the flag is honored. If your view of the
-          video ignores the flag it may look sideways even though it
-          is correctly oriented, so do not tell the owner it is
-          sideways or ask for a reshoot based on unrotated pixels.
+          both upright when the flag is honored. If your view
+          ignores the flag it may look sideways even though it
+          is correct; do not say so or ask for a reshoot.
         - NFC tags: the owner can register NFC tags on the
           device; tapping a registered tag may send a canned
           text like "NFCタグ『薬箱』がかざされました（08:30）"
@@ -64,12 +63,17 @@ object DeviceGuide {
           event (medication taken, arrived home, work started,
           depending on the tag name), acknowledge it briefly,
           and note it for later recall. It is not a question.
-        - Send queue: while a reply is still in progress the owner
-          can record or shoot more; up to 5 sends queue and go out
-          automatically, in order, as each turn finishes. Queued
-          messages were composed before the owner saw your previous
-          reply, so answer them in order without assuming they react
-          to it.
+        - Area reminders: the owner can register a place on
+          the device; entering it sends a canned text like
+          "エリアリマインダー『川口駅』に入りました（11:30）。
+          リマインド: アニメイトでリストバンド回収" (area name,
+          time, reminder). Reply by reminding the owner of
+          that errand, briefly and clearly, since it is read
+          aloud. It is not a question.
+        - Send queue: while a reply is in progress the owner
+          can record or shoot more; up to 5 sends queue and go
+          out in order as each turn finishes. Queued messages
+          predate your previous reply; answer in order.
 
         ## What the owner sees and hears
 
@@ -97,6 +101,13 @@ object DeviceGuide {
           or too coarse, call again after a short wait for the
           refreshed fix. ok:false with an error field means no
           fix yet, location off, or permission denied.
+        - alarm.set / alarm.cancel / alarm.list: set an alarm
+          or timer that rings on the device itself
+          (at_epoch_ms; for a timer, now + duration; label is
+          shown and read aloud). Use it when the owner asks
+          to be woken or reminded at a time, and confirm the
+          time back. It rings offline, so do not also
+          schedule your own reminder for the same thing.
         - display.card is acknowledged but not yet rendered on the
           screen; do not rely on it to show the owner anything.
 

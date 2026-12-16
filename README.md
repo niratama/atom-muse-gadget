@@ -14,7 +14,7 @@ BLE 経路（スマートフォンの Muse アプリ中継）はフォールバ�
 [docs/implementation-notes.md](docs/implementation-notes.md) に分けてあります。
 開発経緯の詳細な記録は別リポジトリ（private）で管理しています。
 
-## 現在の状態（2026-12-16、v0.18.11）
+## 現在の状態（2026-12-16、v0.18.13）
 
 実機（初代 Atom）で確認済みの範囲です。
 
@@ -44,13 +44,28 @@ BLE 経路（スマートフォンの Muse アプリ中継）はフォールバ�
   sanoTTS 経路では英数字・記号を読み替え前処理します
 - **独自コマンド**: `device.guide`（端末説明 Markdown）、
   `device.location`（最終既知位置を精度・鮮度つきで即返し＋単発測位）、
-  `device.health`、`display.card`（受理のみ、描画は未実装）
+  `alarm.set` / `alarm.cancel` / `alarm.list`（下記アラーム）、
+  `device.health`、`display.card`（受理のみ、描画は未実装）。
+  invoke の params は BLE・Wi-Fi 両経路でハンドラまで通ります
+  （0.18.13）
 - **NFC タグ**（0.18.8）: アプリ表示中に未登録タグを
   かざすと名前と動作（ローカル読み上げ／Muse へ定型文
   送信）を登録でき、登録済みタグはかざすとその動作を
   します（同一タグは10秒間再発火なし、録音・カメラ中は
   破棄）。UID は端末内（prefs）だけに保存し、ログと
   送信文には出しません。設定＞NFCタグで一覧・編集・削除
+- **エリアリマインダー**（0.18.12）: 設定でエリア（名前・中心・
+  半径200/300/500m・リマインド文・一回だけ）を登録すると、
+  有効な間だけ位置を監視し、進入時に定型文を現在のチャットへ
+  送ってリマインド返信を受けます。中心座標は端末内だけに保存し、
+  送信文とログ（距離帯・精度のみ）には出しません
+- **アラーム／タイマー**（0.18.13）: 「7時に起こして」
+  「10分タイマー」のように頼むと `alarm.set` で端末側に
+  設定され、AlarmManager（setAlarmClock）でオフライン・
+  画面オフでも鳴ります。鳴動はアラーム音＋バイブ＋
+  ラベル読み上げ、画面の停止／スヌーズ（5分）ボタンと
+  PTT／イヤホンボタンで停止。prefs 永続化＋ブート時
+  再登録。設定＞アラームで一覧・取消
 
 未実装・残件は TODO（private 記録側）を参照してください。
 Note 機能（長時間録音＋転送して要約依頼）は計画のみで、
@@ -127,12 +142,13 @@ exit 0 = 全合格）:
 - 音声・セッション: `test-lc3.sh` / `test-voice.sh` / `test-w4.sh` /
   `test-headset.sh`
 - UI・機能: `test-avatar.sh` / `test-ui.sh` / `test-camera.sh` /
-  `test-guide.sh` / `test-location.sh` / `test-nfc.sh`
+  `test-guide.sh` / `test-location.sh` / `test-nfc.sh` /
+  `test-geofence.sh` / `test-alarm.sh`
 - TTS: `test-sanotts.sh` / `test-system-tts.sh`
 
 ## ブランチ
 
-- `main`: 現行版（v0.18.11）。sanoTTS-jp はここにマージ済みです
+- `main`: 現行版（v0.18.13）。sanoTTS-jp はここにマージ済みです
 - `voicevox-spike`: VOICEVOX core（猫使アル/ビィ）試行。
   声は良かったものの実機合成が RTF 4.0
   （7.2秒の音声に約29秒）で実用外のため**未マージ**。

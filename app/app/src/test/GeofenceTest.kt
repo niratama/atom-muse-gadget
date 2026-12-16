@@ -1,0 +1,190 @@
+package jp.poi.atomgadget
+
+private var failures = 0
+private var checks = 0
+
+private fun check(name: String, cond: Boolean) {
+    checks++
+    if (!cond) { failures++; println("FAIL: $name") }
+}
+
+fun main() {
+    // Validation.
+    check("name ok", Geofence.normalizeName(" 川口駅 ") == "川口駅")
+    check("name empty", Geofence.normalizeName(" ") == null)
+    check("name too long",
+        Geofence.normalizeName("あ".repeat(33)) == null)
+    check("message ok",
+        Geofence.normalizeMessage("回収") == "回収")
+    check("message empty", Geofence.normalizeMessage("") == null)
+    check("lat range", Geofence.validLatitude(35.0) &&
+        !Geofence.validLatitude(91.0) &&
+        !Geofence.validLatitude(Double.NaN))
+    check("lon range", Geofence.validLongitude(139.0) &&
+        !Geofence.validLongitude(181.0))
+    check("radius choices", Geofence.validRadius(300) &&
+        !Geofence.validRadius(250))
+
+    val entry = Geofence.validated(
+        id = "abc", name = "川口駅",
+        latitude = 35.0, longitude = 139.0,
+        radiusM = 300, message = "アニメイトでリストバンド回収",
+        once = true, enabled = true
+    )!!
+    check("validated defaults",
+        !entry.inside && entry.candidateCount == 0)
+    check("validated rejects bad lat",
+        Geofence.validated(
+            "x", "n", 999.0, 139.0, 300, "m",
+            once = true, enabled = true
+        ) == null)
+
+    // Registry round-trip, incl. escaping and state.
+    val tricky = entry.copy(
+        id = "def", name = "駅\\前口",
+        message = "行\\1", once = false,
+        inside = true, candidateCount = 1
+    )
+    val round = Geofence.parse(
+        Geofence.serialize(listOf(entry, tricky))
+    )
+    check("round-trip size", round.size == 2)
+    check("round-trip entry", round[0] == entry)
+    check("round-trip escaping", round[1] == tricky)
+    check("parse empty", Geofence.parse(null).isEmpty() &&
+        Geofence.parse("").isEmpty())
+    check("parse skips malformed",
+        Geofence.parse("junk\n" +
+            Geofence.serialize(listOf(entry))).size == 1)
+    check("parse skips bad coords",
+        Geofence.parse(
+            "id\t1\t1\t0\t0\t300\t999\t139\t名前\t文"
+        ).isEmpty())
+    check("upsert replaces",
+        Geofence.upsert(listOf(entry),
+            entry.copy(name = "新")).single().name == "新")
+    check("remove",
+        Geofence.remove(listOf(entry, tricky), "abc")
+            .single().id == "def")
+    val full = (1..Geofence.MAX_ENTRIES).map {
+        entry.copy(id = "id$it")
+    }
+    check("upsert cap",
+        Geofence.upsert(full, entry.copy(id = "new"))
+            .size == Geofence.MAX_ENTRIES)
+
+    // Distance: 0.001 deg latitude is about 111 m.
+    val d = Geofence.distanceM(35.0, 139.0, 35.001, 139.0)
+    check("distance ~111m", d in 105.0..118.0)
+    check("distance zero",
+        Geofence.distanceM(35.0, 139.0, 35.0, 139.0) == 0.0)
+
+    // Policy: two consecutive candidates fire (once disables).
+    val c1 = Geofence.evaluate(entry, 250.0, 20.0)
+    check("candidate 1",
+        c1.decision == Geofence.Decision.CANDIDATE &&
+            c1.entry.candidateCount == 1 && c1.entry.enabled)
+    val c2 = Geofence.evaluate(c1.entry, 240.0, 20.0)
+    check("fire on 2nd",
+        c2.decision == Geofence.Decision.FIRE &&
+            c2.entry.inside && !c2.entry.enabled &&
+            c2.entry.candidateCount == 0)
+    // Disabled entry never evaluates (once already fired).
+    check("disabled none",
+        Geofence.evaluate(c2.entry, 0.0, 0.0).decision ==
+            Geofence.Decision.NONE)
+    // Refused send re-arms.
+    val rearmed = Geofence.rearmAfterRefused(c2.entry)
+    check("rearm", rearmed.enabled && !rearmed.inside &&
+        rearmed.candidateCount == 0)
+
+    // Accuracy credit: 380 m away with 100 m accuracy is a
+    // candidate for a 300 m area; with 10 m it is not.
+    check("accuracy credited",
+        Geofence.evaluate(entry, 380.0, 100.0).decision ==
+            Geofence.Decision.CANDIDATE)
+    check("accuracy small no candidate",
+        Geofence.evaluate(entry, 380.0, 10.0).decision ==
+            Geofence.Decision.NONE)
+    // Credit is capped: a +/-5 km fix 2 km away must not fire.
+    check("accuracy capped",
+        Geofence.evaluate(entry, 2000.0, 5000.0).decision ==
+            Geofence.Decision.NONE)
+    // No accuracy reported: plain distance.
+    check("no accuracy",
+        Geofence.evaluate(entry, 299.0, null).decision ==
+            Geofence.Decision.CANDIDATE)
+
+    // Non-candidate breaks the consecutive run.
+    val broken = Geofence.evaluate(c1.entry, 900.0, 10.0)
+    check("run broken",
+        broken.decision == Geofence.Decision.NONE &&
+            broken.entry.candidateCount == 0)
+
+    // Repeat entry: fires, stays enabled, no re-fire inside,
+    // exit beyond radius+100 re-arms.
+    val repeat = entry.copy(once = false)
+    val r1 = Geofence.evaluate(repeat, 100.0, 10.0).entry
+    val r2 = Geofence.evaluate(r1, 100.0, 10.0)
+    check("repeat fire stays enabled",
+        r2.decision == Geofence.Decision.FIRE &&
+            r2.entry.enabled && r2.entry.inside)
+    check("inside no refire",
+        Geofence.evaluate(r2.entry, 50.0, 10.0).decision ==
+            Geofence.Decision.NONE)
+    check("hysteresis holds inside",
+        Geofence.evaluate(r2.entry, 390.0, 10.0).let {
+            it.decision == Geofence.Decision.NONE &&
+                it.entry.inside
+        })
+    val exited = Geofence.evaluate(r2.entry, 450.0, 10.0)
+    check("exit re-arms",
+        exited.decision == Geofence.Decision.EXIT &&
+            !exited.entry.inside)
+
+    // Cadence by nearest distance.
+    check("cadence far",
+        Geofence.cadence(2000.0) == (60_000L to 100f))
+    check("cadence unknown far",
+        Geofence.cadence(null) == (60_000L to 100f))
+    check("cadence near",
+        Geofence.cadence(800.0) == (15_000L to 25f))
+
+    // Canned text: name/time/message, no coordinates.
+    val text = Geofence.cannedText(entry, "11:30")
+    check("canned wording",
+        text == "エリアリマインダー『川口駅』に入りました" +
+            "（11:30）。リマインド: アニメイトでリストバンド回収")
+    check("canned hides coords",
+        "35.0" !in text && "139" !in text)
+
+    // Logs: band/accuracy only, no name/coords/exact distance.
+    val fixLog = Geofence.fixLogLine(
+        "gps", 250.0, 18.0, 1, Geofence.Decision.CANDIDATE
+    )
+    check("fix log band", "band=100-300m" in fixLog)
+    check("fix log hides name/coords",
+        "川口駅" !in fixLog && "35" !in fixLog)
+    val fireLog = Geofence.fireLogLine(entry, "sent")
+    check("fire log masked",
+        "nameLen=3" in fireLog && "川口駅" !in fireLog)
+    check("bands",
+        Geofence.distanceBand(50.0) == "<100m" &&
+            Geofence.distanceBand(450.0) == "300-500m" &&
+            Geofence.distanceBand(700.0) == "500m-1km" &&
+            Geofence.distanceBand(2000.0) == "1-3km" &&
+            Geofence.distanceBand(9000.0) == ">3km")
+
+    // Summary / subtitle: no coordinates.
+    check("summary empty",
+        Geofence.summary(emptyList()).startsWith("未登録"))
+    check("summary counts",
+        Geofence.summary(listOf(entry, tricky))
+            .startsWith("2件登録・有効2件"))
+    check("subtitle",
+        Geofence.listSubtitle(entry) ==
+            "有効・半径300m・一回だけ・タップで編集・削除")
+
+    println("geofence checks=$checks failures=$failures")
+    if (failures > 0) kotlin.system.exitProcess(1)
+}

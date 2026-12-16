@@ -250,9 +250,13 @@ class MgConnection(
     /**
      * Answers a link.invoke: the result payload for a command this
      * device implements, or null for "no command named ..." (the
-     * reference's TEST_PAYLOADS lookup).
+     * reference's TEST_PAYLOADS lookup). Receives the command
+     * name and its params object (0.18.13: params used to be
+     * dropped here, which kept argument-taking commands like
+     * alarm.set / display.card from seeing their arguments).
      */
-    private val invokeHandler: (String) -> Any? = { null },
+    private val invokeHandler: (String, Map<String, Any?>) -> Any? =
+        { _, _ -> null },
     /**
      * Runs [action] after [delayMs] on the same thread that drives
      * this connection (the platform's worker). Only the link-mode
@@ -1594,7 +1598,10 @@ class MgConnection(
             return
         }
         val name = msg["command"] as? String ?: ""
-        val payload = invokeHandler(name)
+        @Suppress("UNCHECKED_CAST")
+        val params = msg["params"] as? Map<String, Any?>
+            ?: emptyMap()
+        val payload = invokeHandler(name, params)
         val result = if (payload != null) {
             linkedMapOf<String, Any?>(
                 "method" to "link.result", "id" to msg["id"], "ok" to true, "payload" to payload

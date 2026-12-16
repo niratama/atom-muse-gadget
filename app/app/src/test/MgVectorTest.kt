@@ -79,11 +79,13 @@ private fun refRegisterMessage(): Map<String, Any?> = linkedMapOf(
 )
 
 /** The reference's TEST_PAYLOADS: what link.invoke returns per command. */
-private fun refInvoke(name: String): Any? = when (name) {
-    "display.card" -> linkedMapOf("shown" to true)
-    "device.health" -> linkedMapOf("battery" to 87, "overall" to "ok")
-    else -> null
-}
+@Suppress("UNUSED_PARAMETER")
+private fun refInvoke(name: String, params: Map<String, Any?>): Any? =
+    when (name) {
+        "display.card" -> linkedMapOf("shown" to true)
+        "device.health" -> linkedMapOf("battery" to 87, "overall" to "ok")
+        else -> null
+    }
 
 private class Harness(
     val mtuVal: Int,

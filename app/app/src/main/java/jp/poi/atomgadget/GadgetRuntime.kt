@@ -28,6 +28,8 @@ import android.media.AudioRecord
 import android.media.AudioAttributes
 import android.media.AudioManager
 import android.media.MediaRecorder
+import android.media.Ringtone
+import android.media.RingtoneManager
 import android.media.AudioTrack
 import android.net.ConnectivityManager
 import android.net.Network
@@ -38,6 +40,8 @@ import android.os.Handler
 import android.os.Looper
 import android.os.ParcelUuid
 import android.os.PowerManager
+import android.os.VibrationEffect
+import android.os.Vibrator
 import android.os.SystemClock
 import android.provider.Settings
 import android.speech.tts.TextToSpeech
@@ -233,7 +237,7 @@ class GadgetRuntime(private val appContext: Context) {
         private const val CHUNK_MAGIC = 0xFE
         private const val CHUNK_HEADER_BYTES = 3
         private const val MAX_NOTIFY_CHUNK = 160
-        const val VERSION = "0.18.11"
+        const val VERSION = "0.18.13"
         const val SIDE_CHAT_LIST_WAIT_MS = 180_000L
         // Linux network.py CURRENT_CONNECTION_LABEL: the dummy
         // wifi_scan entry offered when already online.
@@ -361,6 +365,10 @@ class GadgetRuntime(private val appContext: Context) {
         fun onSideChatListUpdated()
         /** Queued sends waiting behind a turn (0.15.4). */
         fun onSendQueueChanged(count: Int)
+        /** Alarm list changed (0.18.13): refresh summary/list. */
+        fun onAlarmsChanged()
+        /** Alarm ringing started (entry) / stopped (null). */
+        fun onAlarmRinging(entry: Alarm.Entry?)
     }
 
     @Volatile var uiListener: UiListener? = null
@@ -722,6 +730,16 @@ class GadgetRuntime(private val appContext: Context) {
         // answer with real SSIDs (0.10.1); throttling-safe, the
         // result is only ever read from cache.
         triggerWifiScan("service start")
+        // Geofence reminders (0.18.12): resume monitoring
+        // enabled areas (boot / sticky restart included;
+        // BootReceiver starts this service, state is in
+        // ui prefs). No enabled area = no subscription.
+        geofenceMonitor.refresh()
+        // Alarms (0.18.13): re-arm stored alarms (boot /
+        // sticky restart; BootReceiver also re-arms when
+        // the service does not auto-start). Just-missed
+        // ones fire at once, stale ones are pruned.
+        rescheduleAlarms("service start")
         // Permission gating lives in the Activity (it owns the dialogs);
         // by the time the service starts they are granted, and on a
         // START_STICKY restart they persist. Advertising needs no
@@ -746,6 +764,11 @@ class GadgetRuntime(private val appContext: Context) {
         }
         notifySendQueue()
         locationFetcher.stop()
+        geofenceMonitor.stop()
+        // Scheduled alarms stay armed across stop() (they
+        // revive the service via AlarmReceiver); only the
+        // ringing itself ends with the service.
+        stopAlarmRinging("service stop")
         wifiSession.stop()
         synchronized(ttsLock) {
             speechQueue.clear()
@@ -1289,6 +1312,15 @@ class GadgetRuntime(private val appContext: Context) {
      * rollback.
      */
     private fun onPttDown(confirmSource: String) {
+        if (ringingAlarm != null) {
+            // PTT stops a ringing alarm (plan §2) and does
+            // not also start a turn; swallow the release.
+            executeWorker {
+                stopAlarmRinging("PTT press")
+                suppressNextPttUp = true
+            }
+            return
+        }
         if (pairing.awaitingConfirmation) {
             executeWorker { doConfirm(confirmSource) }
             return
@@ -1787,6 +1819,10 @@ class GadgetRuntime(private val appContext: Context) {
 
     /** One completed center-button click. Worker thread. */
     private fun onHeadsetClick() {
+        if (ringingAlarm != null) {
+            stopAlarmRinging("headset button")
+            return
+        }
         when (headsetToggle.onClick(pairing.awaitingConfirmation, pttTurnActive)) {
             HeadsetToggleMachine.ClickAction.CONFIRM ->
                 doConfirm("headset button")
@@ -2073,6 +2109,337 @@ class GadgetRuntime(private val appContext: Context) {
     private val locationFetcher = LocationFetcher(appContext) { log(it) }
 
     /**
+     * Geofence reminders (0.18.12, record 71): the monitor
+     * subscribes only while an area is enabled, judges
+     * fixes with Geofence.evaluate, and fires the canned
+     * text through the send queue (current chat, queued
+     * behind an in-flight turn). Coordinates stay in ui
+     * prefs on this device; logs are band/accuracy only.
+     */
+    private val geofenceMonitor = GeofenceMonitor(
+        appContext = appContext,
+        log = { log(it) },
+        loadEntries = {
+            Geofence.parse(
+                uiPrefs().getString("geofence_reminders", null)
+            )
+        },
+        saveEntries = { entries ->
+            uiPrefs().edit()
+                .putString(
+                    "geofence_reminders",
+                    Geofence.serialize(entries)
+                )
+                .apply()
+        },
+        onFire = { entry -> fireGeofenceReminder(entry) }
+    )
+
+    /** Reconcile geofence monitoring after a UI edit. */
+    fun refreshGeofence() {
+        geofenceMonitor.refresh()
+    }
+
+    private fun fireGeofenceReminder(
+        entry: Geofence.Entry
+    ): Boolean {
+        val time = SimpleDateFormat("HH:mm", Locale.JAPAN)
+            .format(Date())
+        val result = submitSend(
+            SendQueue.Item(
+                SendQueue.Kind.TEXT,
+                text = Geofence.cannedText(entry, time),
+                sessionId = sideChatId()
+            )
+        )
+        log(
+            Geofence.fireLogLine(
+                entry, result.name.lowercase(Locale.US)
+            )
+        )
+        if (result != SubmitResult.REFUSED) {
+            updateStatus("エリアリマインダー『${entry.name}』を送信")
+        }
+        return result != SubmitResult.REFUSED
+    }
+
+    // -------------------------------------------------- alarms (0.18.13)
+    //
+    // Plan §2: alarm.set/cancel/list over link.invoke
+    // (params plumbing landed with this), AlarmManager
+    // .setAlarmClock on the device so it rings offline
+    // and through Doze, prefs persistence + boot
+    // re-register, alarm sound + label TTS, stop/snooze
+    // on screen and PTT/headset stop. A timer is the
+    // same path with at_epoch_ms converted by Muse.
+
+    private val alarmLock = Any()
+
+    /** Currently ringing alarm, for the Activity + PTT. */
+    @Volatile var ringingAlarm: Alarm.Entry? = null
+        private set
+
+    private var alarmRingtone: Ringtone? = null
+    private var alarmWakeLock: PowerManager.WakeLock? = null
+    private var alarmRingTimeout: Runnable? = null
+    private var alarmSpeakRepeat: Runnable? = null
+
+    private fun loadAlarms(): List<Alarm.Entry> =
+        Alarm.parse(uiPrefs().getString("alarms", null))
+
+    private fun saveAlarms(entries: List<Alarm.Entry>) {
+        uiPrefs().edit()
+            .putString("alarms", Alarm.serialize(entries))
+            .apply()
+        uiListener?.onAlarmsChanged()
+    }
+
+    /** Pending alarms for the settings list. */
+    fun alarms(): List<Alarm.Entry> = loadAlarms()
+
+    /**
+     * Re-arm stored alarms (service start / boot path):
+     * prune long-stale ones, schedule the rest. A
+     * just-missed alarm fires immediately.
+     */
+    fun rescheduleAlarms(reason: String) {
+        synchronized(alarmLock) {
+            val now = System.currentTimeMillis()
+            val stored = loadAlarms()
+            val kept = Alarm.pruneStale(stored, now)
+            if (kept.size != stored.size) {
+                log(
+                    "alarm: pruned ${stored.size - kept.size} " +
+                        "stale alarm(s) ($reason)"
+                )
+                saveAlarms(kept)
+            }
+            AlarmScheduler.scheduleAll(appContext, kept)
+            if (kept.isNotEmpty()) {
+                log("alarm: ${kept.size} armed ($reason)")
+            }
+        }
+    }
+
+    private fun alarmSet(params: Map<String, Any?>): Any? {
+        val now = System.currentTimeMillis()
+        return when (val req = Alarm.parseSetParams(params, now)) {
+            is Alarm.SetRequest.Err -> {
+                log("alarm: set rejected (${req.error})")
+                Alarm.errorPayload(req.error, now)
+            }
+            is Alarm.SetRequest.Ok -> synchronized(alarmLock) {
+                val entries = loadAlarms()
+                if (entries.size >= Alarm.MAX_ENTRIES) {
+                    log("alarm: set rejected (list full)")
+                    Alarm.errorPayload(
+                        "too many alarms (max ${Alarm.MAX_ENTRIES})",
+                        now
+                    )
+                } else {
+                    val entry = Alarm.Entry(
+                        id = "a" + java.util.UUID.randomUUID()
+                            .toString().replace("-", "")
+                            .substring(0, 12),
+                        atMs = req.atMs,
+                        label = req.label
+                    )
+                    saveAlarms(Alarm.upsert(entries, entry))
+                    AlarmScheduler.schedule(appContext, entry)
+                    log(Alarm.logLine("set", entry))
+                    updateStatus(
+                        "アラームを設定: " +
+                            SimpleDateFormat(
+                                "M/d HH:mm", Locale.JAPAN
+                            ).format(Date(entry.atMs))
+                    )
+                    Alarm.setPayload(entry)
+                }
+            }
+        }
+    }
+
+    private fun alarmCancel(params: Map<String, Any?>): Any? {
+        val id = Alarm.parseCancelParams(params)
+            ?: return Alarm.errorPayload(
+                "id is required",
+                System.currentTimeMillis()
+            )
+        return synchronized(alarmLock) {
+            val entries = loadAlarms()
+            val removed = entries.any { it.id == id }
+            if (removed) {
+                saveAlarms(Alarm.remove(entries, id))
+                AlarmScheduler.cancel(appContext, id)
+            }
+            // Cancelling the ringing alarm stops it too.
+            if (ringingAlarm?.id == id) {
+                stopAlarmRinging("alarm.cancel")
+            }
+            log("alarm: cancel id=$id removed=$removed")
+            Alarm.cancelPayload(id, removed)
+        }
+    }
+
+    /** Cancel from the settings list. */
+    fun cancelAlarm(id: String) {
+        alarmCancel(mapOf("id" to id))
+    }
+
+    /**
+     * AlarmManager fired (via AlarmReceiver ->
+     * GadgetService): drop the entry, ring until stopped,
+     * snoozed, or the ring timeout. An id that is no
+     * longer stored was cancelled in a race; stay quiet.
+     */
+    fun onAlarmFired(id: String) {
+        val entry = synchronized(alarmLock) {
+            val entries = loadAlarms()
+            val found = entries.firstOrNull { it.id == id }
+            if (found != null) {
+                saveAlarms(Alarm.remove(entries, id))
+            }
+            found
+        }
+        if (entry == null) {
+            log("alarm: trigger for unknown id=$id; ignored")
+            return
+        }
+        log(Alarm.logLine("fire", entry))
+        startAlarmRinging(entry)
+    }
+
+    private fun startAlarmRinging(entry: Alarm.Entry) {
+        stopAlarmRinging("replaced by new alarm")
+        ringingAlarm = entry
+        updateStatus("アラーム: ${entry.label}")
+        uiListener?.onAlarmRinging(entry)
+        // Partial wake lock for the ring duration so the
+        // sound/TTS survive screen-off; released on stop.
+        try {
+            val pm = appContext.getSystemService(
+                Context.POWER_SERVICE
+            ) as PowerManager
+            alarmWakeLock = pm.newWakeLock(
+                PowerManager.PARTIAL_WAKE_LOCK,
+                "atomgadget:alarm"
+            ).apply {
+                setReferenceCounted(false)
+                acquire(Alarm.RING_TIMEOUT_MS + 60_000L)
+            }
+        } catch (e: Exception) {
+            log("alarm: wake lock failed: ${e.message}")
+        }
+        try {
+            val uri = RingtoneManager.getDefaultUri(
+                RingtoneManager.TYPE_ALARM
+            ) ?: RingtoneManager.getDefaultUri(
+                RingtoneManager.TYPE_NOTIFICATION
+            )
+            if (uri != null) {
+                alarmRingtone = RingtoneManager
+                    .getRingtone(appContext, uri)?.apply {
+                        audioAttributes = AudioAttributes.Builder()
+                            .setUsage(
+                                AudioAttributes.USAGE_ALARM
+                            )
+                            .setContentType(
+                                AudioAttributes
+                                    .CONTENT_TYPE_SONIFICATION
+                            )
+                            .build()
+                        isLooping = true
+                        play()
+                    }
+            }
+        } catch (e: Exception) {
+            log("alarm: ringtone failed: ${e.message}")
+        }
+        try {
+            val vibrator = appContext.getSystemService(
+                Context.VIBRATOR_SERVICE
+            ) as? Vibrator
+            vibrator?.vibrate(
+                VibrationEffect.createWaveform(
+                    longArrayOf(0, 500, 500), 0
+                )
+            )
+        } catch (e: Exception) {
+            log("alarm: vibrate failed: ${e.message}")
+        }
+        // Label TTS over the ringtone, repeated while
+        // ringing; force=true so a muted reply setting
+        // does not silence an explicit alarm.
+        val speak = object : Runnable {
+            override fun run() {
+                if (ringingAlarm?.id != entry.id) return
+                speakReply(Alarm.spokenText(entry), force = true)
+                alarmSpeakRepeat = this
+                avatarHandler.postDelayed(this, 60_000L)
+            }
+        }
+        alarmSpeakRepeat = speak
+        avatarHandler.postDelayed(speak, 1_500L)
+        val timeout = Runnable {
+            stopAlarmRinging("ring timeout")
+        }
+        alarmRingTimeout = timeout
+        avatarHandler.postDelayed(timeout, Alarm.RING_TIMEOUT_MS)
+    }
+
+    /** Stop ringing (screen button / PTT / headset / timeout). */
+    fun stopAlarmRinging(reason: String) {
+        val was = ringingAlarm ?: return
+        ringingAlarm = null
+        alarmRingTimeout?.let { avatarHandler.removeCallbacks(it) }
+        alarmRingTimeout = null
+        alarmSpeakRepeat?.let {
+            avatarHandler.removeCallbacks(it)
+        }
+        alarmSpeakRepeat = null
+        try { alarmRingtone?.stop() } catch (e: Exception) {
+            // Already stopped; nothing to do.
+        }
+        alarmRingtone = null
+        try {
+            (appContext.getSystemService(
+                Context.VIBRATOR_SERVICE
+            ) as? Vibrator)?.cancel()
+        } catch (e: Exception) {
+            // Ignore: vibration ends on its own.
+        }
+        try {
+            if (alarmWakeLock?.isHeld == true) {
+                alarmWakeLock?.release()
+            }
+        } catch (e: Exception) {
+            // Ignore: the acquire timeout releases it.
+        }
+        alarmWakeLock = null
+        log(Alarm.logLine("stop ($reason)", was))
+        uiListener?.onAlarmRinging(null)
+    }
+
+    /** Snooze the ringing alarm by 5 minutes (plan). */
+    fun snoozeAlarm() {
+        val entry = ringingAlarm ?: return
+        val snoozed = Alarm.snoozed(
+            entry, System.currentTimeMillis()
+        )
+        synchronized(alarmLock) {
+            saveAlarms(Alarm.upsert(loadAlarms(), snoozed))
+        }
+        AlarmScheduler.schedule(appContext, snoozed)
+        log(Alarm.logLine("snooze", snoozed))
+        updateStatus(
+            "スヌーズ: " + SimpleDateFormat(
+                "HH:mm", Locale.JAPAN
+            ).format(Date(snoozed.atMs)) + "に再鳴動"
+        )
+        stopAlarmRinging("snooze")
+    }
+
+    /**
      * The link.register document this Atom sends when a VM session
      * opens (BLE session and Wi-Fi Noise session share the vocabulary;
      * the Wi-Fi side passes a UUID id, as the Linux client does).
@@ -2111,24 +2478,38 @@ class GadgetRuntime(private val appContext: Context) {
                     "timeout_ms" to 5000
                 ),
                 DeviceGuide.COMMAND to DeviceGuide.spec(),
-                DeviceLocation.COMMAND to DeviceLocation.spec()
+                DeviceLocation.COMMAND to DeviceLocation.spec(),
+                Alarm.SET_COMMAND to Alarm.setSpec(),
+                Alarm.CANCEL_COMMAND to Alarm.cancelSpec(),
+                Alarm.LIST_COMMAND to Alarm.listSpec()
             )
         )
     )
 
     /**
-     * Answers a link.invoke for the commands mgRegisterMessage declares
-     * (the invoke handler receives the command name, as the reference's
-     * TEST_PAYLOADS lookup does). display.card is acknowledged and
-     * logged for now (rendering the card lands in M3); device.health
-     * reports the battery level; device.guide returns the Markdown
+     * Answers a link.invoke for the commands mgRegisterMessage
+     * declares. Since 0.18.13 the handler also receives the
+     * params object (both BLE and Wi-Fi paths; it used to be
+     * dropped), which argument-taking commands need:
+     * alarm.set/cancel/list (plan §2) and display.card's
+     * title/body (still acknowledged + length-logged only,
+     * rendering is a separate item). device.health reports
+     * the battery level; device.guide returns the Markdown
      * usage guide (DeviceGuide, protocols/DEVICE.md);
-     * device.location answers with the last known location and
-     * kicks a single-shot fix (LocationFetcher, never blocks).
+     * device.location answers with the last known location
+     * and kicks a single-shot fix (never blocks).
      */
-    private fun mgInvoke(name: String): Any? = when (name) {
+    private fun mgInvoke(
+        name: String, params: Map<String, Any?>
+    ): Any? = when (name) {
         "display.card" -> {
-            log("mg: display.card invoked (rendering lands in M3)")
+            val title = params["title"] as? String
+            val body = params["body"] as? String
+            log(
+                "mg: display.card invoked " +
+                    "(titleLen=${title?.length} " +
+                    "bodyLen=${body?.length}; not rendered yet)"
+            )
             updateStatus("display.card invoked")
             linkedMapOf("shown" to true)
         }
@@ -2137,6 +2518,11 @@ class GadgetRuntime(private val appContext: Context) {
         )
         DeviceGuide.COMMAND -> DeviceGuide.payload()
         DeviceLocation.COMMAND -> locationFetcher.current()
+        Alarm.SET_COMMAND -> alarmSet(params)
+        Alarm.CANCEL_COMMAND -> alarmCancel(params)
+        Alarm.LIST_COMMAND -> Alarm.listPayload(
+            loadAlarms(), System.currentTimeMillis()
+        )
         else -> null
     }
 
@@ -2171,7 +2557,7 @@ class GadgetRuntime(private val appContext: Context) {
             }
         },
         registerMessage = { id -> mgRegisterMessage(id) },
-        invokeHandler = { name -> mgInvoke(name) },
+        invokeHandler = { name, params -> mgInvoke(name, params) },
         storeWifiTokens = { access, refresh ->
             pairingPrefs().edit()
                 .putString("wifi_access_token", access)
@@ -3086,8 +3472,8 @@ class GadgetRuntime(private val appContext: Context) {
      * utterance finishes. PTT/recording start flushes the
      * queue (user interrupt).
      */
-    private fun speakReply(text: String) {
-        if (!isTtsEnabled()) {
+    private fun speakReply(text: String, force: Boolean = false) {
+        if (!force && !isTtsEnabled()) {
             log("memo: TTS off; reply shown only (len=${text.length})")
             return
         }
@@ -3380,7 +3766,7 @@ class GadgetRuntime(private val appContext: Context) {
         onCaptureStop = { stopCapture(flush = true) },
         log = { msg -> log(msg) },
         registerMessage = { mgRegisterMessage() },
-        invokeHandler = { name -> mgInvoke(name) },
+        invokeHandler = { name, params -> mgInvoke(name, params) },
         // Link-mode timers land back on the worker, the thread that
         // drives every MgConnection entry point; advScheduler only
         // keeps the clock (its own work must never block on a send).

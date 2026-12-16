@@ -25,6 +25,32 @@ class BootReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent?) {
         if (intent?.action != Intent.ACTION_BOOT_COMPLETED) return
+        // Alarms (0.18.13): AlarmManager registrations do
+        // not survive reboot, so re-arm stored alarms even
+        // when the gadget service does not auto-start
+        // (never set up / forgotten). Long-stale ones are
+        // pruned; just-missed ones fire at once via
+        // AlarmReceiver.
+        try {
+            val ui = context.getSharedPreferences(
+                "ui", Context.MODE_PRIVATE
+            )
+            val stored = Alarm.parse(ui.getString("alarms", null))
+            val kept = Alarm.pruneStale(
+                stored, System.currentTimeMillis()
+            )
+            if (kept.size != stored.size) {
+                ui.edit()
+                    .putString("alarms", Alarm.serialize(kept))
+                    .apply()
+            }
+            AlarmScheduler.scheduleAll(context, kept)
+            if (kept.isNotEmpty()) {
+                Log.i(TAG, "boot: ${kept.size} alarm(s) re-armed")
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "boot: alarm re-arm failed: ${e.message}")
+        }
         val prefs = context.getSharedPreferences("pairing", Context.MODE_PRIVATE)
         val setUp = W4Policy.shouldAutoStartOnBoot(
             paired = prefs.getBoolean("paired", false),

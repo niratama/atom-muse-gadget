@@ -49,6 +49,14 @@ class GadgetService : Service() {
         // Repeated starts (Activity re-entry, sticky restart) are
         // no-ops inside the runtime.
         runtime.start()
+        // Alarm trigger (0.18.13): AlarmReceiver revives
+        // this service with the alarm id; ringing lives in
+        // the runtime. Delivered after start() so a cold
+        // process rings with the runtime fully up.
+        if (intent?.action == ACTION_ALARM_FIRE) {
+            intent.getStringExtra(AlarmScheduler.EXTRA_ID)
+                ?.let { runtime.onAlarmFired(it) }
+        }
         return START_STICKY
     }
 
@@ -96,6 +104,9 @@ class GadgetService : Service() {
     }
 
     companion object {
+        /** AlarmReceiver -> service: ring this alarm id. */
+        const val ACTION_ALARM_FIRE =
+            "jp.poi.atomgadget.ALARM_FIRE_SERVICE"
         internal const val CHANNEL_ID = "gadget"
         private const val NOTIFICATION_ID = 1
     }
