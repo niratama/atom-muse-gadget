@@ -44,16 +44,22 @@ enum class AvatarState(val asset: String, val videoAsset: String?) {
     WORKING("goma_working.png", "avatar/connecting.mp4"),
     PAIRING("goma_milestone.png", "avatar/pairing.mp4"),
     TOUCH("goma_idle.png", "avatar/touch.mp4"),
+    // Upside-down spike (0.18.19, record 81): one-shot
+    // clip with rotate=180 metadata; debug trigger only.
+    UPSIDE_DOWN("goma_idle.png", "avatar/upside-down.mp4"),
     SCREENSAVER("avatar/screensaver.png", null);
 
     val label: String get() = name.lowercase()
+
+    /** One-shot states play once (upside-down spike). */
+    val loops: Boolean get() = this != UPSIDE_DOWN
 
     /**
      * State label under the avatar (0.13.0), hidden while idle:
      * null means "show nothing".
      */
     val labelJa: String? get() = when (this) {
-        IDLE, SCREENSAVER, TOUCH -> null
+        IDLE, SCREENSAVER, TOUCH, UPSIDE_DOWN -> null
         RECORDING -> "録音中"
         WAITING -> "考え中"
         SPEAKING -> "読み上げ中"
@@ -152,7 +158,8 @@ object AvatarMotion {
             IDLE_BOB_AMPLITUDE_DP * sine(tMs, IDLE_BOB_PERIOD_MS)
         AvatarState.WAITING, AvatarState.SPEAKING,
         AvatarState.WAKING, AvatarState.WORKING,
-        AvatarState.PAIRING, AvatarState.TOUCH ->
+        AvatarState.PAIRING, AvatarState.TOUCH,
+        AvatarState.UPSIDE_DOWN ->
             MILD_BOB_AMPLITUDE_DP * sine(tMs, MILD_BOB_PERIOD_MS)
         AvatarState.RECORDING, AvatarState.DARK,
         AvatarState.SCREENSAVER -> 0f
@@ -234,4 +241,86 @@ object TouchPolicy {
         } else {
             runtimeState
         }
+}
+
+/**
+ * Upside-down演出判定 (0.18.21, record 82, plan 80).
+ * Pure JVM: OrientationEventListener degrees in, fire /
+ * rotate-target decisions out. Physical portrait (0 deg)
+ * vs reverse portrait (180 deg), each ±30 deg; sideways
+ * and flat (-1) are ignored. Fires only after the
+ * opposite orientation holds for [HOLD_MS]; the caller
+ * gates on auto-rotation ON + IDLE + main screen, and
+ * re-evaluates on a ticker because the listener only
+ * reports changes (a held-still device sends nothing).
+ */
+class UpsideDownPolicy {
+    private var candidateSinceMs = -1L
+    private var cooldownUntilMs = 0L
+    var playing = false
+        private set
+
+    /** true = physical reverse portrait, false = physical
+     *  portrait, null = sideways / flat / unknown. */
+    fun classify(degrees: Int): Boolean? = when {
+        degrees < 0 -> null
+        degrees in 150..210 -> true
+        degrees <= 30 || degrees >= 330 -> false
+        else -> null
+    }
+
+    /** Returns true exactly once when the演出 should fire. */
+    fun onOrientation(
+        degrees: Int,
+        nowMs: Long,
+        currentReverse: Boolean,
+        canFire: Boolean
+    ): Boolean {
+        if (playing || !canFire || nowMs < cooldownUntilMs) {
+            candidateSinceMs = -1L
+            return false
+        }
+        val target = classify(degrees)
+        if (target == null || target == currentReverse) {
+            candidateSinceMs = -1L
+            return false
+        }
+        if (candidateSinceMs < 0L) {
+            candidateSinceMs = nowMs
+            return false
+        }
+        if (nowMs - candidateSinceMs < HOLD_MS) return false
+        candidateSinceMs = -1L
+        playing = true
+        return true
+    }
+
+    /** Playback finished: rotate to the physical orientation
+     *  at finish time (returned-to-normal or sideways/flat
+     *  keeps the current screen orientation). */
+    fun finish(
+        degrees: Int,
+        nowMs: Long,
+        currentReverse: Boolean
+    ): Boolean {
+        playing = false
+        candidateSinceMs = -1L
+        cooldownUntilMs = nowMs + COOLDOWN_MS
+        return classify(degrees) ?: currentReverse
+    }
+
+    fun cancel(nowMs: Long) {
+        playing = false
+        candidateSinceMs = -1L
+        cooldownUntilMs = nowMs + COOLDOWN_MS
+    }
+
+    fun resetCandidate() {
+        candidateSinceMs = -1L
+    }
+
+    companion object {
+        const val HOLD_MS = 600L
+        const val COOLDOWN_MS = 1_000L
+    }
 }

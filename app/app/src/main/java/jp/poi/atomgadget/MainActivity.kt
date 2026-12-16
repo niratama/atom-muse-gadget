@@ -19,8 +19,11 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.ServiceConnection
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
+import android.content.res.Configuration
+import android.database.ContentObserver
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
@@ -33,6 +36,7 @@ import android.graphics.drawable.GradientDrawable
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
+import android.media.MediaMetadataRetriever
 import android.media.MediaPlayer
 import android.location.LocationManager
 import android.net.Uri
@@ -50,6 +54,7 @@ import android.provider.Settings
 import android.util.Log
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.OrientationEventListener
 import android.view.Surface
 import android.view.TextureView
 import android.view.View
@@ -163,6 +168,14 @@ import java.util.Locale
  * 0.18.17: geofence.set/cancel/list invoke (record 77);
  * Muse can register area reminders into the same list
  * this screen edits (onGeofencesChanged refreshes it).
+ *
+ * 0.18.18: app icon (record 78) — candidate B (closer
+ * crop) as adaptive icon + legacy mipmaps.
+ *
+ * 0.18.19: upside-down spike (record 81, plan 80 step 1).
+ * 0.18.21: full upside-down演出 (record 82) — sensor
+ * detection, auto-rotation ON enables / OFF maintains,
+ * IDLE only, startup/resume aligns without animation.
  */
 class MainActivity : Activity() {
 
@@ -293,6 +306,40 @@ class MainActivity : Activity() {
     private var avatarState: AvatarState = AvatarState.DARK
     private var avatarShown = false
     private var wakingUntilMs = 0L
+    // Upside-down演出 (0.18.19 spike, 0.18.21 full,
+    // record 82): OrientationEventListener + pure policy.
+    private var upsideActive = false
+    private var upsideManual = false
+    private var upsideSummary: TextView? = null
+    private var upsideSettingSummary: TextView? = null
+    private val upsidePolicy = UpsideDownPolicy()
+    private var lastOrientationDeg = -1
+    private var upsideAlignPending = true
+    private var upsideAlignDeadlineMs = 0L
+    private val upsideWatchdog = Runnable {
+        finishUpside("watchdog")
+    }
+    private val upsideListener by lazy {
+        object : OrientationEventListener(this) {
+            override fun onOrientationChanged(degrees: Int) {
+                lastOrientationDeg = degrees
+                evaluateUpside()
+            }
+        }
+    }
+    private val autoRotationObserver =
+        object : ContentObserver(Handler(Looper.getMainLooper())) {
+            override fun onChange(selfChange: Boolean) {
+                Log.i("AtomGadget",
+                    "upside: autoRotation=${autoRotationOn()}")
+                if (!autoRotationOn() && upsideActive &&
+                    !upsideManual) {
+                    cancelUpside("auto-rotation off")
+                }
+                refreshUpsideSummaries()
+                evaluateUpside()
+            }
+        }
     private var touchUntilMs = 0L
     private var headsetPlugged = false
     private var pairingConfirm = false
@@ -423,6 +470,7 @@ class MainActivity : Activity() {
             }
         }
         override fun onReply(text: String) = runOnUiThread {
+            if (upsideActive) cancelUpside("reply")
             replyView.text = text
             // 0.18.0: reply while on menu/settings stays put
             // and badges the main dot (owner choice).
@@ -544,6 +592,15 @@ class MainActivity : Activity() {
         // is up; the gadget does not depend on it. The idle
         // screensaver dims instead of letting it sleep.
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        // Restore persisted screen orientation (0.18.21)
+        // before the UI is built; resume then aligns to the
+        // physical orientation without animation.
+        requestedOrientation =
+            if (uiPrefs().getBoolean("upside_reverse", false)) {
+                ActivityInfo.SCREEN_ORIENTATION_REVERSE_PORTRAIT
+            } else {
+                ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            }
         buildUi()
         registerReceiver(screenReceiver, IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_OFF)
@@ -570,6 +627,24 @@ class MainActivity : Activity() {
         } else {
             requestPermissions(missing.toTypedArray(), REQ_LOCATION)
         }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        // Spike: configChanges keeps the Activity alive across
+        // portrait <-> reverse portrait; log + reapply video
+        // transform so recreation (or its absence) is visible.
+        Log.i(
+            "AtomGadget",
+            "upside: onConfigurationChanged " +
+                "orientation=${newConfig.orientation} " +
+                "requested=$requestedOrientation " +
+                "displayRotation=${windowManager.defaultDisplay.rotation}"
+        )
+        if (::avatarVideoViews.isInitialized) {
+            for (slot in 0..1) applyVideoTransform(slot)
+        }
+        refreshUpsideSummaries()
     }
 
     override fun onResume() {
@@ -599,10 +674,37 @@ class MainActivity : Activity() {
         if (screen == Screen.CAMERA) startCameraIfReady()
         if (screen == Screen.REON_SCAN) startReonScan()
         enableNfcReader()
+        // Upside-down (0.18.21): align without animation on
+        // startup/resume (first clear reading within 2 s),
+        // then sensor-driven演出 while resumed.
+        upsideAlignPending = true
+        upsideAlignDeadlineMs = SystemClock.uptimeMillis() + 2_000L
+        upsidePolicy.resetCandidate()
+        try {
+            contentResolver.registerContentObserver(
+                Settings.System.getUriFor(
+                    Settings.System.ACCELEROMETER_ROTATION),
+                false, autoRotationObserver)
+        } catch (e: Exception) {
+            Log.w("AtomGadget", "upside: observer failed", e)
+        }
+        if (upsideListener.canDetectOrientation()) {
+            upsideListener.enable()
+        }
+        refreshUpsideSummaries()
+        evaluateUpside()
     }
 
     override fun onPause() {
         resumed = false
+        upsideListener.disable()
+        try {
+            contentResolver.unregisterContentObserver(
+                autoRotationObserver)
+        } catch (e: Exception) { /* ignore */ }
+        upsideAlignPending = false
+        if (upsideActive) cancelUpside("pause")
+        upsidePolicy.resetCandidate()
         stopReonScan()
         disableNfcReader()
         // Pause avatar animation: screen off / covered costs
@@ -1249,6 +1351,7 @@ class MainActivity : Activity() {
             alarmRingingView.visibility = View.GONE
             return
         }
+        if (upsideActive) cancelUpside("alarm")
         alarmRingingLabel.text = entry.label
         alarmRingingTime.text = SimpleDateFormat(
             "HH:mm", Locale.JAPAN
@@ -2448,7 +2551,7 @@ class MainActivity : Activity() {
             videoSurfaces[slot] = surface
             player.setSurface(surface)
             setVideoDataSource(player, asset)
-            player.isLooping = true
+            player.isLooping = state.loops
             player.setVolume(0f, 0f)
             player.setOnPreparedListener {
                 if (generation != videoGeneration ||
@@ -2472,6 +2575,19 @@ class MainActivity : Activity() {
                 motionHandler.postDelayed({
                     swapVideoSlot(slot, generation)
                 }, 400L)
+            }
+            if (!state.loops) {
+                player.setOnCompletionListener {
+                    if (generation == videoGeneration &&
+                        videoPlayers[slot] === player
+                    ) {
+                        Log.i(
+                            "AtomGadget",
+                            "upside: playback completed $asset"
+                        )
+                        finishUpside("completed")
+                    }
+                }
             }
             player.setOnInfoListener { _, what, _ ->
                 if (what == MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START) {
@@ -2690,8 +2806,185 @@ class MainActivity : Activity() {
             ) = Unit
         }
 
+    // --- Upside-down演出 (0.18.21, record 82, plan 80) ---
+    // Owner decisions (2026-12-16): auto-rotation ON
+    // enables the演出, OFF maintains the current screen
+    // orientation; fire only from IDLE on the main screen;
+    // startup/resume aligns without animation. The clip's
+    // rotate=180 flag is honoured by MediaPlayer (spike
+    // confirmed on device), so no transform compensation.
+
+    private fun currentReverse(): Boolean =
+        requestedOrientation ==
+            ActivityInfo.SCREEN_ORIENTATION_REVERSE_PORTRAIT
+
+    private fun autoRotationOn(): Boolean = try {
+        Settings.System.getInt(
+            contentResolver,
+            Settings.System.ACCELEROMETER_ROTATION, 0
+        ) != 0
+    } catch (e: Exception) { false }
+
+    private fun upsideEnabled(): Boolean =
+        uiPrefs().getBoolean("upside_enabled", true)
+
+    private fun applyScreenOrientation(
+        reverse: Boolean, reason: String
+    ) {
+        if (reverse == currentReverse()) return
+        Log.i(
+            "AtomGadget",
+            "upside: rotate to=" +
+                (if (reverse) "reverse" else "portrait") +
+                " reason=$reason"
+        )
+        requestedOrientation =
+            if (reverse) {
+                ActivityInfo.SCREEN_ORIENTATION_REVERSE_PORTRAIT
+            } else {
+                ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            }
+        uiPrefs().edit()
+            .putBoolean("upside_reverse", reverse).apply()
+        refreshUpsideSummaries()
+    }
+
+    /** Sensor evaluation; also driven by the motion ticker
+     *  because the listener only reports changes. */
+    private fun evaluateUpside() {
+        if (!resumed || upsideActive) return
+        val now = SystemClock.uptimeMillis()
+        if (upsideAlignPending) {
+            if (now > upsideAlignDeadlineMs) {
+                upsideAlignPending = false
+            } else {
+                val target =
+                    upsidePolicy.classify(lastOrientationDeg)
+                if (target != null) {
+                    upsideAlignPending = false
+                    if (autoRotationOn() && upsideEnabled()) {
+                        applyScreenOrientation(target, "align")
+                    }
+                    return
+                }
+                return
+            }
+        }
+        val canFire = screen == Screen.MAIN &&
+            !screensaverShowing && !pairingConfirm &&
+            avatarState == AvatarState.IDLE &&
+            runtimeAvatarState == AvatarState.IDLE &&
+            autoRotationOn() && upsideEnabled()
+        if (upsidePolicy.onOrientation(
+                lastOrientationDeg, now,
+                currentReverse(), canFire
+            )
+        ) {
+            startUpside(manual = false)
+        }
+    }
+
+    private fun startUpside(manual: Boolean) {
+        if (upsideActive) return
+        val asset = AvatarState.UPSIDE_DOWN.videoAsset!!
+        var rotation: String? = null
+        try {
+            val retriever = MediaMetadataRetriever()
+            try {
+                assets.openFd(asset).use { fd ->
+                    retriever.setDataSource(
+                        fd.fileDescriptor, fd.startOffset, fd.length
+                    )
+                }
+                rotation = retriever.extractMetadata(
+                    MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION
+                )
+            } finally {
+                retriever.release()
+            }
+        } catch (e: Exception) {
+            Log.w("AtomGadget", "upside: metadata read failed", e)
+        }
+        Log.i(
+            "AtomGadget",
+            "upside: start manual=$manual asset=$asset " +
+                "metadataRotation=$rotation " +
+                "requested=$requestedOrientation " +
+                "displayRotation=${windowManager.defaultDisplay.rotation}"
+        )
+        upsideActive = true
+        upsideManual = manual
+        noteInteraction()
+        hideScreensaver()
+        showScreen(Screen.MAIN)
+        // Force re-prepare even if a previous run left the
+        // asset as current (one-shot player sits completed).
+        if (currentVideoAsset == asset) stopAvatarVideo()
+        avatarShown = false
+        applyEffectiveAvatar()
+        motionHandler.removeCallbacks(upsideWatchdog)
+        motionHandler.postDelayed(upsideWatchdog, 6_000L)
+    }
+
+    private fun finishUpside(reason: String) {
+        if (!upsideActive) return
+        val manual = upsideManual
+        upsideActive = false
+        upsideManual = false
+        motionHandler.removeCallbacks(upsideWatchdog)
+        val now = SystemClock.uptimeMillis()
+        // Manual (debug) toggles; sensor playback rotates
+        // to the physical orientation at finish time.
+        val target = if (manual) {
+            upsidePolicy.cancel(now)
+            !currentReverse()
+        } else {
+            upsidePolicy.finish(
+                lastOrientationDeg, now, currentReverse()
+            )
+        }
+        Log.i(
+            "AtomGadget",
+            "upside: finish reason=$reason manual=$manual " +
+                "targetReverse=$target " +
+                "displayRotation=${windowManager.defaultDisplay.rotation}"
+        )
+        applyScreenOrientation(target, reason)
+        avatarShown = false
+        applyEffectiveAvatar()
+        refreshUpsideSummaries()
+    }
+
+    private fun cancelUpside(reason: String) {
+        if (!upsideActive) return
+        upsideActive = false
+        upsideManual = false
+        motionHandler.removeCallbacks(upsideWatchdog)
+        upsidePolicy.cancel(SystemClock.uptimeMillis())
+        Log.i("AtomGadget", "upside: cancelled reason=$reason")
+        avatarShown = false
+        applyEffectiveAvatar()
+    }
+
+    private fun refreshUpsideSummaries() {
+        upsideSummary?.text =
+            if (currentReverse()) {
+                "現在 reverse portrait・タップで再生→回転"
+            } else {
+                "現在 portrait・タップで再生→回転"
+            }
+        upsideSettingSummary?.text = when {
+            !upsideEnabled() -> "OFF"
+            autoRotationOn() -> "ON・自動回転ONで有効"
+            else -> "ON・自動回転OFFのため無効（向き維持）"
+        }
+    }
+
     private fun setAvatar(state: AvatarState) {
         runtimeAvatarState = state
+        if (upsideActive && state != AvatarState.IDLE) {
+            cancelUpside("runtime $state")
+        }
         if (state == AvatarState.RECORDING ||
             state == AvatarState.WAITING ||
             state == AvatarState.SPEAKING
@@ -2713,7 +3006,9 @@ class MainActivity : Activity() {
     private fun applyEffectiveAvatar() {
         if (!::avatarView.isInitialized) return
         val nowMs = SystemClock.uptimeMillis()
-        val effective = if (pairingConfirm) {
+        val effective = if (upsideActive) {
+            AvatarState.UPSIDE_DOWN
+        } else if (pairingConfirm) {
             AvatarState.PAIRING
         } else if (TouchPolicy.effectiveState(
                 runtimeAvatarState, nowMs, touchUntilMs
@@ -2795,6 +3090,7 @@ class MainActivity : Activity() {
                 applyEffectiveAvatar()
             }
             updateScreensaver(now)
+            evaluateUpside()
             // No per-frame avatar transforms since 0.14.0 (the
             // video clips move on their own), so the ticker
             // only watches waking expiry + the screensaver:
@@ -4735,6 +5031,21 @@ class MainActivity : Activity() {
         ttsRateView = settingRow(list, "読み上げ速度", "1.00×") {
             showSettingChoice(SettingChoiceKind.TTS_RATE)
         }
+        upsideSettingSummary = settingRow(
+            list, "逆さ演出", ""
+        ) {
+            uiPrefs().edit()
+                .putBoolean("upside_enabled", !upsideEnabled())
+                .apply()
+            if (!upsideEnabled() && upsideActive &&
+                !upsideManual) {
+                cancelUpside("setting off")
+            }
+            upsidePolicy.resetCandidate()
+            refreshUpsideSummaries()
+            evaluateUpside()
+        }
+        refreshUpsideSummaries()
         settingRow(list, "音声クレジット", "sanoTTS-jp（つくよみちゃん）")
 
         list.addView(sectionHeader("NFCタグ"))
@@ -4777,6 +5088,12 @@ class MainActivity : Activity() {
         headsetStateView = settingRow(
             list, "イヤホンボタン最終イベント", "イヤホンボタン: 未受信"
         )
+        upsideSummary = settingRow(
+            list, "逆さ演出（手動）", "現在 portrait・タップで再生→回転"
+        ) {
+            startUpside(manual = true)
+        }
+        refreshUpsideSummaries()
 
         list.addView(sectionHeader("ログ"))
         settingRow(list, "ログ表示", "タップで表示") {

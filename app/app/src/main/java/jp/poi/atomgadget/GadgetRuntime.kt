@@ -237,7 +237,7 @@ class GadgetRuntime(private val appContext: Context) {
         private const val CHUNK_MAGIC = 0xFE
         private const val CHUNK_HEADER_BYTES = 3
         private const val MAX_NOTIFY_CHUNK = 160
-        const val VERSION = "0.18.17"
+        const val VERSION = "0.18.21"
         const val SIDE_CHAT_LIST_WAIT_MS = 180_000L
         // Linux network.py CURRENT_CONNECTION_LABEL: the dummy
         // wifi_scan entry offered when already online.

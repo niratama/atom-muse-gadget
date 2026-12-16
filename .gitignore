@@ -12,6 +12,8 @@ app/local.properties
 *.png
 
 # avatar assets are source, not screenshots
+# app icon mipmaps (record 78) are source too
+!app/app/src/main/res/**/*.png
 !app/app/src/main/assets/*.png
 !app/app/src/main/assets/**/*.png
 

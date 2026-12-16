@@ -15,6 +15,7 @@ Note: idle / disconnected were originally flipbook, changed to low-fps video per
 | 接続中 connecting | video/connecting.mp4 (85,515 B, 8s, 12fps) | video | Reused goma album vid-dark-making.mp4 |
 | ペアリング待ち pairing | video/pairing.mp4 (84,123 B, 10s, 12fps) | video | v4: 4 reference images, strong eye spec; loaf pose |
 | タッチ反応 touch | video/touch.mp4 (39,958 B, 4s, 12fps) | video | Generated: 4 reference images, strong eye spec; petted/happy, eyes narrowed (2026-12-14, 0.14.3) |
+| 逆さ upside-down | video/upside-down.mp4 (75,027 B, 4s, 12fps) | video | Regenerated 2026-12-16 (record 79): 4 reference images, strong eye spec; upright idle -> flips upside down in image -> falls toward top of image (gravity) -> gets up to idle. Trimmed 0.8-7.2s at 1.6x |
 | スクリーンセーバー screensaver | video/screensaver.png (42,138 B, 240x240) | still | goma_base on black |
 
 Total video/ ≈ 748 KB.

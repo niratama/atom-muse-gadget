@@ -144,7 +144,7 @@ fun main() {
         AvatarState.SCREENSAVER.videoAsset == null)
     check("video assets distinct",
         AvatarState.values().mapNotNull { it.videoAsset }
-            .toSet().size == 9)
+            .toSet().size == 10)
     check("every video state has poster fallback",
         AvatarState.values().filter { it.videoAsset != null }
             .all { it.asset.endsWith(".png") })
@@ -168,6 +168,40 @@ fun main() {
         TouchPolicy.effectiveState(AvatarState.DARK, 100L, 4100L) ==
             AvatarState.DARK)
     check("touch label hidden", AvatarState.TOUCH.labelJa == null)
+
+    // 0.18.19: upside-down spike one-shot state.
+    check("upside-down video asset",
+        AvatarState.UPSIDE_DOWN.videoAsset ==
+            "avatar/upside-down.mp4")
+    check("upside-down is one-shot, others loop",
+        !AvatarState.UPSIDE_DOWN.loops &&
+        AvatarState.values().filter { it != AvatarState.UPSIDE_DOWN }
+            .all { it.loops })
+    check("upside-down label hidden",
+        AvatarState.UPSIDE_DOWN.labelJa == null)
+    check("touch cannot interrupt upside-down",
+        !TouchPolicy.canTouch(AvatarState.UPSIDE_DOWN))
+
+    // 0.18.21: upside-down policy (record 82).
+    val up = UpsideDownPolicy()
+    check("upside classify portrait", up.classify(0) == false && up.classify(30) == false && up.classify(330) == false)
+    check("upside classify reverse", up.classify(180) == true && up.classify(150) == true && up.classify(210) == true)
+    check("upside classify sideways/flat null", up.classify(90) == null && up.classify(270) == null && up.classify(-1) == null)
+    check("upside no fire aligned", !up.onOrientation(0, 0L, false, true))
+    check("upside candidate starts", !up.onOrientation(180, 100L, false, true))
+    check("upside hold not yet", !up.onOrientation(180, 699L, false, true))
+    check("upside fires after hold", up.onOrientation(180, 700L, false, true))
+    check("upside no refire while playing", !up.onOrientation(0, 5000L, false, true))
+    check("upside finish rotates to physical", up.finish(180, 5000L, false))
+    check("upside cooldown blocks", !up.onOrientation(0, 5500L, true, true) && !up.onOrientation(0, 6100L, true, true))
+    check("upside fires back after cooldown+hold", up.onOrientation(0, 6700L, true, true))
+    check("upside finish returned keeps current", up.finish(180, 9000L, true))
+    check("upside gated resets candidate", !up.onOrientation(0, 11000L, true, false) && !up.onOrientation(0, 12000L, true, true) && !up.onOrientation(0, 12500L, true, true))
+    check("upside sideways resets candidate", !up.onOrientation(90, 12600L, true, true) && !up.onOrientation(0, 12700L, true, true) && !up.onOrientation(0, 13200L, true, true))
+    check("upside fires again", up.onOrientation(0, 13300L, true, true))
+    up.cancel(14000L)
+    check("upside cancel cooldown", !up.onOrientation(180, 14500L, false, true))
+    check("upside finish flat keeps current", UpsideDownPolicy().finish(-1, 0L, true))
 
     println("avatar: $checks checks, failures=$failures")
     if (failures > 0) kotlin.system.exitProcess(1)

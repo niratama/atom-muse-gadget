@@ -114,7 +114,7 @@ CLANG="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-cl
   --manifest "$APP_DIR/app/src/main/AndroidManifest.xml" \
   -A "$BUILD/assets" \
   --min-sdk-version 28 --target-sdk-version 28 \
-  --version-code 91 --version-name 0.18.17 \
+  --version-code 95 --version-name 0.18.21 \
   "$BUILD/res.zip"
 
 # 3) dex
