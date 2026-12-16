@@ -185,6 +185,78 @@ fun main() {
         Geofence.listSubtitle(entry) ==
             "有効・半径300m・一回だけ・タップで編集・削除")
 
+    // Invoke params (0.18.17): numbers arrive as Double.
+    val setOk = Geofence.parseSetParams(mapOf(
+        "name" to "川口駅", "latitude" to 35.8,
+        "longitude" to 139.7, "message" to "回収"
+    ))
+    check("set params defaults", setOk is Geofence.SetRequest.Ok &&
+        setOk.id == null && setOk.radiusM == 300 &&
+        setOk.once && setOk.enabled)
+    val setFull = Geofence.parseSetParams(mapOf(
+        "id" to "g123", "name" to "駅", "latitude" to 35,
+        "longitude" to 139, "message" to "用事",
+        "radius_m" to 500.0, "once" to false,
+        "enabled" to false
+    ))
+    check("set params full", setFull is Geofence.SetRequest.Ok &&
+        setFull.id == "g123" && setFull.radiusM == 500 &&
+        !setFull.once && !setFull.enabled &&
+        setFull.latitude == 35.0)
+    fun setErr(params: Map<String, Any?>) =
+        Geofence.parseSetParams(params) is Geofence.SetRequest.Err
+    val base = mapOf<String, Any?>(
+        "name" to "駅", "latitude" to 35.8,
+        "longitude" to 139.7, "message" to "用事"
+    )
+    check("set missing name", setErr(base - "name"))
+    check("set missing lat", setErr(base - "latitude"))
+    check("set lat range", setErr(base + ("latitude" to 91.0)))
+    check("set lon type", setErr(base + ("longitude" to "139")))
+    check("set radius choice", setErr(base + ("radius_m" to 250.0)))
+    check("set radius fractional",
+        setErr(base + ("radius_m" to 300.5)))
+    check("set once type", setErr(base + ("once" to "yes")))
+    check("set name too long",
+        setErr(base + ("name" to "あ".repeat(33))))
+    check("set message empty", setErr(base + ("message" to " ")))
+    check("set id invalid", setErr(base + ("id" to "a\tb")))
+    check("cancel params",
+        Geofence.parseCancelParams(mapOf("id" to " g1 ")) == "g1" &&
+            Geofence.parseCancelParams(emptyMap()) == null &&
+            Geofence.parseCancelParams(mapOf("id" to 3)) == null)
+
+    // Specs / payloads: coordinates never leave the device.
+    check("command names",
+        Geofence.SET_COMMAND == "geofence.set" &&
+            Geofence.CANCEL_COMMAND == "geofence.cancel" &&
+            Geofence.LIST_COMMAND == "geofence.list")
+    val setSpec = Geofence.setSpec()
+    check("set spec required",
+        (setSpec["required"] as Map<*, *>).keys ==
+            setOf("name", "latitude", "longitude", "message"))
+    val payload = Geofence.setPayload(entry)
+    @Suppress("UNCHECKED_CAST")
+    val geo = payload["geofence"] as Map<String, Any?>
+    check("set payload fields", payload["ok"] == true &&
+        geo["id"] == "abc" && geo["radius_m"] == 300 &&
+        geo["once"] == true && geo["enabled"] == true)
+    check("payload hides coords",
+        "latitude" !in geo && "longitude" !in geo)
+    val list = Geofence.listPayload(listOf(entry))
+    check("list payload", list["ok"] == true &&
+        (list["geofences"] as List<*>).size == 1)
+    check("cancel payload",
+        Geofence.cancelPayload("abc", true) ==
+            mapOf("ok" to true, "id" to "abc", "removed" to true))
+    check("error payload",
+        Geofence.errorPayload("x") ==
+            mapOf("ok" to false, "error" to "x"))
+    val setLog = Geofence.logLine("set", entry)
+    check("set log masked", "nameLen=3" in setLog &&
+        "川口駅" !in setLog && "35" !in setLog &&
+        "回収" !in setLog)
+
     println("geofence checks=$checks failures=$failures")
     if (failures > 0) kotlin.system.exitProcess(1)
 }

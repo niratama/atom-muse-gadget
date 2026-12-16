@@ -7,9 +7,10 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
- * Pure-JVM geofence reminder logic (0.18.12, record 71):
- * registry (de)serialization, haversine distance, and the
- * entry/exit policy. No Android types here so it can be
+ * Pure-JVM geofence reminder logic (0.18.12, record 71;
+ * geofence.set/cancel/list invoke 0.18.17, record 77):
+ * registry (de)serialization, haversine distance, the
+ * entry/exit policy, and invoke-params parsing/specs. No Android types here so it can be
  * unit-tested on the JVM (app/test-geofence.sh);
  * GeofenceMonitor owns LocationManager, MainActivity owns
  * the registration UI, GadgetRuntime owns prefs + sending.
@@ -21,6 +22,10 @@ import kotlin.math.sqrt
  * distance band / accuracy / result only.
  */
 object Geofence {
+
+    const val SET_COMMAND = "geofence.set"
+    const val CANCEL_COMMAND = "geofence.cancel"
+    const val LIST_COMMAND = "geofence.list"
 
     const val MAX_NAME_CHARS = 32
     const val MAX_MESSAGE_CHARS = 120
@@ -204,6 +209,237 @@ object Geofence {
             }
         }
     }
+
+
+    // -------------------------------------------------- invoke params
+
+    fun validId(id: String): Boolean =
+        id.isNotEmpty() && id.length <= 64 &&
+            id.none { it.isISOControl() || it == '\t' }
+
+    sealed class SetRequest {
+        data class Ok(
+            /** Existing id to update, or null for a new entry. */
+            val id: String?,
+            val name: String,
+            val latitude: Double,
+            val longitude: Double,
+            val radiusM: Int,
+            val message: String,
+            val once: Boolean,
+            val enabled: Boolean
+        ) : SetRequest()
+        data class Err(val error: String) : SetRequest()
+    }
+
+    /**
+     * Parse geofence.set params (0.18.17). Numbers arrive
+     * as Double from MiniJson. Required: name, latitude,
+     * longitude, message. Optional: id (update that entry,
+     * resetting its inside/candidate state), radius_m
+     * (200/300/500, default 300), once (default true),
+     * enabled (default true). Coordinates are accepted
+     * here because Muse looked the place up; they are
+     * stored on-device only and never echoed back in
+     * payloads or logs (see entryPayload).
+     */
+    fun parseSetParams(params: Map<String, Any?>): SetRequest {
+        val rawName = params["name"]
+            ?: return SetRequest.Err("name is required")
+        if (rawName !is String) {
+            return SetRequest.Err("name must be a string")
+        }
+        val name = normalizeName(rawName)
+            ?: return SetRequest.Err(
+                "name must be 1-$MAX_NAME_CHARS characters"
+            )
+        val rawMessage = params["message"]
+            ?: return SetRequest.Err("message is required")
+        if (rawMessage !is String) {
+            return SetRequest.Err("message must be a string")
+        }
+        val message = normalizeMessage(rawMessage)
+            ?: return SetRequest.Err(
+                "message must be 1-$MAX_MESSAGE_CHARS characters"
+            )
+        val latitude = (params["latitude"] as? Number)
+            ?.toDouble()
+            ?: return SetRequest.Err(
+                "latitude is required and must be a number"
+            )
+        if (!validLatitude(latitude)) {
+            return SetRequest.Err("latitude out of range")
+        }
+        val longitude = (params["longitude"] as? Number)
+            ?.toDouble()
+            ?: return SetRequest.Err(
+                "longitude is required and must be a number"
+            )
+        if (!validLongitude(longitude)) {
+            return SetRequest.Err("longitude out of range")
+        }
+        val radiusM = when (val raw = params["radius_m"]) {
+            null -> DEFAULT_RADIUS_M
+            is Number -> {
+                val d = raw.toDouble()
+                if (!d.isFinite() || d != Math.floor(d)) {
+                    return SetRequest.Err(
+                        "radius_m must be one of $RADII_M"
+                    )
+                }
+                d.toInt()
+            }
+            else -> return SetRequest.Err(
+                "radius_m must be one of $RADII_M"
+            )
+        }
+        if (!validRadius(radiusM)) {
+            return SetRequest.Err("radius_m must be one of $RADII_M")
+        }
+        val once = when (val raw = params["once"]) {
+            null -> true
+            is Boolean -> raw
+            else -> return SetRequest.Err("once must be a boolean")
+        }
+        val enabled = when (val raw = params["enabled"]) {
+            null -> true
+            is Boolean -> raw
+            else -> return SetRequest.Err(
+                "enabled must be a boolean"
+            )
+        }
+        val id = when (val raw = params["id"]) {
+            null -> null
+            is String -> raw.trim().takeIf { validId(it) }
+                ?: return SetRequest.Err("id is invalid")
+            else -> return SetRequest.Err("id must be a string")
+        }
+        return SetRequest.Ok(
+            id, name, latitude, longitude, radiusM,
+            message, once, enabled
+        )
+    }
+
+    /** geofence.cancel id, or null when missing/invalid. */
+    fun parseCancelParams(params: Map<String, Any?>): String? {
+        val id = (params["id"] as? String)?.trim() ?: return null
+        return if (validId(id)) id else null
+    }
+
+    // -------------------------------------------------- specs / payloads
+
+    fun setSpec(): Map<String, Any?> = linkedMapOf(
+        "description" to
+            "Register an area reminder on this device: when " +
+            "the owner enters the circle, the device sends " +
+            "a canned text with the name and message to the " +
+            "current chat. Returns the entry id. Coordinates " +
+            "are stored on the device only.",
+        "required" to linkedMapOf(
+            "name" to linkedMapOf(
+                "type" to "string",
+                "description" to
+                    "Place name, up to $MAX_NAME_CHARS characters"
+            ),
+            "latitude" to linkedMapOf(
+                "type" to "number",
+                "description" to "Centre latitude"
+            ),
+            "longitude" to linkedMapOf(
+                "type" to "number",
+                "description" to "Centre longitude"
+            ),
+            "message" to linkedMapOf(
+                "type" to "string",
+                "description" to
+                    "Reminder text sent on entry, up to " +
+                    "$MAX_MESSAGE_CHARS characters"
+            )
+        ),
+        "optional" to linkedMapOf(
+            "id" to linkedMapOf(
+                "type" to "string",
+                "description" to
+                    "Update the entry with this id instead of " +
+                    "creating a new one"
+            ),
+            "radius_m" to linkedMapOf(
+                "type" to "integer",
+                "description" to
+                    "One of $RADII_M (default $DEFAULT_RADIUS_M)"
+            ),
+            "once" to linkedMapOf(
+                "type" to "boolean",
+                "description" to
+                    "Fire once then disable (default true); " +
+                    "false re-fires after each exit and re-entry"
+            ),
+            "enabled" to linkedMapOf(
+                "type" to "boolean",
+                "description" to
+                    "Start monitoring at once (default true)"
+            )
+        ),
+        "timeout_ms" to 5000
+    )
+
+    fun cancelSpec(): Map<String, Any?> = linkedMapOf(
+        "description" to "Remove an area reminder by id.",
+        "required" to linkedMapOf(
+            "id" to linkedMapOf(
+                "type" to "string",
+                "description" to "The id geofence.set returned"
+            )
+        ),
+        "optional" to emptyMap<String, Any?>(),
+        "timeout_ms" to 5000
+    )
+
+    fun listSpec(): Map<String, Any?> = linkedMapOf(
+        "description" to
+            "List area reminders on this device " +
+            "(coordinates are not included).",
+        "required" to emptyMap<String, Any?>(),
+        "optional" to emptyMap<String, Any?>(),
+        "timeout_ms" to 5000
+    )
+
+    /** Payload view of an entry; coordinates never leave. */
+    fun entryPayload(entry: Entry): Map<String, Any?> =
+        linkedMapOf(
+            "id" to entry.id,
+            "name" to entry.name,
+            "radius_m" to entry.radiusM,
+            "message" to entry.message,
+            "once" to entry.once,
+            "enabled" to entry.enabled,
+            "inside" to entry.inside
+        )
+
+    fun setPayload(entry: Entry): Map<String, Any?> = linkedMapOf(
+        "ok" to true,
+        "geofence" to entryPayload(entry)
+    )
+
+    fun errorPayload(error: String): Map<String, Any?> =
+        linkedMapOf("ok" to false, "error" to error)
+
+    fun cancelPayload(id: String, removed: Boolean): Map<String, Any?> =
+        linkedMapOf("ok" to true, "id" to id, "removed" to removed)
+
+    fun listPayload(entries: List<Entry>): Map<String, Any?> =
+        linkedMapOf(
+            "ok" to true,
+            "geofences" to entries.map { entryPayload(it) }
+        )
+
+    /** Masked log: name/message lengths only, no coords. */
+    fun logLine(action: String, entry: Entry): String =
+        "geofence: $action id=${entry.id} " +
+            "nameLen=${entry.name.length} " +
+            "messageLen=${entry.message.length} " +
+            "radius=${entry.radiusM} once=${entry.once} " +
+            "enabled=${entry.enabled}"
 
     // -------------------------------------------------- policy
 

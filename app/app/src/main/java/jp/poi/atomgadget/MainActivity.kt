@@ -3,6 +3,13 @@ package jp.poi.atomgadget
 import android.Manifest
 import android.app.Activity
 import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothManager
+import android.bluetooth.le.BluetoothLeScanner
+import android.bluetooth.le.ScanCallback
+import android.bluetooth.le.ScanFilter
+import android.bluetooth.le.ScanResult
+import android.bluetooth.le.ScanSettings
+import android.os.ParcelUuid
 import android.app.AlertDialog
 import android.content.BroadcastReceiver
 import android.content.ClipData
@@ -135,13 +142,34 @@ import java.util.Locale
  * voice via alarm.set) and a ringing overlay with
  * stop / snooze (5 min). Ringing lives in the runtime;
  * PTT / headset button also stop it.
+ *
+ * 0.18.14: REON POCKET TAG BLE scan spike (record 74).
+ * Settings > REON Tag opens a scan screen; while it is
+ * shown (and resumed) we scan for Sony company id
+ * 0x012D / the tag service UUID, XOR-decode the payload
+ * and show masked-address decoded hex for identifying
+ * the temperature/humidity fields (record 73).
+ *
+ * 0.18.15: formal decode + reon.tag.read invoke
+ * (record 75). Background monitoring lives in the
+ * runtime (ReonTagMonitor, duty-cycled) and only while
+ * enabled in settings (default off); the scan screen
+ * stays as diagnostics and feeds the same cache.
+ * 0.18.16: corrected layout (record 76) — temperature
+ * int16 LE/100 at +3, humidity LE/100 at +5, light raw
+ * at +7, accel raw +8..10, battery +11; the earlier
+ * BE-at-+4 reading was a shifted coincidence.
+ *
+ * 0.18.17: geofence.set/cancel/list invoke (record 77);
+ * Muse can register area reminders into the same list
+ * this screen edits (onGeofencesChanged refreshes it).
  */
 class MainActivity : Activity() {
 
     private enum class Screen {
         MENU, MAIN, HISTORY, SETTINGS, LOG, CAMERA,
         CHAT_PICKER, NFC_LIST, SETTING_CHOICE, TOKEN_INPUT,
-        GEOFENCE_LIST, ALARM_LIST
+        GEOFENCE_LIST, ALARM_LIST, REON_SCAN
     }
 
     private var screen = Screen.MAIN
@@ -163,6 +191,10 @@ class MainActivity : Activity() {
     private lateinit var alarmListView: View
     private lateinit var alarmList: LinearLayout
     private lateinit var alarmListScroll: ScrollView
+    private lateinit var reonScanView: View
+    private lateinit var reonScanList: LinearLayout
+    private lateinit var reonScanScroll: ScrollView
+    private lateinit var reonStateView: TextView
     /** Ringing overlay (0.18.13), above every screen. */
     private lateinit var alarmRingingView: View
     private lateinit var alarmRingingLabel: TextView
@@ -310,6 +342,16 @@ class MainActivity : Activity() {
     private val nfcDebounce = NfcTag.Debounce()
     private var nfcDialog: AlertDialog? = null
 
+    // REON Tag scan spike (0.18.14): scan only while the
+    // scan screen is shown and resumed. Last payload kept
+    // in memory only for same-tag / changed comparison;
+    // the address inside is never logged or displayed.
+    private var reonScanner: BluetoothLeScanner? = null
+    private var reonScanning = false
+    private var reonCount = 0
+    private var reonLast: ReonTag.Parsed? = null
+    private var reonStatusText = "未スキャン"
+
     private var flickDownX = 0f
     private var flickDownY = 0f
     private var flickConsumed = false
@@ -428,6 +470,12 @@ class MainActivity : Activity() {
             refreshAlarmSummary()
             if (screen == Screen.ALARM_LIST) rebuildAlarmList()
         }
+        override fun onGeofencesChanged() = runOnUiThread {
+            refreshGeofenceSummary()
+            if (screen == Screen.GEOFENCE_LIST) {
+                rebuildGeofenceList()
+            }
+        }
         override fun onAlarmRinging(entry: Alarm.Entry?) =
             runOnUiThread { showAlarmRinging(entry) }
         override fun onRecordingLevel(
@@ -450,6 +498,7 @@ class MainActivity : Activity() {
                     screen == Screen.GEOFENCE_LIST ||
                     screen == Screen.ALARM_LIST ||
                     screen == Screen.SETTING_CHOICE ||
+                    screen == Screen.REON_SCAN ||
                     screen == Screen.TOKEN_INPUT)
             ) {
                 // Recording start returns to main (0.18.0).
@@ -546,12 +595,15 @@ class MainActivity : Activity() {
         refreshTtsUi()
         refreshNfcSummary()
         refreshGeofenceSummary()
+        refreshReonSummary()
         if (screen == Screen.CAMERA) startCameraIfReady()
+        if (screen == Screen.REON_SCAN) startReonScan()
         enableNfcReader()
     }
 
     override fun onPause() {
         resumed = false
+        stopReonScan()
         disableNfcReader()
         // Pause avatar animation: screen off / covered costs
         // no ticker wakeups. Restore system brightness.
@@ -638,6 +690,246 @@ class MainActivity : Activity() {
         }
         nfcDialog?.dismiss()
         nfcDialog = null
+    }
+
+
+    // ---- REON Tag BLE scan spike (0.18.14, record 74) ----
+    // Scan only while the scan screen is shown + resumed:
+    // this is a field-identification spike, not a resident
+    // monitor yet. Filters: Sony manufacturer id and the
+    // tag service UUID (either may be in the scan
+    // response; Android merges both into ScanRecord).
+    // Decoded hex is shown with address bytes masked;
+    // logs carry the same masked form only.
+
+    private val reonScanCallback = object : ScanCallback() {
+        override fun onScanResult(
+            callbackType: Int, result: ScanResult?
+        ) {
+            if (result != null) onReonScanResult(result)
+        }
+
+        override fun onBatchScanResults(
+            results: MutableList<ScanResult>?
+        ) {
+            results?.forEach { onReonScanResult(it) }
+        }
+
+        override fun onScanFailed(errorCode: Int) {
+            Log.w("AtomGadget", "reon: scan failed code=$errorCode")
+            runOnUiThread {
+                reonScanning = false
+                reonStatusText = "スキャン失敗（code=$errorCode）"
+                if (screen == Screen.REON_SCAN) rebuildReonScan()
+            }
+        }
+    }
+
+    private fun startReonScan() {
+        if (reonScanning) return
+        if (checkSelfPermission(
+                Manifest.permission.ACCESS_FINE_LOCATION
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            // Android 9: BLE scan results need location.
+            reonStatusText = "位置情報権限がありません"
+            Log.w("AtomGadget", "reon: no location permission")
+            if (screen == Screen.REON_SCAN) rebuildReonScan()
+            return
+        }
+        val manager = getSystemService(Context.BLUETOOTH_SERVICE)
+            as? BluetoothManager
+        val adapter = manager?.adapter
+        if (adapter == null || !adapter.isEnabled) {
+            reonStatusText = "BluetoothがOFFです"
+            Log.w("AtomGadget", "reon: bluetooth off/unavailable")
+            if (screen == Screen.REON_SCAN) rebuildReonScan()
+            return
+        }
+        val scanner = adapter.bluetoothLeScanner
+        if (scanner == null) {
+            reonStatusText = "BLEスキャナが使えません"
+            Log.w("AtomGadget", "reon: no LE scanner")
+            if (screen == Screen.REON_SCAN) rebuildReonScan()
+            return
+        }
+        val filters = listOf(
+            ScanFilter.Builder()
+                .setManufacturerData(ReonTag.COMPANY_ID, null)
+                .build(),
+            ScanFilter.Builder()
+                .setServiceUuid(
+                    ParcelUuid.fromString(ReonTag.SERVICE_UUID)
+                )
+                .build()
+        )
+        val settings = ScanSettings.Builder()
+            .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+            .setCallbackType(ScanSettings.CALLBACK_TYPE_ALL_MATCHES)
+            .setReportDelay(0)
+            .build()
+        try {
+            scanner.startScan(filters, settings, reonScanCallback)
+            reonScanner = scanner
+            reonScanning = true
+            reonStatusText = "スキャン中…（TAGを近づけてください）"
+            Log.i("AtomGadget", "reon: scan started")
+        } catch (e: Exception) {
+            reonStatusText = "スキャン開始失敗: ${e.message}"
+            Log.w("AtomGadget", "reon: startScan failed: ${e.message}")
+        }
+        if (screen == Screen.REON_SCAN) rebuildReonScan()
+    }
+
+    private fun stopReonScan() {
+        if (!reonScanning) return
+        try {
+            reonScanner?.stopScan(reonScanCallback)
+        } catch (e: Exception) {
+            Log.w("AtomGadget", "reon: stopScan failed: ${e.message}")
+        }
+        reonScanning = false
+        reonStatusText = "停止中（${reonCount}件受信）"
+        Log.i("AtomGadget", "reon: scan stopped count=$reonCount")
+    }
+
+    /** Scan callback: binder thread, not the UI thread. */
+    private fun onReonScanResult(result: ScanResult) {
+        val record = result.scanRecord ?: return
+        val payload = record.getManufacturerSpecificData(
+            ReonTag.COMPANY_ID
+        )
+        val uuidSeen = record.serviceUuids?.any {
+            it.toString().equals(ReonTag.SERVICE_UUID, true)
+        } == true
+        if (payload == null) {
+            // Matched the service UUID only: still useful
+            // (proves the tag is legacy-visible), but no
+            // manufacturer payload to decode.
+            Log.i(
+                "AtomGadget",
+                "reon: uuid-only adv rssi=${result.rssi} " +
+                    "uuidSeen=$uuidSeen"
+            )
+            runOnUiThread {
+                if (screen != Screen.REON_SCAN) return@runOnUiThread
+                reonStatusText =
+                    "サービスUUIDのみ受信（RSSI ${result.rssi}、" +
+                        "Manufacturerデータなし）"
+                rebuildReonScan()
+            }
+            return
+        }
+        val parsed = ReonTag.parse(payload)
+        runtime?.noteReonExternal(parsed, result.rssi)
+        val prev = reonLast
+        val sameTag = if (prev?.address != null &&
+            parsed.address != null
+        ) {
+            prev.address.contentEquals(parsed.address)
+        } else null
+        val changed = prev?.let {
+            !it.decoded.contentEquals(parsed.decoded)
+        }
+        reonLast = parsed
+        reonCount++
+        val count = reonCount
+        Log.i(
+            "AtomGadget",
+            ReonTag.logLine(parsed, count, result.rssi, sameTag, changed)
+        )
+        val time = SimpleDateFormat("HH:mm:ss", Locale.JAPAN)
+            .format(Date())
+        runOnUiThread {
+            if (screen != Screen.REON_SCAN) return@runOnUiThread
+            noteInteraction()
+            hideScreensaver()
+            reonStatusText = "スキャン中…（${count}件受信）"
+            // Newest on top, keep the last 12 packets so
+            // byte movement (warm it / breathe on it) can
+            // be compared on screen.
+            val entry = TextView(this).apply {
+                text = ReonTag.screenText(
+                    parsed, count, result.rssi, time, uuidSeen
+                )
+                textSize = 12f
+                typeface = Typeface.MONOSPACE
+                setTextColor(COLOR_TEXT)
+                background = roundedBg(COLOR_SURFACE, 10f)
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                isLongClickable = true
+                setOnLongClickListener {
+                    copyText(text.toString())
+                    true
+                }
+            }
+            // Index 0 is the status note; insert below it.
+            val insertAt = if (reonScanList.childCount > 0) 1 else 0
+            reonScanList.addView(
+                entry, insertAt,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    leftMargin = dp(10); rightMargin = dp(10)
+                    topMargin = dp(6)
+                }
+            )
+            while (reonScanList.childCount > 13) {
+                reonScanList.removeViewAt(reonScanList.childCount - 1)
+            }
+            refreshReonStatusNote()
+            reonScanScroll.post {
+                reonScanScroll.fullScroll(View.FOCUS_UP)
+            }
+        }
+    }
+
+    private fun refreshReonStatusNote() {
+        if (!::reonScanList.isInitialized) return
+        val first = reonScanList.getChildAt(0) as? TextView
+        first?.text = reonStatusText +
+            "\n長押しでコピーできます。アドレス部は伏せ字（XX）です。"
+    }
+
+    private fun rebuildReonScan() {
+        if (!::reonScanList.isInitialized) return
+        // Keep captured entries; only (re)create the status
+        // note at the top when the list is empty.
+        if (reonScanList.childCount == 0) {
+            reonScanList.addView(listNoteText(reonStatusText))
+        }
+        refreshReonStatusNote()
+    }
+
+    /** Settings summary: monitoring state + last reading.
+     *  Without a runtime, fall back to the stored setting. */
+    private fun refreshReonSummary() {
+        if (!::reonStateView.isInitialized) return
+        reonStateView.text = runtime?.reonSummary()
+            ?: ReonTag.summaryText(
+                null, System.currentTimeMillis(),
+                uiPrefs().getBoolean(
+                    "reon_tag_monitoring", false
+                )
+            )
+    }
+
+    /** Tap toggles background monitoring (default off;
+     *  duty-cycled scan in the runtime, record 75). */
+    private fun toggleReonMonitoring() {
+        val next = !(runtime?.isReonMonitoringEnabled()
+            ?: uiPrefs().getBoolean(
+                "reon_tag_monitoring", false
+            ))
+        if (runtime != null) {
+            runtime?.setReonMonitoringEnabled(next)
+        } else {
+            uiPrefs().edit()
+                .putBoolean("reon_tag_monitoring", next)
+                .apply()
+        }
+        refreshReonSummary()
     }
 
     // ---- NFC registry (ui prefs, device-local only) ----
@@ -1844,6 +2136,7 @@ class MainActivity : Activity() {
                 screen == Screen.GEOFENCE_LIST ||
                 screen == Screen.ALARM_LIST ||
                 screen == Screen.SETTING_CHOICE ||
+                screen == Screen.REON_SCAN ||
                 screen == Screen.TOKEN_INPUT ->
                 showScreen(listReturnScreen)
             screen != Screen.MAIN -> showScreen(Screen.MAIN)
@@ -3020,7 +3313,7 @@ class MainActivity : Activity() {
     private fun pageOf(s: Screen): UiPage = when (s) {
         Screen.MENU -> UiPage.MENU
         Screen.SETTINGS, Screen.LOG, Screen.NFC_LIST,
-        Screen.GEOFENCE_LIST,
+        Screen.GEOFENCE_LIST, Screen.REON_SCAN,
         Screen.SETTING_CHOICE, Screen.TOKEN_INPUT ->
             UiPage.SETTINGS
         // Picker is an overlay over its opening page.
@@ -3070,6 +3363,9 @@ class MainActivity : Activity() {
             motionHandler.removeCallbacks(cameraRecordTicker)
             cameraCapture.close()
         }
+        if (previous == Screen.REON_SCAN && next != Screen.REON_SCAN) {
+            stopReonScan()
+        }
         if (next == Screen.MAIN) unreadReplyBadge = false
         menuView.visibility =
             if (next == Screen.MENU) View.VISIBLE else View.GONE
@@ -3101,6 +3397,9 @@ class MainActivity : Activity() {
         tokenInputView.visibility =
             if (next == Screen.TOKEN_INPUT) View.VISIBLE
             else View.GONE
+        reonScanView.visibility =
+            if (next == Screen.REON_SCAN) View.VISIBLE
+            else View.GONE
         if (next != Screen.TOKEN_INPUT &&
             previous == Screen.TOKEN_INPUT
         ) {
@@ -3130,6 +3429,7 @@ class MainActivity : Activity() {
                 refreshNfcSummary()
                 refreshGeofenceSummary()
                 refreshAlarmSummary()
+                refreshReonSummary()
                 refreshServiceSummary()
                 if (runtime == null) {
                     tokenStateView.text =
@@ -3148,6 +3448,10 @@ class MainActivity : Activity() {
             Screen.NFC_LIST -> rebuildNfcList()
             Screen.GEOFENCE_LIST -> rebuildGeofenceList()
             Screen.ALARM_LIST -> rebuildAlarmList()
+            Screen.REON_SCAN -> {
+                rebuildReonScan()
+                if (resumed) startReonScan()
+            }
             Screen.SETTING_CHOICE ->
                 rebuildSettingChoice(scrollToSelected = true)
             Screen.TOKEN_INPUT -> {
@@ -3646,6 +3950,10 @@ class MainActivity : Activity() {
         settingChoiceTitle = choice.titleView
         settingChoiceList = choice.list
         settingChoiceScroll = choice.scroll
+        val reon = fullScreenListView("REON Tag")
+        reonScanView = reon.view
+        reonScanList = reon.list
+        reonScanScroll = reon.scroll
         val token = fullScreenListView("SDKトークン")
         tokenInputView = token.view
         tokenInputList = token.list
@@ -3662,6 +3970,7 @@ class MainActivity : Activity() {
         root.addView(alarmListView, matchParent())
         root.addView(settingChoiceView, matchParent())
         root.addView(tokenInputView, matchParent())
+        root.addView(reonScanView, matchParent())
         pageMarkerView = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -3714,6 +4023,7 @@ class MainActivity : Activity() {
         alarmListView.visibility = View.GONE
         settingChoiceView.visibility = View.GONE
         tokenInputView.visibility = View.GONE
+        reonScanView.visibility = View.GONE
         setContentView(root)
         statusView.text = "starting"
         setAvatar(AvatarState.DARK)
@@ -4444,6 +4754,21 @@ class MainActivity : Activity() {
             showAlarmList()
         }
         refreshAlarmSummary()
+
+        list.addView(sectionHeader("REON Tag"))
+        reonStateView = settingRow(
+            list, "温湿度の監視", "監視OFF・未受信"
+        ) {
+            toggleReonMonitoring()
+        }
+        refreshReonSummary()
+        settingRow(
+            list, "BLEスキャン（診断）",
+            "TAGの広告を受信して温湿度・照度rawと復号hexを表示"
+        ) {
+            listReturnScreen = Screen.SETTINGS
+            showScreen(Screen.REON_SCAN)
+        }
 
         list.addView(sectionHeader("デバッグ"))
         statusView = settingRow(list, "状態", "starting")

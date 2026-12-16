@@ -11,7 +11,7 @@ import android.os.Looper
 
 /**
  * Android side of the geofence reminder (0.18.12, record
- * 71). Subscribes to gps/network only while at least one
+ * 71; invoke registration 0.18.17, record 77). Subscribes to gps/network only while at least one
  * reminder is enabled (plan: no enabled area, no tracking
  * — battery), at a distance-dependent cadence (far
  * 60 s/100 m, near 15 s/25 m, re-subscribing when the
@@ -97,6 +97,26 @@ class GeofenceMonitor(
             return
         }
         subscribe(lm, enabled)
+    }
+
+    /**
+     * Serialized registry update for invoke registration
+     * (geofence.set/cancel): [transform] runs under the
+     * same lock as fix evaluation, so a fix cannot load
+     * the old registry and overwrite a just-registered
+     * entry when it persists state. Saves and reconciles
+     * the subscription before returning the transform's
+     * result.
+     */
+    @Synchronized
+    fun <T> updateEntries(
+        transform: (List<Geofence.Entry>) ->
+            Pair<List<Geofence.Entry>, T>
+    ): T {
+        val (updated, result) = transform(loadEntries())
+        saveEntries(updated)
+        refresh()
+        return result
     }
 
     /** Service stop: drop the subscription at once. */

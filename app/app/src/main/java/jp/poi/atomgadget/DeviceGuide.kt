@@ -32,13 +32,11 @@ object DeviceGuide {
     val GUIDE: String = """
         # Atom (Muse Gadget)
 
-        A first-generation Unihertz Atom phone (240x432 touchscreen,
-        side PTT button, front and back cameras, 3.5 mm headset jack)
-        running a custom Android app that turns it into a Muse gadget.
-        It reaches Muse over its own Wi-Fi connection; Bluetooth to
-        the owner's phone is a slower fallback for voice only. The
-        owner carries it to talk with Muse by voice and to show Muse
-        photos and short videos.
+        A first-generation Unihertz Atom (240x432, side PTT,
+        cameras, headset jack) running a custom Muse gadget
+        app. It reaches Muse over its own Wi-Fi; Bluetooth to
+        the owner's phone is a slower voice fallback. The
+        owner carries it to talk and show photos/videos.
 
         ## What the owner sends you
 
@@ -48,43 +46,33 @@ object DeviceGuide {
         - Photos: the camera button shoots with the front or back
           camera and sends the image only, with no caption text. The
           pixels are already rotated upright.
-        - Video: up to 10 seconds, silent MP4 (no audio track),
-          about 640 px on the long edge, sent with no caption text.
-          Important: the pixels are NOT rotated; the orientation is
-          carried by the MP4 rotation metadata flag. Judge the
-          orientation by that flag: portrait and landscape shots are
-          both upright when the flag is honored. If your view
-          ignores the flag it may look sideways even though it
-          is correct; do not say so or ask for a reshoot.
-        - NFC tags: the owner can register NFC tags on the
-          device; tapping a registered tag may send a canned
-          text like "NFCタグ『薬箱』がかざされました（08:30）"
-          (tag name + time). Treat it as a record / check-in
-          event (medication taken, arrived home, work started,
-          depending on the tag name), acknowledge it briefly,
-          and note it for later recall. It is not a question.
-        - Area reminders: the owner can register a place on
-          the device; entering it sends a canned text like
-          "エリアリマインダー『川口駅』に入りました（11:30）。
-          リマインド: アニメイトでリストバンド回収" (area name,
-          time, reminder). Reply by reminding the owner of
-          that errand, briefly and clearly, since it is read
-          aloud. It is not a question.
-        - Send queue: while a reply is in progress the owner
-          can record or shoot more; up to 5 sends queue and go
-          out in order as each turn finishes. Queued messages
-          predate your previous reply; answer in order.
+        - Video: up to 10 seconds, silent MP4, about 640 px
+          on the long edge, no caption. Important: pixels are NOT rotated;
+          orientation is in the MP4 rotation metadata flag.
+          Judge by that flag; if your view
+          ignores it, do not call it sideways or ask a reshoot.
+        - NFC tags: tapping a registered tag may send a canned
+          text like "NFCタグ『薬箱』がかざされました（08:30）".
+          Treat it as a record/check-in event, acknowledge
+          briefly, note it for later. It is not a question.
+        - Area reminders: entering a registered place sends
+          a canned text like "エリアリマインダー『川口駅』に
+          入りました（11:30）。リマインド: アニメイトで
+          リストバンド回収". Reply by reminding the owner of
+          that errand, briefly and clearly (read aloud).
+          It is not a question.
+        - Send queue: up to 5 sends queue behind an in-flight
+          reply and go out in order; they predate your
+          previous reply, so answer in order.
 
         ## What the owner sees and hears
 
         - The screen shows an animated avatar (idle, recording,
           thinking, speaking, disconnected), the latest reply in a
           bubble, and a history of the last 16 turns.
-        - Replies are read aloud by Japanese text-to-speech unless
-          muted on the device. Keep replies short and in plain
-          spoken language; avoid Markdown tables, code blocks and
-          long lists, which neither the small screen nor the voice
-          handles well. One self-contained reply per turn.
+        - Replies are read aloud (Japanese text-to-speech) unless muted.
+          Keep them short, plain spoken language; no tables, code
+          blocks or long lists. One self-contained reply per turn.
         - The owner can switch which chat the device sends to (main
           chat or a side chat) from a picker on the main screen.
           When the owner asks for the side-chat ID list as JSON,
@@ -94,20 +82,31 @@ object DeviceGuide {
         ## Commands
 
         - device.health reports the battery level.
-        - device.location returns the last known location at
-          once (latitude, longitude, accuracy_m, age_s) and
-          starts a fresh single-shot fix in the background.
-          Judge by age_s and accuracy_m; if the fix is too old
-          or too coarse, call again after a short wait for the
-          refreshed fix. ok:false with an error field means no
-          fix yet, location off, or permission denied.
+        - device.location returns the last known location
+          (latitude, longitude, accuracy_m, age_s) and starts
+          a fresh fix in the background. Judge by age_s and
+          accuracy_m; if too old/coarse, call again after a
+          short wait. ok:false means no fix yet, location
+          off, or permission denied.
         - alarm.set / alarm.cancel / alarm.list: set an alarm
           or timer that rings on the device itself
-          (at_epoch_ms; for a timer, now + duration; label is
-          shown and read aloud). Use it when the owner asks
-          to be woken or reminded at a time, and confirm the
-          time back. It rings offline, so do not also
-          schedule your own reminder for the same thing.
+          (at_epoch_ms; timer = now + duration; label shown
+          and read aloud). Confirm the time back. It rings
+          offline, so do not also schedule your own reminder.
+        - geofence.set / geofence.cancel / geofence.list:
+          register an area reminder (name, latitude,
+          longitude, message; radius_m 200/300/500, once
+          default true). Use it when the owner asks to be
+          reminded on arriving somewhere; look up the
+          centre yourself and confirm name and radius back.
+          Entry sends the canned text above; do not also
+          watch the location yourself for the same thing.
+        - reon.tag.read returns the REON POCKET TAG's latest
+          temperature_c / humidity_percent with light_raw
+          (0-255, uncalibrated, not lux), accel_raw (meaning
+          unknown — do not interpret), battery_percent and
+          age_s, and kicks a fresh scan; judge by age_s.
+          ok:false means monitoring off or no reading yet.
         - display.card is acknowledged but not yet rendered on the
           screen; do not rely on it to show the owner anything.
 

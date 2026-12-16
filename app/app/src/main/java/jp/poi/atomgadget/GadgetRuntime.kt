@@ -237,7 +237,7 @@ class GadgetRuntime(private val appContext: Context) {
         private const val CHUNK_MAGIC = 0xFE
         private const val CHUNK_HEADER_BYTES = 3
         private const val MAX_NOTIFY_CHUNK = 160
-        const val VERSION = "0.18.13"
+        const val VERSION = "0.18.17"
         const val SIDE_CHAT_LIST_WAIT_MS = 180_000L
         // Linux network.py CURRENT_CONNECTION_LABEL: the dummy
         // wifi_scan entry offered when already online.
@@ -367,6 +367,8 @@ class GadgetRuntime(private val appContext: Context) {
         fun onSendQueueChanged(count: Int)
         /** Alarm list changed (0.18.13): refresh summary/list. */
         fun onAlarmsChanged()
+        /** Geofence list changed (0.18.17 invoke): refresh. */
+        fun onGeofencesChanged()
         /** Alarm ringing started (entry) / stopped (null). */
         fun onAlarmRinging(entry: Alarm.Entry?)
     }
@@ -735,6 +737,9 @@ class GadgetRuntime(private val appContext: Context) {
         // BootReceiver starts this service, state is in
         // ui prefs). No enabled area = no subscription.
         geofenceMonitor.refresh()
+        // REON Tag monitoring (0.18.15): resume only if
+        // the owner enabled it in settings (default off).
+        reonTagMonitor.refresh()
         // Alarms (0.18.13): re-arm stored alarms (boot /
         // sticky restart; BootReceiver also re-arms when
         // the service does not auto-start). Just-missed
@@ -765,6 +770,7 @@ class GadgetRuntime(private val appContext: Context) {
         notifySendQueue()
         locationFetcher.stop()
         geofenceMonitor.stop()
+        reonTagMonitor.stop()
         // Scheduled alarms stay armed across stop() (they
         // revive the service via AlarmReceiver); only the
         // ringing itself ends with the service.
@@ -2131,6 +2137,7 @@ class GadgetRuntime(private val appContext: Context) {
                     Geofence.serialize(entries)
                 )
                 .apply()
+            uiListener?.onGeofencesChanged()
         },
         onFire = { entry -> fireGeofenceReminder(entry) }
     )
@@ -2138,6 +2145,137 @@ class GadgetRuntime(private val appContext: Context) {
     /** Reconcile geofence monitoring after a UI edit. */
     fun refreshGeofence() {
         geofenceMonitor.refresh()
+    }
+
+    /**
+     * geofence.set (0.18.17, record 77): Muse registers an
+     * area reminder (centre it looked up) into the same
+     * registry the settings UI edits; the monitor starts
+     * watching at once when enabled. An explicit id
+     * updates that entry (inside/candidate reset, like a
+     * UI edit); no id mints one. Coordinates stay in ui
+     * prefs; the payload and log never carry them.
+     */
+    private fun geofenceSet(params: Map<String, Any?>): Any? {
+        return when (val req = Geofence.parseSetParams(params)) {
+            is Geofence.SetRequest.Err -> {
+                log("geofence: set rejected (${req.error})")
+                Geofence.errorPayload(req.error)
+            }
+            is Geofence.SetRequest.Ok ->
+                geofenceMonitor.updateEntries { entries ->
+                    val existing = req.id?.let { id ->
+                        entries.firstOrNull { it.id == id }
+                    }
+                    if (req.id != null && existing == null) {
+                        entries to Geofence.errorPayload(
+                            "no geofence with id ${req.id}"
+                        )
+                    } else if (existing == null &&
+                        entries.size >= Geofence.MAX_ENTRIES
+                    ) {
+                        entries to Geofence.errorPayload(
+                            "too many geofences " +
+                                "(max ${Geofence.MAX_ENTRIES})"
+                        )
+                    } else {
+                        val entry = Geofence.validated(
+                            id = existing?.id ?: ("g" +
+                                java.util.UUID.randomUUID()
+                                    .toString().replace("-", "")
+                                    .substring(0, 12)),
+                            name = req.name,
+                            latitude = req.latitude,
+                            longitude = req.longitude,
+                            radiusM = req.radiusM,
+                            message = req.message,
+                            once = req.once,
+                            enabled = req.enabled
+                        )
+                        if (entry == null) {
+                            // parseSetParams already validated;
+                            // unreachable in practice.
+                            entries to Geofence.errorPayload(
+                                "invalid geofence"
+                            )
+                        } else {
+                            log(Geofence.logLine("set", entry))
+                            updateStatus(
+                                "エリアリマインダーを登録: " +
+                                    entry.name
+                            )
+                            Geofence.upsert(entries, entry) to
+                                Geofence.setPayload(entry)
+                        }
+                    }
+                }
+        }
+    }
+
+    private fun geofenceCancel(params: Map<String, Any?>): Any? {
+        val id = Geofence.parseCancelParams(params)
+            ?: return Geofence.errorPayload("id is required")
+        return geofenceMonitor.updateEntries { entries ->
+            val removed = entries.any { it.id == id }
+            log("geofence: cancel id=$id removed=$removed")
+            Geofence.remove(entries, id) to
+                Geofence.cancelPayload(id, removed)
+        }
+    }
+
+    /**
+     * REON POCKET TAG monitoring (0.18.15, record 75):
+     * duty-cycled background BLE scan, only while the
+     * owner enabled it in settings (default off, battery
+     * unobserved). reon.tag.read answers from the cache
+     * with age_s and kicks a fresh window when stale,
+     * mirroring device.location. The tag address never
+     * leaves the device.
+     */
+    private val reonTagMonitor = ReonTagMonitor(
+        appContext = appContext,
+        log = { log(it) },
+        isEnabled = { isReonMonitoringEnabled() }
+    )
+
+    fun isReonMonitoringEnabled(): Boolean =
+        uiPrefs().getBoolean("reon_tag_monitoring", false)
+
+    /** Settings toggle: persist + reconcile the scan. */
+    fun setReonMonitoringEnabled(enabled: Boolean) {
+        uiPrefs().edit()
+            .putBoolean("reon_tag_monitoring", enabled)
+            .apply()
+        log("reon: monitoring setting=$enabled")
+        reonTagMonitor.refresh()
+    }
+
+    /** Settings-row summary (state + cached reading). */
+    fun reonSummary(): String = ReonTag.summaryText(
+        reonTagMonitor.latest,
+        System.currentTimeMillis(),
+        isReonMonitoringEnabled()
+    )
+
+    /** Diagnostic scan screen heard a packet: share it
+     *  with the invoke cache. */
+    fun noteReonExternal(parsed: ReonTag.Parsed, rssi: Int) {
+        reonTagMonitor.noteExternal(parsed, rssi)
+    }
+
+    private fun reonTagRead(): Any? {
+        val now = System.currentTimeMillis()
+        val fresh = reonTagMonitor.kickFreshScan(now)
+        val payload = ReonTag.payload(
+            reonTagMonitor.latest, now,
+            isReonMonitoringEnabled(), fresh
+        )
+        log(
+            "reon: read ok=${payload["ok"]} " +
+                "age_s=${payload["age_s"]} " +
+                "freshScan=$fresh"
+        )
+        return payload
     }
 
     private fun fireGeofenceReminder(
@@ -2481,7 +2619,11 @@ class GadgetRuntime(private val appContext: Context) {
                 DeviceLocation.COMMAND to DeviceLocation.spec(),
                 Alarm.SET_COMMAND to Alarm.setSpec(),
                 Alarm.CANCEL_COMMAND to Alarm.cancelSpec(),
-                Alarm.LIST_COMMAND to Alarm.listSpec()
+                Alarm.LIST_COMMAND to Alarm.listSpec(),
+                Geofence.SET_COMMAND to Geofence.setSpec(),
+                Geofence.CANCEL_COMMAND to Geofence.cancelSpec(),
+                Geofence.LIST_COMMAND to Geofence.listSpec(),
+                ReonTag.COMMAND to ReonTag.spec()
             )
         )
     )
@@ -2491,7 +2633,8 @@ class GadgetRuntime(private val appContext: Context) {
      * declares. Since 0.18.13 the handler also receives the
      * params object (both BLE and Wi-Fi paths; it used to be
      * dropped), which argument-taking commands need:
-     * alarm.set/cancel/list (plan §2) and display.card's
+     * alarm.set/cancel/list (plan §2),
+     * geofence.set/cancel/list (0.18.17) and display.card's
      * title/body (still acknowledged + length-logged only,
      * rendering is a separate item). device.health reports
      * the battery level; device.guide returns the Markdown
@@ -2523,6 +2666,14 @@ class GadgetRuntime(private val appContext: Context) {
         Alarm.LIST_COMMAND -> Alarm.listPayload(
             loadAlarms(), System.currentTimeMillis()
         )
+        Geofence.SET_COMMAND -> geofenceSet(params)
+        Geofence.CANCEL_COMMAND -> geofenceCancel(params)
+        Geofence.LIST_COMMAND -> Geofence.listPayload(
+            Geofence.parse(
+                uiPrefs().getString("geofence_reminders", null)
+            )
+        )
+        ReonTag.COMMAND -> reonTagRead()
         else -> null
     }
 

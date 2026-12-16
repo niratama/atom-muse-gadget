@@ -51,6 +51,8 @@ fun main() {
     check("mentions send queue", g.contains("Send queue"))
     check("mentions device.location", g.contains("device.location"))
     check("mentions location age", g.contains("age_s"))
+    check("mentions reon.tag.read", g.contains("reon.tag.read"))
+    check("mentions geofence.set", g.contains("geofence.set"))
     check("no stale no-location claim",
         !g.contains("no location command"))
 
