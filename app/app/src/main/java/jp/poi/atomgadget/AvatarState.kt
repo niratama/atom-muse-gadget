@@ -75,15 +75,16 @@ enum class AvatarState(val asset: String, val videoAsset: String?) {
  * activity_code/text shown as-is under the avatar,
  * without changing the face (owner choice). Known
  * codes get a Japanese label; the server's
- * activity_text (owner's language) wins when present,
- * except idle/online which always read 待機中.
- * Unknown busy codes fall back to 作業中.
+ * activity_text (owner's language) wins when present.
+ * idle/online show no label at all (owner choice,
+ * record 94: 待機中はラベル不要). Unknown busy codes
+ * fall back to 作業中.
  */
 object ActivityLabel {
     fun labelFor(code: String?, text: String?): String? {
         val c = code?.trim()?.lowercase().orEmpty()
         if (c.isEmpty()) return null
-        if (c == "online" || c == "idle") return "待機中"
+        if (c == "online" || c == "idle") return null
         val server = text?.replace(Regex("[\\s\\p{Cc}]+"), " ")
             ?.trim()?.take(40)?.trim()
         if (!server.isNullOrEmpty()) return server
