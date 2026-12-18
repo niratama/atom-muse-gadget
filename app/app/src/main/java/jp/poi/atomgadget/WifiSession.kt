@@ -43,7 +43,12 @@ class WifiSession(
     // Command name + params object (0.18.13 params plumbing).
     private val invokeHandler: (String, Map<String, Any?>) -> Any?,
     private val storeWifiTokens: (access: String, refresh: String) -> Unit,
-    private val onState: (up: Boolean, detail: String) -> Unit,
+    // Structured state (record 83 #6): Connecting / Up /
+    // Reconnecting(attempt, reason, nextRetry) /
+    // Disconnected(reason). The old (up, detail) pair had
+    // its detail discarded by the runtime, which left the
+    // avatar on "接続中…" through the whole backoff.
+    private val onState: (WifiLinkState) -> Unit,
     // (reply text, own-turn user utterance or null) — the
     // utterance pairs into chat history (0.13.2); out-of-turn
     // replies ([to_atom], or all when speak-all is on) pass null.
@@ -74,10 +79,41 @@ class WifiSession(
         val preferredVmId: String
     )
 
-    private enum class AttemptResult { DROPPED, FAILED, AUTH_FAILED, NO_CREDENTIALS }
+    private enum class AttemptKind {
+        DROPPED, FAILED, AUTH_FAILED, NO_CREDENTIALS
+    }
+
+    /** How one attempt ended, with the classified reason. */
+    private data class AttemptOutcome(
+        val kind: AttemptKind,
+        val reason: WifiFailureReason
+    )
 
     @Volatile private var supervisorRunning = false
     @Volatile private var stopRequested = false
+    /**
+     * Record 83 #6: set when the supervisor exits on
+     * AUTH_FAILED / NO_CREDENTIALS. While set, wake() is
+     * refused and the network callback must not start()
+     * either (W4Policy.networkAction) — only a manual
+     * start() (settings button, fresh provisioning)
+     * respawns. Guarded by this object's lock for writes;
+     * volatile so the runtime can read it lock-free.
+     */
+    @Volatile private var manualRestartOnly = false
+    /** Last Wi-Fi network gone (markNetworkLost) and not
+     *  yet seen back (wake / start). While set, attempts
+     *  still run on the backoff schedule but never publish
+     *  Connecting, so the face is not WORKING offline. */
+    @Volatile private var networkLost = false
+    @Volatile private var linkState: WifiLinkState =
+        WifiLinkState.Disconnected(WifiFailureReason.STOPPED)
+    /** Serializes linkState changes + onState callbacks so
+     *  publishers on different threads cannot deliver out
+     *  of order. Lock order: this -> stateLock; the
+     *  callback must not call synchronized WifiSession
+     *  methods (volatile reads only). */
+    private val stateLock = Any()
     /**
      * W4: a prompt-reconnect request (Wi-Fi became available, or a
      * manual start) that arrived while an attempt was in flight.
@@ -111,29 +147,75 @@ class WifiSession(
 
     fun isUp(): Boolean = up
     fun isRunning(): Boolean = supervisorRunning
+    fun state(): WifiLinkState = linkState
+    fun isManualRestartOnly(): Boolean = manualRestartOnly
 
     /**
-     * Start the supervisor if needed. A manual start while backing
-     * off wakes it immediately with a fresh failure budget.
+     * Publish a state change (deduped). [up] follows the
+     * state, so PTT routing and the display cannot drift.
+     * Caller may hold this object's lock (start / wake /
+     * stop / supervise finally); lock order this ->
+     * stateLock, and the callback only reads volatiles.
      */
-    @Synchronized
-    fun start(reason: String): Boolean {
-        if (supervisorRunning) {
-            log("wifi-session: reconnect requested ($reason); waking supervisor")
-            // A start racing a stop (supervisor still winding down)
-            // cancels the stop instead of being swallowed by it.
-            // wakeRequested doubles as the restart request if the
-            // supervisor is already on its way out (review #3):
-            // supervise()'s finally re-checks it under this same
-            // lock and respawns instead of exiting supervisorless.
-            stopRequested = false
-            wakeRequested = true
-            synchronized(wakeLock) { wakeLock.notifyAll() }
-            return false
+    private fun publish(state: WifiLinkState) {
+        synchronized(stateLock) {
+            if (linkState == state) return
+            linkState = state
+            up = state is WifiLinkState.Up
+            if (up) wakeRequested = false
+            onState(state)
         }
-        stopRequested = false
-        spawnSupervisorLocked(reason)
-        return true
+    }
+
+    /**
+     * Publish from the supervisor / read loop, unless a
+     * stop (or a terminal exit) has already superseded
+     * this attempt — a stale Reconnecting must not
+     * overwrite stop()'s Disconnected(STOPPED).
+     */
+    private fun publishIfActive(state: WifiLinkState) {
+        synchronized(this) {
+            if (stopRequested || manualRestartOnly) return
+            publish(state)
+        }
+    }
+
+    /**
+     * Start the supervisor if needed. A manual start while
+     * backing off wakes it immediately. This is also the
+     * only way back from an auth / no-credentials exit
+     * (record 83 #6): it clears [manualRestartOnly].
+     */
+    fun start(reason: String): Boolean {
+        val spawned = synchronized(this) {
+            manualRestartOnly = false
+            networkLost = false
+            if (supervisorRunning) {
+                log(
+                    "wifi-session: reconnect requested ($reason); " +
+                        "waking supervisor"
+                )
+                // A start racing a stop (supervisor still
+                // winding down) cancels the stop instead of
+                // being swallowed by it. wakeRequested
+                // doubles as the restart request if the
+                // supervisor is already on its way out
+                // (review #3): supervise()'s finally
+                // re-checks it under this same lock and
+                // respawns instead of exiting supervisorless.
+                stopRequested = false
+                wakeRequested = true
+                if (!up) publish(WifiLinkState.Connecting)
+                false
+            } else {
+                stopRequested = false
+                spawnSupervisorLocked(reason)
+                if (!up) publish(WifiLinkState.Connecting)
+                true
+            }
+        }
+        synchronized(wakeLock) { wakeLock.notifyAll() }
+        return spawned
     }
 
     /** Caller holds this object's lock (start / supervise finally). */
@@ -145,40 +227,83 @@ class WifiSession(
         }
     }
 
+    /**
+     * Stop the supervisor. Synchronized with start / wake /
+     * the supervise finally (record 83 #6): a wake that
+     * lands while the supervisor is winding down can no
+     * longer read supervisorRunning=true, return true, and
+     * then watch the finally exit supervisorless — the
+     * exit decision and every wake/stop are atomic under
+     * this lock, so one of them wins cleanly.
+     */
     fun stop() {
-        stopRequested = true
-        wakeRequested = false
+        synchronized(this) {
+            stopRequested = true
+            wakeRequested = false
+            publish(
+                WifiLinkState.Disconnected(
+                    WifiFailureReason.STOPPED
+                )
+            )
+        }
         synchronized(wakeLock) { wakeLock.notifyAll() }
         try { ws?.close() } catch (_: Exception) {}
     }
 
     /**
      * W4 network-follow: Wi-Fi became available while the
-     * supervisor is backing off (or mid-attempt). Wake it now
-     * instead of letting it sleep out the backoff; the failure
-     * budget is unchanged (a supervisor that already gave up is
-     * restarted by start(), with a fresh budget). Returns false
-     * when no supervisor is running — the caller then starts one.
+     * supervisor is backing off (or mid-attempt). Wake it
+     * now instead of letting it sleep out the backoff; the
+     * failure budget is unchanged (a supervisor that
+     * already gave up is restarted by start(), with a
+     * fresh budget). Returns false when no supervisor is
+     * running — the caller then starts one — and also
+     * when stopped or in manual-restart-only (auth /
+     * no-credentials) state, where the caller must NOT
+     * start one (W4Policy.networkAction gates that).
      */
     fun wake(reason: String): Boolean {
-        if (!supervisorRunning) return false
-        log("wifi-session: wake requested ($reason); reconnecting promptly")
-        wakeRequested = true
+        synchronized(this) {
+            if (!supervisorRunning || stopRequested ||
+                manualRestartOnly
+            ) {
+                return false
+            }
+            log(
+                "wifi-session: wake requested ($reason); " +
+                    "reconnecting promptly"
+            )
+            networkLost = false
+            wakeRequested = true
+            if (!up) publish(WifiLinkState.Connecting)
+        }
         synchronized(wakeLock) { wakeLock.notifyAll() }
         return true
     }
 
     /**
-     * W4 network-follow: the last Wi-Fi network went away. Mark
-     * the session down immediately and close the socket so the
-     * read loop ends now instead of at the next ping timeout;
-     * the supervisor then retries under its normal backoff, and
-     * wake() on the network's return cuts that wait short.
+     * W4 network-follow: the last Wi-Fi network went away.
+     * Mark the session down immediately (Disconnected /
+     * NETWORK, never the WORKING face) and close the
+     * socket so the read loop ends now instead of at the
+     * next ping timeout; the supervisor then retries under
+     * its normal backoff, and wake() on the network's
+     * return cuts that wait short. A stopped or
+     * auth-terminal session keeps its own reason.
      */
     fun markNetworkLost() {
-        if (up) {
-            log("wifi-session: Wi-Fi lost; marking session down")
-            setUp(false, "network lost")
+        synchronized(this) {
+            networkLost = true
+            if (supervisorRunning && !stopRequested &&
+                !manualRestartOnly
+            ) {
+                log("wifi-session: Wi-Fi lost; marking session down")
+                publish(
+                    WifiLinkState.Disconnected(
+                        WifiFailureReason.NETWORK
+                    )
+                )
+            }
         }
         try { ws?.close() } catch (_: Exception) {}
     }
@@ -186,99 +311,178 @@ class WifiSession(
     private fun supervise(reason: String) {
         var failures = 0
         var backoffMs = INITIAL_BACKOFF_MS
+        // Terminal state for the finally to publish if this
+        // supervisor exits without respawning.
+        var exitState: WifiLinkState =
+            WifiLinkState.Disconnected(WifiFailureReason.STOPPED)
         try {
             log("wifi-session: supervisor starting ($reason)")
             while (!stopRequested) {
+                // Connecting only for an attempt actually in
+                // flight, and not while the network is known
+                // gone (record 83 #6).
+                if (!networkLost) {
+                    publishIfActive(WifiLinkState.Connecting)
+                }
                 val upSince = System.currentTimeMillis()
-                val result = try {
+                val outcome = try {
                     runSession()
                 } catch (e: Exception) {
-                    log("wifi-session: attempt ended with ${e.javaClass.simpleName}: ${e.message}")
-                    AttemptResult.FAILED
-                }
-                setUp(false, "down")
-                if (stopRequested) break
-                when (result) {
-                    AttemptResult.NO_CREDENTIALS -> {
-                        log("wifi-session: no credentials; supervisor stopping")
-                        return
+                    log(
+                        "wifi-session: attempt ended with " +
+                            "${e.javaClass.simpleName}: ${e.message}"
+                    )
+                    val reason = if (e is WebSocketException &&
+                        e.httpStatus > 0
+                    ) {
+                        WifiLinkStates.classifyHttpStatus(
+                            e.httpStatus
+                        )
+                    } else {
+                        WifiLinkStates.classifyFailure(e)
                     }
-                    AttemptResult.AUTH_FAILED -> {
-                        log("wifi-session: auth failed; supervisor stopping (re-pairing may be required)")
+                    AttemptOutcome(
+                        if (reason == WifiFailureReason.AUTH) {
+                            AttemptKind.AUTH_FAILED
+                        } else {
+                            AttemptKind.FAILED
+                        },
+                        reason
+                    )
+                }
+                if (stopRequested) break
+                when (outcome.kind) {
+                    AttemptKind.NO_CREDENTIALS,
+                    AttemptKind.AUTH_FAILED -> {
+                        log(
+                            "wifi-session: ${outcome.reason} " +
+                                "(${outcome.kind}); supervisor " +
+                                "stopping (manual start only)"
+                        )
+                        // Atomic with wake(): from here a
+                        // wake is refused and any wake that
+                        // raced in before the classification
+                        // is dropped, so the finally cannot
+                        // respawn into dead credentials.
+                        synchronized(this) {
+                            manualRestartOnly = true
+                            wakeRequested = false
+                        }
+                        exitState = WifiLinkState.Disconnected(
+                            outcome.reason
+                        )
                         return
                     }
                     else -> Unit
                 }
-                if (registerOk && System.currentTimeMillis() - upSince >= STABLE_UP_MS) {
+                if (registerOk &&
+                    System.currentTimeMillis() - upSince >=
+                    STABLE_UP_MS
+                ) {
                     failures = 0
                     backoffMs = INITIAL_BACKOFF_MS
                 }
                 failures++
                 if (failures > MAX_CONSECUTIVE_FAILURES) {
                     log(
-                        "wifi-session: $failures consecutive failures; " +
-                            "supervisor stopping (manual start retries)"
+                        "wifi-session: $failures consecutive " +
+                            "failures; supervisor stopping " +
+                            "(manual start retries)"
+                    )
+                    exitState = WifiLinkState.Disconnected(
+                        outcome.reason
                     )
                     return
                 }
-                synchronized(wakeLock) {
+                // Decide the wait first so Reconnecting can
+                // carry the real next-retry delay; a pending
+                // wake means no sleep at all.
+                val waitMs = synchronized(wakeLock) {
                     if (wakeRequested && !stopRequested) {
-                        // W4: the network (or the user) already
-                        // asked for a prompt retry while the failed
-                        // attempt was in flight; do not sleep.
                         wakeRequested = false
                         log(
-                            "wifi-session: wake pending; reconnecting now " +
-                                "(failure $failures/$MAX_CONSECUTIVE_FAILURES)"
+                            "wifi-session: wake pending; " +
+                                "reconnecting now (failure " +
+                                "$failures/" +
+                                "$MAX_CONSECUTIVE_FAILURES)"
                         )
+                        0L
                     } else {
                         log(
-                            "wifi-session: reconnect in ${backoffMs / 1000}s " +
-                                "(failure $failures/$MAX_CONSECUTIVE_FAILURES)"
+                            "wifi-session: reconnect in " +
+                                "${backoffMs / 1000}s (failure " +
+                                "$failures/" +
+                                "$MAX_CONSECUTIVE_FAILURES, " +
+                                "reason=${outcome.reason})"
                         )
-                        try { wakeLock.wait(backoffMs) } catch (_: InterruptedException) {}
+                        backoffMs
+                    }
+                }
+                // The backoff wait is Reconnecting, not
+                // Connecting: the face goes dark and the
+                // summary shows attempt / reason / next.
+                publishIfActive(
+                    WifiLinkState.Reconnecting(
+                        attempt = failures,
+                        maxAttempts = MAX_CONSECUTIVE_FAILURES,
+                        reason = outcome.reason,
+                        nextRetryMs = waitMs
+                    )
+                )
+                if (waitMs > 0L) {
+                    synchronized(wakeLock) {
+                        // Re-check under wakeLock: a wake
+                        // that landed after the decision
+                        // above notified before we waited.
+                        if (!wakeRequested && !stopRequested) {
+                            try {
+                                wakeLock.wait(waitMs)
+                            } catch (_: InterruptedException) {}
+                        }
                         wakeRequested = false
                     }
                 }
                 backoffMs = minOf(backoffMs * 2, MAX_BACKOFF_MS)
             }
         } finally {
-            // Exit decision atomic with start() (review #3): a
-            // start/wake that landed while this supervisor was
-            // winding down (stop cancelled, or an auth/no-creds/
-            // give-up return racing a manual start) respawns a
-            // fresh supervisor instead of being lost.
+            // Exit decision atomic with start() / wake() /
+            // stop() (review #3, record 83 #6): a manual
+            // start that landed while this supervisor was
+            // winding down respawns a fresh supervisor
+            // instead of being lost; a wake cannot (it is
+            // refused once manualRestartOnly / stopRequested
+            // is set, and cleared when they are set). The
+            // terminal state is published under the same
+            // lock so a racing start's Connecting cannot be
+            // overwritten by a stale Disconnected.
             val respawn = synchronized(this) {
-                if (wakeRequested && !stopRequested) {
+                if (wakeRequested && !stopRequested &&
+                    !manualRestartOnly
+                ) {
                     wakeRequested = false
-                    spawnSupervisorLocked("restart after supervisor exit")
+                    spawnSupervisorLocked(
+                        "restart after supervisor exit"
+                    )
                     true
                 } else {
                     supervisorRunning = false
+                    publish(exitState)
                     false
                 }
             }
             if (respawn) {
-                log("wifi-session: supervisor restarting (start raced exit)")
+                log(
+                    "wifi-session: supervisor restarting " +
+                        "(start raced exit)"
+                )
             } else {
-                setUp(false, "stopped")
                 log("wifi-session: supervisor stopped")
             }
         }
     }
 
-    private fun setUp(value: Boolean, detail: String) {
-        if (value) wakeRequested = false
-        if (up != value) {
-            up = value
-            onState(value, detail)
-        } else if (!value) {
-            onState(false, detail)
-        }
-    }
-
     /** One connect + read-loop attempt. Returns why it ended. */
-    private fun runSession(): AttemptResult {
+    private fun runSession(): AttemptOutcome {
         registerOk = false
         subscribeOpen = false
         handlers.clear()
@@ -287,7 +491,10 @@ class WifiSession(
         synchronized(trackerLock) { tracker.resetStreamSeq() }
         val cfg = config() ?: run {
             log("wifi-session: no provisioned credentials; not starting")
-            return AttemptResult.NO_CREDENTIALS
+            return AttemptOutcome(
+                AttemptKind.NO_CREDENTIALS,
+                WifiFailureReason.NO_CREDENTIALS
+            )
         }
         val apiRoot = apiRoot(cfg.apiUrlV2)
         val noiseHost = noiseHost(cfg.noiseHost)
@@ -295,9 +502,14 @@ class WifiSession(
 
         var access = cfg.accessToken
         var refresh = cfg.refreshToken
-        var (vms, status) = fetchVms(apiRoot, access)
-        if (status == 401) {
-            log("wifi-session: fetch_vms 401; refreshing device token")
+        var fetch = fetchVms(apiRoot, access)
+        var vms = fetch.vms
+        var status = fetch.httpStatus
+        if (status == 401 || status == 403) {
+            log(
+                "wifi-session: fetch_vms $status; " +
+                    "refreshing device token"
+            )
             val refreshed = refreshTokens(apiRoot, refresh, cfg)
             // Only an explicit auth refusal kills the supervisor;
             // a transient refresh failure (Wi-Fi blip, 5xx) stays
@@ -305,25 +517,40 @@ class WifiSession(
             val tokens = refreshed.tokens ?: return if (
                 WifiSessionPolicy.refreshFailureIsAuth(refreshed.httpStatus)
             ) {
-                AttemptResult.AUTH_FAILED
+                AttemptOutcome(
+                    AttemptKind.AUTH_FAILED,
+                    WifiFailureReason.AUTH
+                )
             } else {
                 log(
                     "wifi-session: token refresh failed transiently " +
                         "(status=${refreshed.httpStatus}); will retry"
                 )
-                AttemptResult.FAILED
+                AttemptOutcome(
+                    AttemptKind.FAILED, refreshed.reason
+                )
             }
             access = tokens.first
             refresh = tokens.second
             storeWifiTokens(access, refresh)
-            val retry = fetchVms(apiRoot, access)
-            vms = retry.first
-            status = retry.second
-            if (status == 401) return AttemptResult.AUTH_FAILED
+            fetch = fetchVms(apiRoot, access)
+            vms = fetch.vms
+            status = fetch.httpStatus
+            if (status == 401 || status == 403) {
+                return AttemptOutcome(
+                    AttemptKind.AUTH_FAILED,
+                    WifiFailureReason.AUTH
+                )
+            }
         }
         if (vms.isEmpty()) {
-            log("wifi-session: fetch_vms gave no VMs (status=$status)")
-            return AttemptResult.FAILED
+            log(
+                "wifi-session: fetch_vms gave no VMs " +
+                    "(status=$status, reason=${fetch.reason})"
+            )
+            return AttemptOutcome(
+                AttemptKind.FAILED, fetch.reason
+            )
         }
         val vm = selectVm(vms, cfg.preferredVmId)
         log(
@@ -336,7 +563,7 @@ class WifiSession(
         } catch (e: WebSocketException) {
             if (e.httpStatus == 401 || e.httpStatus == 403) {
                 log("wifi-session: upgrade HTTP ${e.httpStatus}; re-fetching VMs once")
-                val (vms2, _) = fetchVms(apiRoot, access)
+                val vms2 = fetchVms(apiRoot, access).vms
                 val vm2 = selectVm(vms2.ifEmpty { vms }, cfg.preferredVmId)
                 openNoiseSocket(noiseHost, vm2)
             } else throw e
@@ -388,7 +615,16 @@ class WifiSession(
             } finally {
                 ticker.interrupt()
             }
-            return AttemptResult.DROPPED
+            // Clean read-loop exit: stop() or the socket
+            // closed under us by markNetworkLost().
+            return AttemptOutcome(
+                AttemptKind.DROPPED,
+                if (networkLost) {
+                    WifiFailureReason.NETWORK
+                } else {
+                    WifiFailureReason.UNKNOWN
+                }
+            )
         } finally {
             transport = null
             controlStreamId = -1
@@ -639,10 +875,17 @@ class WifiSession(
             try {
                 sendEncrypted(client) { tp.encryptReset(oldStream) }
             } catch (e: Exception) {
+                // sendEncrypted already closed the socket
+                // (nonce may have diverged): opening the
+                // new subscription on it is pointless
+                // (record 83 low). The supervisor's next
+                // connect subscribes with the new id.
                 log(
                     "wifi-session: subscribe reset failed " +
-                        "(${e.javaClass.simpleName}: ${e.message})"
+                        "(${e.javaClass.simpleName}: ${e.message}); " +
+                        "not reopening on the closed socket"
                 )
+                return
             }
         }
         log("wifi-session: reopening chat subscribe ($reason)")
@@ -1210,29 +1453,23 @@ class WifiSession(
             id == registerId -> {
                 registerOk = true
                 log("wifi-session: link.register reply received (keys=${msg.keys})")
-                setUp(true, "up")
+                publishIfActive(WifiLinkState.Up)
             }
             method == "link.invoke" -> {
-                val name = msg["command"] as? String ?: ""
-                @Suppress("UNCHECKED_CAST")
-                val params = msg["params"] as? Map<String, Any?>
-                    ?: emptyMap()
-                val payload = invokeHandler(name, params)
-                val result: Map<String, Any?> = if (payload != null) {
-                    linkedMapOf(
-                        "method" to "link.result", "id" to msg["id"],
-                        "ok" to true, "payload" to payload
-                    )
-                } else {
-                    linkedMapOf(
-                        "method" to "link.result", "id" to msg["id"], "ok" to false,
-                        "error" to "no command named $name"
+                // Id validation + handler try/catch live
+                // in LinkInvoke (record 83 #10): an
+                // invalid id drops the invoke unrun, a
+                // handler failure answers ok:false
+                // instead of escaping the read loop and
+                // tearing down the whole Noise session.
+                val resultJson = LinkInvoke.resultJson(
+                    msg, invokeHandler
+                ) { log("wifi-session: $it") }
+                if (resultJson != null) {
+                    sendControlMessage(
+                        client, tp, controlStreamId, resultJson
                     )
                 }
-                log("wifi-session: link.invoke command=$name -> link.result ok=${payload != null}")
-                sendControlMessage(
-                    client, tp, controlStreamId, MiniJson.stringify(result)
-                )
             }
             else -> log("wifi-session: control message method=$method id=$id (no answer)")
         }
@@ -1302,8 +1539,19 @@ class WifiSession(
         return vms.firstOrNull { it.isDefault } ?: vms.first()
     }
 
-    /** Returns (vms, httpStatus); status null on transport failure. */
-    private fun fetchVms(root: String, accessToken: String): Pair<List<Vm>, Int?> {
+    /**
+     * fetch_vms outcome: VMs, HTTP status (null on
+     * transport failure), and the classified failure
+     * reason (record 83 #6 — a DNS failure used to be
+     * swallowed into status=null here and never shown).
+     */
+    private class FetchResult(
+        val vms: List<Vm>,
+        val httpStatus: Int?,
+        val reason: WifiFailureReason
+    )
+
+    private fun fetchVms(root: String, accessToken: String): FetchResult {
         val (status, body) = try {
             httpRequest(
                 "GET", root + "/fetch_vms",
@@ -1316,25 +1564,40 @@ class WifiSession(
             )
         } catch (e: Exception) {
             log("wifi-session: fetch_vms transport failure: ${e.message}")
-            return emptyList<Vm>() to null
+            return FetchResult(
+                emptyList(), null,
+                WifiLinkStates.classifyFailure(e)
+            )
         }
         if (status != 200) {
             log("wifi-session: fetch_vms HTTP $status")
-            return emptyList<Vm>() to status
+            return FetchResult(
+                emptyList(), status,
+                WifiLinkStates.classifyHttpStatus(status)
+            )
         }
         val data = try {
             MiniJson.parseObject(body)
         } catch (e: Exception) {
             log("wifi-session: fetch_vms unparseable response (${body.length} chars)")
-            return emptyList<Vm>() to status
+            return FetchResult(
+                emptyList(), status,
+                WifiFailureReason.SERVER
+            )
         }
         if (data["error_title"] != null || data["backend_error_code"] != null) {
             log("wifi-session: fetch_vms error response (keys=${data.keys})")
-            return emptyList<Vm>() to status
+            return FetchResult(
+                emptyList(), status,
+                WifiFailureReason.SERVER
+            )
         }
         val list = data["vm_list"] as? List<*> ?: run {
             log("wifi-session: fetch_vms missing vm_list")
-            return emptyList<Vm>() to status
+            return FetchResult(
+                emptyList(), status,
+                WifiFailureReason.SERVER
+            )
         }
         val vms = mutableListOf<Vm>()
         for (entry in list) {
@@ -1350,13 +1613,25 @@ class WifiSession(
                 )
             )
         }
-        return vms to status
+        return FetchResult(
+            vms, status,
+            if (vms.isEmpty()) {
+                WifiFailureReason.SERVER
+            } else {
+                WifiFailureReason.UNKNOWN
+            }
+        )
     }
 
-    /** Refresh outcome: tokens, or the HTTP status that failed (null = transport). */
+    /**
+     * Refresh outcome: tokens, or the HTTP status that
+     * failed (null = transport) plus its classified
+     * reason (record 83 #6).
+     */
     private class RefreshResult(
         val tokens: Pair<String, String>?,
-        val httpStatus: Int?
+        val httpStatus: Int?,
+        val reason: WifiFailureReason
     )
 
     /** Rotate via refresh token; status distinguishes auth death from a blip. */
@@ -1378,17 +1653,24 @@ class WifiSession(
             )
         } catch (e: Exception) {
             log("wifi-session: token refresh transport failure: ${e.message}")
-            return RefreshResult(null, null)
+            return RefreshResult(
+                null, null, WifiLinkStates.classifyFailure(e)
+            )
         }
         if (status != 200) {
             log("wifi-session: token refresh HTTP $status")
-            return RefreshResult(null, status)
+            return RefreshResult(
+                null, status,
+                WifiLinkStates.classifyHttpStatus(status)
+            )
         }
         val data = try {
             MiniJson.parseObject(body)
         } catch (e: Exception) {
             log("wifi-session: token refresh unparseable response")
-            return RefreshResult(null, status)
+            return RefreshResult(
+                null, status, WifiFailureReason.SERVER
+            )
         }
         @Suppress("UNCHECKED_CAST")
         val payload = (data["payload"] as? Map<String, Any?>) ?: data
@@ -1396,13 +1678,18 @@ class WifiSession(
         val refresh = payload["refresh_token"] as? String
         if (access.isNullOrEmpty() || refresh.isNullOrEmpty()) {
             log("wifi-session: token refresh response missing tokens")
-            return RefreshResult(null, status)
+            return RefreshResult(
+                null, status, WifiFailureReason.SERVER
+            )
         }
         log(
             "wifi-session: token refresh OK (access len=${access.length}, " +
                 "refresh len=${refresh.length}; stored to wifi_* keys only)"
         )
-        return RefreshResult(access to refresh, status)
+        return RefreshResult(
+            access to refresh, status,
+            WifiFailureReason.UNKNOWN
+        )
     }
 
     /**
@@ -1417,35 +1704,47 @@ class WifiSession(
         var redirects = 0
         while (true) {
             val conn = URL(currentUrl).openConnection() as HttpsURLConnection
-            conn.instanceFollowRedirects = false
-            conn.connectTimeout = 15_000
-            conn.readTimeout = 15_000
-            conn.requestMethod = method
-            for ((k, v) in headers) conn.setRequestProperty(k, v)
-            if (body != null) {
-                conn.doOutput = true
-                conn.outputStream.use { it.write(body) }
-            }
-            val status = conn.responseCode
-            if (status in 301..308 && status != 304) {
-                val location = conn.getHeaderField("Location")
-                conn.disconnect()
-                val followable = location != null &&
-                    (method == "GET" || status == 307 || status == 308) &&
-                    redirects < MAX_REDIRECTS &&
-                    sameOrigin(currentUrl, location)
-                if (!followable) {
-                    log("wifi-session: HTTP $status redirect not followed")
-                    return status to ""
+            // try/finally (record 83 low): disconnect and
+            // stream close on EVERY path — an exception
+            // from responseCode/readBytes used to leak
+            // the connection.
+            try {
+                conn.instanceFollowRedirects = false
+                conn.connectTimeout = 15_000
+                conn.readTimeout = 15_000
+                conn.requestMethod = method
+                for ((k, v) in headers) conn.setRequestProperty(k, v)
+                if (body != null) {
+                    conn.doOutput = true
+                    conn.outputStream.use { it.write(body) }
                 }
-                currentUrl = URL(URL(currentUrl), location).toString()
-                redirects++
-                continue
+                val status = conn.responseCode
+                if (status in 301..308 && status != 304) {
+                    val location = conn.getHeaderField("Location")
+                    val followable = location != null &&
+                        (method == "GET" || status == 307 || status == 308) &&
+                        redirects < MAX_REDIRECTS &&
+                        sameOrigin(currentUrl, location)
+                    if (!followable) {
+                        log("wifi-session: HTTP $status redirect not followed")
+                        return status to ""
+                    }
+                    currentUrl = URL(URL(currentUrl), location).toString()
+                    redirects++
+                    continue
+                }
+                val stream = if (status in 200..299) {
+                    conn.inputStream
+                } else {
+                    conn.errorStream
+                }
+                val text = stream?.use {
+                    it.readBytes().toString(Charsets.UTF_8)
+                } ?: ""
+                return status to text
+            } finally {
+                conn.disconnect()
             }
-            val stream = if (status in 200..299) conn.inputStream else conn.errorStream
-            val text = stream?.readBytes()?.toString(Charsets.UTF_8) ?: ""
-            conn.disconnect()
-            return status to text
         }
     }
 
@@ -1474,7 +1773,7 @@ class WifiSession(
         private const val HISTORY_TIMEOUT_MS = 30_000L
         // Kept in step with GadgetRuntime.VERSION by hand (this
         // file stays Android-free for the JVM tests).
-        private const val USER_AGENT = "atomgadget/0.18.21 (Unihertz Atom; Android 9)"
+        private const val USER_AGENT = "atomgadget/0.18.23 (Unihertz Atom; Android 9)"
         private const val PING_INTERVAL_MS = 20_000L
         private const val MAX_REDIRECTS = 5
         private const val MAX_CONTROL_MESSAGE_BYTES = 256 * 1024

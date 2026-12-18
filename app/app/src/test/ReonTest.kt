@@ -74,14 +74,22 @@ fun main() {
     check("f7 hex masks address",
         ReonTag.maskedHex(p7, multiline = false)
             .endsWith("XX XX XX XX XX XX"))
+    check("f7 has reading", ReonTag.hasReading(p7))
 
     // Unknown format / short / empty payloads degrade.
+    // Unknown-format hex masks everything past
+    // fw/format (record 83 #9): the identifier
+    // position is unknown there.
     val pu = ReonTag.parse(encode(byteArrayOf(9, 99, 1, 2, 3)))
     check("unknown format battery null", pu.battery == null)
     check("unknown format address null", pu.address == null)
-    check("unknown format hex unmasked",
+    check("unknown format hex masked",
         ReonTag.maskedHex(pu, multiline = false) ==
-            "09 63 01 02 03")
+            "09 63 XX XX XX")
+    val puLog = ReonTag.logLine(pu, 1, -60, null, null)
+    check("unknown format log masked",
+        puLog.contains("hex=09 63 XX XX XX") &&
+            !puLog.contains("01 02 03"))
     val pe = ReonTag.parse(ByteArray(0))
     check("empty payload", pe.firmware == null &&
         pe.format == null && pe.battery == null &&
@@ -151,6 +159,40 @@ fun main() {
     check("battery over 100 null", pBad.battery == null)
     check("bad has no reading", !ReonTag.hasReading(pBad))
 
+    // Known format + minimum length gate (record 83
+    // #9): plausible temp/humidity alone is not a
+    // reading — a foreign Sony payload decoding into
+    // range, or a truncated known-format packet,
+    // must not enter the cache.
+    val dUnknown = d8.copyOf(); dUnknown[1] = 99
+    val pUnknown = ReonTag.parse(encode(dUnknown))
+    check("unknown format plausible values parsed",
+        pUnknown.temperatureC == 26.62 &&
+            pUnknown.humidityPercent == 32.31)
+    check("unknown format has no reading",
+        !ReonTag.hasReading(pUnknown))
+    check("unknown format log hex masked",
+        ReonTag.logLine(pUnknown, 1, -60, null, null)
+            .contains("hex=04 63 XX XX XX XX XX XX " +
+                "XX XX XX XX"))
+    check("f8 hex shown (known, no address)",
+        ReonTag.maskedHex(p8, multiline = false)
+            .startsWith("04 08 e7 66"))
+    check("short f8 has no reading",
+        !ReonTag.hasReading(
+            ReonTag.parse(encode(d8.copyOf(11)))))
+    check("short f5 has no reading",
+        !ReonTag.hasReading(
+            ReonTag.parse(encode(d5.copyOf(26)))))
+    check("short f7 has no reading",
+        !ReonTag.hasReading(
+            ReonTag.parse(encode(d7.copyOf(21)))))
+    check("min lengths", ReonTag.minLength(5) == 27 &&
+        ReonTag.minLength(7) == 22 &&
+        ReonTag.minLength(8) == 12 &&
+        ReonTag.minLength(99) == -1 &&
+        ReonTag.minLength(null) == -1)
+
     // Invoke payload: cached reading + age, and the two
     // ok:false shapes. Address never in the payload.
     val reading = ReonTag.Reading(p8, -42, 1_000_000L)
@@ -168,6 +210,17 @@ fun main() {
     val payOff = ReonTag.payload(null, 0L, false, false)
     check("payload disabled", payOff["ok"] == false &&
         payOff["error"] == "monitoring_disabled")
+    // Monitoring off wins over a cached reading
+    // (record 83 #9): no ok:true stale value, and no
+    // reading fields leak into the disabled payload.
+    val payOffCached = ReonTag.payload(
+        reading, 1_030_000L, false, false)
+    check("payload disabled despite cache",
+        payOffCached["ok"] == false &&
+            payOffCached["error"] == "monitoring_disabled" &&
+            payOffCached["monitoring_enabled"] == false &&
+            !payOffCached.containsKey("temperature_c") &&
+            !payOffCached.containsKey("age_s"))
     val payNone = ReonTag.payload(null, 0L, true, true)
     check("payload no reading", payNone["ok"] == false &&
         payNone["error"] == "no_reading_yet" &&
@@ -181,6 +234,60 @@ fun main() {
     check("summary off",
         ReonTag.summaryText(null, 0L, false)
             .contains("監視OFF"))
+
+    // Scan-start limiter (record 83 #18): under
+    // Android's 5-per-30 s throttle, sliding window.
+    val limiter = ReonTag.ScanStartLimiter()
+    check("limiter allows burst to cap",
+        (0 until ReonTag.MAX_SCAN_STARTS).all {
+            limiter.tryAcquire(it * 1_000L)
+        })
+    check("limiter refuses past cap",
+        !limiter.tryAcquire(4_000L))
+    check("limiter retry after oldest leaves",
+        limiter.retryAfterMs(4_000L) == 26_000L)
+    check("limiter still full at 29.9s",
+        !limiter.tryAcquire(29_999L))
+    check("limiter frees at window edge",
+        limiter.tryAcquire(30_000L))
+    check("limiter retry 0 when slot free",
+        ReonTag.ScanStartLimiter().retryAfterMs(0L) == 0L)
+    // Duty cycle alone never trips it: 1 start/min.
+    val duty = ReonTag.ScanStartLimiter()
+    check("limiter duty cycle passes",
+        (0..10).all { duty.tryAcquire(it * 60_000L) })
+
+    // Failure backoff: 40 s doubling, 5 min cap.
+    check("backoff first", ReonTag.scanFailureBackoffMs(1) == 40_000L)
+    check("backoff second", ReonTag.scanFailureBackoffMs(2) == 80_000L)
+    check("backoff third", ReonTag.scanFailureBackoffMs(3) == 160_000L)
+    check("backoff capped",
+        ReonTag.scanFailureBackoffMs(4) == 300_000L &&
+            ReonTag.scanFailureBackoffMs(20) == 300_000L)
+    check("backoff zero is first",
+        ReonTag.scanFailureBackoffMs(0) == 40_000L)
+
+    // Parsed.equals symmetry (record 83 low): null
+    // address vs empty address is unequal both ways.
+    fun parsedWith(address: ByteArray?) = ReonTag.Parsed(
+        decoded = byteArrayOf(1, 2, 3), firmware = 1,
+        format = 1, battery = 50, temperatureC = 20.0,
+        humidityPercent = 40.0, lightRaw = 10,
+        accelRaw = listOf(1, 2, 3), address = address
+    )
+    val pNull = parsedWith(null)
+    val pEmpty = parsedWith(ByteArray(0))
+    val pAddr = parsedWith(byteArrayOf(1, 2))
+    check("parsed null vs empty unequal",
+        pNull != pEmpty && pEmpty != pNull)
+    check("parsed null equals null",
+        pNull == parsedWith(null))
+    check("parsed address content equals",
+        pAddr == parsedWith(byteArrayOf(1, 2)) &&
+            pAddr.hashCode() ==
+                parsedWith(byteArrayOf(1, 2)).hashCode())
+    check("parsed address differs",
+        pAddr != parsedWith(byteArrayOf(1, 3)))
 
     println("reon checks=$checks failures=$failures")
     if (failures > 0) kotlin.system.exitProcess(1)

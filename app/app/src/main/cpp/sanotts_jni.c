@@ -8,12 +8,26 @@
  * G2P and vendored Open JTalk are compiled unmodified
  * (app/sanotts/, fetched by app/fetch-sanotts.sh).
  *
- * Threading: the core keeps state in statics (arena, ids,
- * stream); synthesize must be called from one thread at a
- * time. GadgetRuntime's speech queue guarantees that.
+ * Threading (record 83 #1): the core keeps state in
+ * statics (arena, ids, stream, g_err), so every entry
+ * point here serializes on g_lock. Kotlin also runs
+ * utterances on a single-thread executor with generation
+ * tokens; this mutex is the defensive second line, so a
+ * stray concurrent call waits instead of corrupting the
+ * statics. The sink callback runs under g_lock and must
+ * not re-enter these entry points (it only writes PCM).
+ *
+ * Text arrives as standard UTF-8 bytes (record 83 #3),
+ * not a jstring: GetStringUTFChars yields JNI Modified
+ * UTF-8, whose CESU-8 surrogate pairs for emoji /
+ * extension kanji the core rejects as invalid UTF-8.
+ * Every JNI allocation/lookup is NULL- and exception-
+ * checked before the next JNI call (CheckJNI aborts on
+ * a pending exception).
  */
 #include <jni.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -54,6 +68,16 @@ static jdict_t g_dict;
 static int g_ready = 0;
 static int g_kanji_ready = 0;
 static char g_err[256] = "";
+static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* Clear a pending JNI exception, if any; returns 1 when
+ * there was one. Call after any JNI function that can
+ * fail before making another JNI call. */
+static int jni_clear_exception(JNIEnv *env) {
+    if (!(*env)->ExceptionCheck(env)) return 0;
+    (*env)->ExceptionClear(env);
+    return 1;
+}
 
 static void *map_file(const char *path, size_t *len) {
     int fd = open(path, O_RDONLY);
@@ -73,33 +97,74 @@ static int64_t now_ms(void) {
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
-/* Returns 0 on failure, 1 = kana only, 2 = kanji ready. */
+/* Returns 0 on failure, 1 = kana only, 2 = kanji ready.
+ * On success the mappings stay for the process lifetime
+ * (g_w / g_dict point into them); every failure or
+ * degrade path munmaps what it will not use (record 83
+ * #13-3), so a retry starts clean instead of leaking
+ * the 13.7MB dictionary mapping per attempt. */
 JNIEXPORT jint JNICALL
 Java_jp_poi_atomgadget_SanottsNative_nativeInit(
         JNIEnv *env, jobject thiz, jstring model_path, jstring dict_path) {
     (void)thiz;
-    if (g_ready) return g_kanji_ready ? 2 : 1;
-    const char *mp = (*env)->GetStringUTFChars(env, model_path, NULL);
-    const char *dp = (*env)->GetStringUTFChars(env, dict_path, NULL);
+    pthread_mutex_lock(&g_lock);
+    jint ret = 0;
+    void *model = NULL;
+    void *dict = NULL;
     size_t mn = 0, dn = 0;
-    void *model = mp ? map_file(mp, &mn) : NULL;
-    void *dict = dp ? map_file(dp, &dn) : NULL;
-    if (mp) (*env)->ReleaseStringUTFChars(env, model_path, mp);
-    if (dp) (*env)->ReleaseStringUTFChars(env, dict_path, dp);
+    if (g_ready) {
+        ret = g_kanji_ready ? 2 : 1;
+        goto done;
+    }
+    g_kanji_ready = 0;
+    if (!model_path || !dict_path) {
+        snprintf(g_err, sizeof(g_err), "null path");
+        goto done;
+    }
+    const char *mp = (*env)->GetStringUTFChars(env, model_path, NULL);
+    if (!mp) {
+        jni_clear_exception(env);
+        snprintf(g_err, sizeof(g_err), "model path unavailable");
+        goto done;
+    }
+    model = map_file(mp, &mn);
+    (*env)->ReleaseStringUTFChars(env, model_path, mp);
+    const char *dp = (*env)->GetStringUTFChars(env, dict_path, NULL);
+    if (!dp) {
+        jni_clear_exception(env);
+        snprintf(g_err, sizeof(g_err), "dict path unavailable");
+        goto done;
+    }
+    dict = map_file(dp, &dn);
+    (*env)->ReleaseStringUTFChars(env, dict_path, dp);
     if (!model) {
         snprintf(g_err, sizeof(g_err), "model mmap failed");
-        return 0;
+        goto done;
     }
     saan_status s = saan_weights_open(&g_w, model, mn);
     if (s != SAAN_OK) {
         snprintf(g_err, sizeof(g_err), "weights_open: %s", saan_strerror(s));
-        return 0;
+        goto done;
     }
     /* Dictionary failure degrades to kana-only (upstream D-063). */
     g_kanji_ready = dict && jdict_open(&g_dict, dict, dn) == 0 &&
                     saan_kanji_init() != 0;
+    if (!g_kanji_ready && dict) {
+        /* g_dict may point into dict after a partial open,
+         * but g_kanji_ready = 0 means it is never read. */
+        munmap(dict, dn);
+        dict = NULL;
+    }
+    /* Success: model (and dict when kanji-ready) are kept. */
+    model = NULL;
+    dict = NULL;
     g_ready = 1;
-    return g_kanji_ready ? 2 : 1;
+    ret = g_kanji_ready ? 2 : 1;
+done:
+    if (model) munmap(model, mn);
+    if (dict) munmap(dict, dn);
+    pthread_mutex_unlock(&g_lock);
+    return ret;
 }
 
 static int to_ids(const char *text, size_t nbytes, int32_t *n_ids) {
@@ -141,48 +206,74 @@ static int to_ids(const char *text, size_t nbytes, int32_t *n_ids) {
 }
 
 /* Synthesize one segment (<=350 ids / <=44 morphemes; Kotlin
- * splits sentences). PCM chunks go to sink.onPcm(ShortArray)
- * which returns false to stop. Returns LongArray:
- * [status(1 ok, 0 fail, -1 stopped), synthMs, samples,
- *  firstChunkMs]. synthMs excludes callback (playback) time. */
+ * splits sentences). [text] is standard UTF-8 bytes. PCM
+ * chunks go to sink.onPcm(ShortArray) which returns false
+ * to stop. Returns LongArray: [status(1 ok, 0 fail,
+ * -1 stopped), synthMs, samples, firstChunkMs], or NULL
+ * only when even that array could not be allocated.
+ * synthMs excludes callback (playback) time. */
 JNIEXPORT jlongArray JNICALL
 Java_jp_poi_atomgadget_SanottsNative_nativeSynth(
-        JNIEnv *env, jobject thiz, jstring text, jobject sink) {
+        JNIEnv *env, jobject thiz, jbyteArray text, jobject sink) {
     (void)thiz;
+    pthread_mutex_lock(&g_lock);
     jlong out[4] = {0, 0, 0, -1};
     jlongArray result = (*env)->NewLongArray(env, 4);
-    if (!g_ready) {
-        snprintf(g_err, sizeof(g_err), "not initialized");
-        (*env)->SetLongArrayRegion(env, result, 0, 4, out);
-        return result;
-    }
-    const char *utf = (*env)->GetStringUTFChars(env, text, NULL);
-    if (!utf) {
-        (*env)->SetLongArrayRegion(env, result, 0, 4, out);
-        return result;
+    if (!result) {
+        jni_clear_exception(env);
+        snprintf(g_err, sizeof(g_err), "result array allocation failed");
+        pthread_mutex_unlock(&g_lock);
+        return NULL;
     }
     int64_t t0 = now_ms();
+    jbyte *utf = NULL;
+    jclass sink_cls = NULL;
+    if (!g_ready) {
+        snprintf(g_err, sizeof(g_err), "not initialized");
+        goto done;
+    }
+    if (!text || !sink) {
+        snprintf(g_err, sizeof(g_err), "null text or sink");
+        goto done;
+    }
+    jsize nbytes = (*env)->GetArrayLength(env, text);
+    if (jni_clear_exception(env) || nbytes < 0) {
+        snprintf(g_err, sizeof(g_err), "text length unavailable");
+        goto done;
+    }
+    utf = (*env)->GetByteArrayElements(env, text, NULL);
+    if (!utf) {
+        jni_clear_exception(env);
+        snprintf(g_err, sizeof(g_err), "text bytes unavailable");
+        goto done;
+    }
     int32_t n_ids = 0;
-    int ok = to_ids(utf, strlen(utf), &n_ids);
-    (*env)->ReleaseStringUTFChars(env, text, utf);
+    int ok = to_ids((const char *)utf, (size_t)nbytes, &n_ids);
+    (*env)->ReleaseByteArrayElements(env, text, utf, JNI_ABORT);
+    utf = NULL;
     if (!ok) {
         out[1] = now_ms() - t0;
-        (*env)->SetLongArrayRegion(env, result, 0, 4, out);
-        return result;
+        goto done;
     }
     if (n_ids > MAX_IDS) {
         snprintf(g_err, sizeof(g_err), "too long: %d ids", n_ids);
         out[1] = now_ms() - t0;
-        (*env)->SetLongArrayRegion(env, result, 0, 4, out);
-        return result;
+        goto done;
     }
 
-    jclass sink_cls = (*env)->GetObjectClass(env, sink);
+    sink_cls = (*env)->GetObjectClass(env, sink);
+    if (!sink_cls) {
+        jni_clear_exception(env);
+        snprintf(g_err, sizeof(g_err), "sink class unavailable");
+        goto done;
+    }
     jmethodID on_pcm = (*env)->GetMethodID(env, sink_cls, "onPcm", "([S)Z");
+    if (!on_pcm) jni_clear_exception(env);
+    (*env)->DeleteLocalRef(env, sink_cls);
+    sink_cls = NULL;
     if (!on_pcm) {
         snprintf(g_err, sizeof(g_err), "sink.onPcm not found");
-        (*env)->SetLongArrayRegion(env, result, 0, 4, out);
-        return result;
+        goto done;
     }
 
     saan_pcm_reset();
@@ -194,8 +285,7 @@ Java_jp_poi_atomgadget_SanottsNative_nativeSynth(
         arena.used != saan_stream_arena_used(n_ids)) {
         snprintf(g_err, sizeof(g_err), "stream_init failed");
         out[1] = now_ms() - t0;
-        (*env)->SetLongArrayRegion(env, result, 0, 4, out);
-        return result;
+        goto done;
     }
 
     int64_t synth_ms = now_ms() - t0;
@@ -218,11 +308,24 @@ Java_jp_poi_atomgadget_SanottsNative_nativeSynth(
         for (size_t i = 0; i < ns; i++) g_i16[i] = saan_f32_to_i16(chunk[i]);
         samples += (int64_t)ns;
         jshortArray arr = (*env)->NewShortArray(env, (jsize)ns);
+        if (!arr) {
+            jni_clear_exception(env);
+            snprintf(g_err, sizeof(g_err), "pcm array allocation failed");
+            status = 0;
+            break;
+        }
         (*env)->SetShortArrayRegion(env, arr, 0, (jsize)ns, g_i16);
+        if (jni_clear_exception(env)) {
+            (*env)->DeleteLocalRef(env, arr);
+            snprintf(g_err, sizeof(g_err), "pcm array write failed");
+            status = 0;
+            break;
+        }
         jboolean cont = (*env)->CallBooleanMethod(env, sink, on_pcm, arr);
+        int threw = jni_clear_exception(env);
         (*env)->DeleteLocalRef(env, arr);
-        if ((*env)->ExceptionCheck(env)) {
-            (*env)->ExceptionClear(env);
+        if (threw) {
+            snprintf(g_err, sizeof(g_err), "sink.onPcm threw");
             status = 0;
             break;
         }
@@ -231,7 +334,18 @@ Java_jp_poi_atomgadget_SanottsNative_nativeSynth(
     out[0] = status;
     out[1] = synth_ms;
     out[2] = samples;
+done:
+    if (utf) (*env)->ReleaseByteArrayElements(env, text, utf, JNI_ABORT);
+    if (sink_cls) (*env)->DeleteLocalRef(env, sink_cls);
     (*env)->SetLongArrayRegion(env, result, 0, 4, out);
+    if (jni_clear_exception(env)) {
+        /* Region is in bounds by construction; if the VM
+         * still refused, report failure as NULL rather
+         * than hand back an unwritten array. */
+        (*env)->DeleteLocalRef(env, result);
+        result = NULL;
+    }
+    pthread_mutex_unlock(&g_lock);
     return result;
 }
 
@@ -239,5 +353,12 @@ JNIEXPORT jstring JNICALL
 Java_jp_poi_atomgadget_SanottsNative_nativeLastError(
         JNIEnv *env, jobject thiz) {
     (void)thiz;
-    return (*env)->NewStringUTF(env, g_err);
+    pthread_mutex_lock(&g_lock);
+    /* g_err is standard UTF-8, but only ever holds ASCII
+     * plus BMP Japanese from saan_strerror, which is
+     * identical in Modified UTF-8. */
+    jstring s = (*env)->NewStringUTF(env, g_err);
+    if (!s) jni_clear_exception(env);
+    pthread_mutex_unlock(&g_lock);
+    return s;
 }

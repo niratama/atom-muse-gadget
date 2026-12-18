@@ -20,6 +20,12 @@ fun main() {
     check("pitch snap high clamp", SystemTtsPrefs.normalizePitch(9f) == 1.3f)
     check("pitch nan default",
         SystemTtsPrefs.normalizePitch(Float.NaN) == 1.0f)
+    // Non-finite (record 83 low): +Infinity snapped to
+    // the minimum step before the isFinite guard.
+    check("pitch +inf default",
+        SystemTtsPrefs.normalizePitch(Float.POSITIVE_INFINITY) == 1.0f)
+    check("rate -inf default",
+        SystemTtsPrefs.normalizeRate(Float.NEGATIVE_INFINITY) == 1.0f)
     check("pitch next", SystemTtsPrefs.nextPitch(1.0f) == 1.15f)
     check("pitch wrap", SystemTtsPrefs.nextPitch(1.3f) == 0.7f)
     check("rate next", SystemTtsPrefs.nextRate(1.0f) == 1.1f)
@@ -58,6 +64,25 @@ fun main() {
         SystemTtsPrefs.nextVoice(null, emptyList()) == null)
     check("next from unknown starts over",
         SystemTtsPrefs.nextVoice("gone", voices) == "ja-JP-language")
+
+    // Voice apply action (record 83 #13-1): back to
+    // default must actively restore, not skip setVoice.
+    check("voiceAction named",
+        SystemTtsPrefs.voiceAction("ja-JP-language", voices) ==
+            SystemTtsPrefs.VoiceAction.NAMED)
+    check("voiceAction default when null",
+        SystemTtsPrefs.voiceAction(null, voices) ==
+            SystemTtsPrefs.VoiceAction.DEFAULT)
+    check("voiceAction default when empty",
+        SystemTtsPrefs.voiceAction("", voices) ==
+            SystemTtsPrefs.VoiceAction.DEFAULT)
+    check("voiceAction default when gone",
+        SystemTtsPrefs.voiceAction("ja-jp-x-gone", voices) ==
+            SystemTtsPrefs.VoiceAction.DEFAULT)
+    check("voiceAction default when no voices",
+        SystemTtsPrefs.voiceAction(
+            "ja-JP-language", emptyList()
+        ) == SystemTtsPrefs.VoiceAction.DEFAULT)
 
     // Labels.
     check("label default", SystemTtsPrefs.voiceLabel(null) == "既定")

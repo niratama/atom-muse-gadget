@@ -237,7 +237,7 @@ class GadgetRuntime(private val appContext: Context) {
         private const val CHUNK_MAGIC = 0xFE
         private const val CHUNK_HEADER_BYTES = 3
         private const val MAX_NOTIFY_CHUNK = 160
-        const val VERSION = "0.18.21"
+        const val VERSION = "0.18.25"
         const val SIDE_CHAT_LIST_WAIT_MS = 180_000L
         // Linux network.py CURRENT_CONNECTION_LABEL: the dummy
         // wifi_scan entry offered when already online.
@@ -386,6 +386,10 @@ class GadgetRuntime(private val appContext: Context) {
         private set
     @Volatile var wifiStateText: String = "未開始"
         private set
+    /** Main-screen avatar label for the Wi-Fi state
+     *  (record 83 #6); null while connected. */
+    @Volatile var wifiMainLabelText: String? = null
+        private set
     @Volatile var lastReplyText: String = ""
         private set
     @Volatile var pttStateText: String = ""
@@ -403,7 +407,13 @@ class GadgetRuntime(private val appContext: Context) {
     @Volatile var avatarState: AvatarState = AvatarState.DARK
         private set
     @Volatile private var avatarWifiUp = false
-    /** 0.13.0: supervisor running but session not up yet. */
+    /**
+     * Record 83 #6: true only while a connect attempt is
+     * actually in flight (WifiLinkState.Connecting). The
+     * backoff wait (Reconnecting) and network-lost are
+     * NOT connecting, so the face is dark instead of
+     * WORKING "接続中…" for up to ~17 minutes.
+     */
     @Volatile private var avatarWifiConnecting = false
     @Volatile private var avatarRecording = false
     @Volatile private var avatarSpeaking = false
@@ -458,9 +468,21 @@ class GadgetRuntime(private val appContext: Context) {
     // @Volatile refs and never take this lock while waiting, so a
     // paced send cannot delay teardown. Lock order: lifecycle ->
     // conns / pairing; nothing takes those and then this.
-    private val bleLifecycleLock = Any()
-    /** True between openGattServer success and teardown/stop. */
-    @Volatile private var bleServerOpen = false
+    //
+    // Record 83 #12: the lock alone was not enough — checks of
+    // started / server-open happened outside it (or not at all),
+    // so a queued retryBle/REOPEN could re-open the GATT server
+    // after stop(), and a queued write task could re-insert a
+    // ConnState after teardown cleared the map (zombie connection,
+    // wake lock never released). The started/serverOpen/generation
+    // state now lives in BleLifecycleGate (Resilience.kt, unit
+    // tested): every check-and-act below runs under its lock,
+    // stop() closes the gate before anything else, and work queued
+    // from a binder callback carries the generation it was queued
+    // in. UI/status/wake-lock side effects stay outside the lock
+    // (record 52) and re-validate where ordering matters.
+    private val bleGate = BleLifecycleGate()
+    private val bleLifecycleLock = bleGate.lock
     @Volatile private var bluetoothManager: BluetoothManager? = null
     @Volatile private var adapter: BluetoothAdapter? = null
     @Volatile private var advertiser: BluetoothLeAdvertiser? = null
@@ -539,16 +561,37 @@ class GadgetRuntime(private val appContext: Context) {
     /** The connection carrying the Link pairing conversation, if any. */
     @Volatile private var pairingConn: ConnState? = null
 
-    /** The state for [device], created on demand (see ConnState). */
-    private fun connFor(device: BluetoothDevice): ConnState {
+    /**
+     * The state for [device], created on demand (see ConnState) —
+     * but only while the BLE run that asked is still live
+     * (record 83 #12). The insertion runs under the lifecycle
+     * lock via [BleLifecycleGate.register], atomically against
+     * the teardown/stop destroy that clears [conns] under the
+     * same lock, so a task queued before teardown (stamped with
+     * [expectedGeneration] at binder-callback time) can never
+     * resurrect a zombie connection afterwards — not even after
+     * a re-open, where serverOpen is true again. Null = refused;
+     * the caller drops the callback/task.
+     */
+    private fun connFor(
+        device: BluetoothDevice,
+        expectedGeneration: Long? = null
+    ): ConnState? = bleGate.register(expectedGeneration) {
         val addr = device.address
         synchronized(conns) {
-            conns[addr]?.let { return it }
-            val conn = ConnState(device)
-            conns[addr] = conn
-            return conn
+            conns[addr] ?: ConnState(device).also { conns[addr] = it }
         }
     }
+
+    /**
+     * Is [conn] still the registered connection of the live
+     * [generation]? Re-validation for side effects that must
+     * stay outside the lifecycle lock (record 52): the
+     * STATE_CONNECTED wake-lock acquire / status update.
+     */
+    private fun isConnLive(conn: ConnState, generation: Long): Boolean =
+        bleGate.isGenerationLive(generation) &&
+            synchronized(conns) { conns[conn.address] === conn }
 
     // Which advertisement payload is currently running (true = musegadgets).
     @Volatile private var advModeSetUp: Boolean? = null
@@ -560,6 +603,24 @@ class GadgetRuntime(private val appContext: Context) {
     @Volatile private var advGeneration: Int = 0
     @Volatile private var advTurnLink: Boolean = true
     private val advScheduler = Executors.newSingleThreadScheduledExecutor()
+
+    /**
+     * Schedule on [advScheduler], tolerating a stop()
+     * that shut it down first (record 83 low): the
+     * advertising flip / Link timer call sites raced
+     * service teardown and threw
+     * RejectedExecutionException into binder/scheduler
+     * threads. Returns null when dropped.
+     */
+    private fun scheduleAdv(
+        delay: Long, unit: TimeUnit, task: () -> Unit
+    ): ScheduledFuture<*>? = try {
+        advScheduler.schedule(task, delay, unit)
+    } catch (e: RejectedExecutionException) {
+        log("advScheduler: task dropped (executor shut down)")
+        null
+    }
+
     // Live-set bookkeeping for the 0.3.4 fast-run rule: the code that
     // reacts to the setUp flip must know whether the Link set is on air
     // (leave it alone) and whether the musegadgets set already runs
@@ -658,13 +719,11 @@ class GadgetRuntime(private val appContext: Context) {
     // restart is a fresh run, with the same advertising-freeze
     // semantics an Activity restart had before.
 
-    @Volatile private var started = false
-
     fun start() {
-        synchronized(this) {
-            if (started) return
-            started = true
-        }
+        // Record 83 #12: started lives in the BLE lifecycle
+        // gate, flipped under the lifecycle lock, so stop()
+        // and a racing startBle check it atomically.
+        if (!bleGate.markStarted()) return
         suffix = loadOrCreateSuffix()
         pairing = PairingSession(
             nodeId = nodeId,
@@ -724,9 +783,7 @@ class GadgetRuntime(private val appContext: Context) {
         // (handleProvision), as does the manual button.
         if (isSetUp() && isOnWifiNetwork()) {
             wifiSession.start("service start")
-            avatarWifiConnecting =
-                !wifiSession.isUp() && wifiSession.isRunning()
-            refreshAvatar()
+            refreshWifiDisplay()
         }
         // Warm Android's scan cache so a later wifi_scan can
         // answer with real SSIDs (0.10.1); throttling-safe, the
@@ -736,15 +793,23 @@ class GadgetRuntime(private val appContext: Context) {
         // enabled areas (boot / sticky restart included;
         // BootReceiver starts this service, state is in
         // ui prefs). No enabled area = no subscription.
-        geofenceMonitor.refresh()
+        // start() also clears the record 83 #7 stopped
+        // guards on both location paths.
+        locationFetcher.start()
+        geofenceMonitor.start()
         // REON Tag monitoring (0.18.15): resume only if
         // the owner enabled it in settings (default off).
         reonTagMonitor.refresh()
-        // Alarms (0.18.13): re-arm stored alarms (boot /
-        // sticky restart; BootReceiver also re-arms when
-        // the service does not auto-start). Just-missed
-        // ones fire at once, stale ones are pruned.
-        rescheduleAlarms("service start")
+        // Alarms (0.18.13): re-arming stored alarms is
+        // deliberately NOT done here (record 83 #14-1).
+        // start() runs from GadgetService.onCreate, before
+        // onStartCommand delivers a cold-start alarm fire:
+        // rescheduling first would re-arm the firing id
+        // (past time = immediate second fire) or prune it
+        // as stale on a >15 min delay, silencing it. The
+        // service calls rescheduleAlarms() from
+        // onStartCommand, after onAlarmFired() has taken
+        // the firing entry out of the registry.
         // Permission gating lives in the Activity (it owns the dialogs);
         // by the time the service starts they are granted, and on a
         // START_STICKY restart they persist. Advertising needs no
@@ -754,28 +819,59 @@ class GadgetRuntime(private val appContext: Context) {
     }
 
     fun stop() {
-        synchronized(this) {
-            if (!started) return
-            started = false
-        }
+        // Record 83 #12: close the lifecycle gate FIRST,
+        // atomically under the lifecycle lock (started=false,
+        // serverOpen=false, generation bumped). A retryBle /
+        // adapter REOPEN / write task queued on the worker
+        // that runs at any later point in this teardown is
+        // refused by the gate instead of re-opening the GATT
+        // server or resurrecting a connection after the
+        // destroy below; one already holding the lock (mid
+        // startBle) finishes first and is closed by the
+        // destroy. The worker/advScheduler shutdown at the
+        // end is then just executor cleanup, not the guard.
+        if (!bleGate.markStopped()) return
         stopCapture(flush = false)
         stopMemoCapture(send = false)
         // Drop queued sends and any pending single-shot
         // location fix (0.16.1 review #3/#5): nothing may
         // send or keep GPS alive after stop().
-        synchronized(sendQueueLock) {
-            sendQueue.clear()
+        val droppedSends = synchronized(sendQueueLock) {
+            val dropped = sendQueue.clearItems()
             memoTurnInFlight = false
+            dropped
         }
         notifySendQueue()
+        // External input paths first (record 83 #7):
+        // Wi-Fi session and BLE GATT/advertising close
+        // before the location paths stop, so a geofence.set
+        // / device.location invoke landing during teardown
+        // cannot re-subscribe GPS/network after
+        // locationFetcher/geofenceMonitor have stopped.
+        // Their stopped guards cover invokes already in
+        // flight past this point.
+        wifiSession.stop()
+        stopAllAdvertising()
+        advScheduler.shutdownNow()
+        // Same state destruction as adapter-off teardown
+        // (record 83 #12): connections/active/pairing refs
+        // are cleared too — stop() used to leave them, so
+        // isConnected() stayed true on a stopped runtime.
+        synchronized(bleLifecycleLock) { destroyBleStateLocked() }
+        notifySignal.signal()
         locationFetcher.stop()
         geofenceMonitor.stop()
+        // Queued geofence fires dropped by this stop
+        // re-arm for the next start (#17); after
+        // monitor stop so the save cannot re-subscribe.
+        rearmDroppedGeofences(droppedSends, "service stop")
         reonTagMonitor.stop()
         // Scheduled alarms stay armed across stop() (they
         // revive the service via AlarmReceiver); only the
-        // ringing itself ends with the service.
-        stopAlarmRinging("service stop")
-        wifiSession.stop()
+        // ringing itself ends with the service, queue
+        // included (no advancing to a waiting alarm on a
+        // stopping service, #14-2).
+        stopAlarmRinging("service stop", advance = false)
         synchronized(ttsLock) {
             speechQueue.clear()
             speechWatchdog?.let { avatarHandler.removeCallbacks(it) }
@@ -785,29 +881,13 @@ class GadgetRuntime(private val appContext: Context) {
             tts = null
             ttsReady = false
             jaVoiceNames = emptyList()
+            jaVoicesKnown = false
             systemTtsEngineName = null
         }
         try { appContext.unregisterReceiver(pttReceiver) } catch (e: Exception) { /* ignore */ }
         try { appContext.unregisterReceiver(adapterStateReceiver) } catch (e: Exception) { /* ignore */ }
         unregisterNetworkCallback()
         stopHeadset()
-        stopAllAdvertising()
-        advScheduler.shutdownNow()
-        synchronized(bleLifecycleLock) {
-            bleServerOpen = false
-            try { gattServer?.close() } catch (e: Exception) { /* ignore */ }
-            gattServer = null
-            advertiser = null
-            txChar = null
-            controlChar = null
-            dataChar = null
-            batteryChar = null
-            nusTxChar = null
-            gattServiceQueue = emptyList()
-            gattServiceIndex = 0
-            gattTableReady = false
-        }
-        notifySignal.signal()
         releaseWakeLock()
         worker.shutdownNow()
     }
@@ -877,11 +957,10 @@ class GadgetRuntime(private val appContext: Context) {
     }
 
     private fun scheduleWakeLockRelease() {
-        try {
-            advScheduler.schedule(
-                { releaseWakeLockIfIdle() }, 30, TimeUnit.SECONDS
-            )
-        } catch (e: Exception) {
+        if (scheduleAdv(30, TimeUnit.SECONDS) {
+                releaseWakeLockIfIdle()
+            } == null
+        ) {
             releaseWakeLockIfIdle()
         }
     }
@@ -926,6 +1005,17 @@ class GadgetRuntime(private val appContext: Context) {
                     "(${adapterStateName(state)}); action=$action " +
                     "bleRunning=$bleRunning"
             )
+            // REON scan follows the adapter (record 83
+            // #18): off ends the window at once instead
+            // of leaving scanning=true to swallow kicks,
+            // on resumes without waiting out the pause.
+            when (state) {
+                BluetoothAdapter.STATE_OFF,
+                BluetoothAdapter.STATE_TURNING_OFF ->
+                    reonTagMonitor.onBluetoothOff()
+                BluetoothAdapter.STATE_ON ->
+                    reonTagMonitor.onBluetoothOn()
+            }
             when (action) {
                 W4Policy.AdapterAction.TEARDOWN -> teardownBleForAdapterOff()
                 W4Policy.AdapterAction.REOPEN -> {
@@ -934,22 +1024,32 @@ class GadgetRuntime(private val appContext: Context) {
                     // sequential GATT chain then re-advertises.
                     try {
                         worker.execute {
-                          // Teardown+reopen atomic vs a racing
-                          // startBle/teardown (0.16.3 lifecycle lock;
-                          // both callees re-enter it).
-                          synchronized(bleLifecycleLock) {
+                            // Record 83 #12: do NOT hold the
+                            // lifecycle lock across teardown +
+                            // reopen — teardown's UI/status/
+                            // wake-lock side effects must run
+                            // outside it (record 52). Atomicity
+                            // against a racing startBle/teardown/
+                            // stop comes from the gate guards
+                            // inside each step instead: teardown
+                            // destroys under the lock, startBle
+                            // refuses when stopped / a server is
+                            // already present / the adapter went
+                            // off again in between.
                             log("bluetooth adapter on; re-opening GATT + advertising (new run)")
                             // STATE_OFF may have been missed: stale
                             // objects would make startBle() return
                             // at its guard and recovery would never
                             // happen (review #9). Tear down first.
-                            if (gattServer != null) {
+                            val stale = synchronized(bleLifecycleLock) {
+                                gattServer != null
+                            }
+                            if (stale) {
                                 log("bluetooth adapter on; stale GATT server present; tearing down first")
                                 teardownBleForAdapterOff()
                                 adapterWasOff = false
                             }
                             startBle()
-                          }
                         }
                     } catch (e: Exception) {
                         log("adapter recovery start failed: ${e.message}")
@@ -996,40 +1096,12 @@ class GadgetRuntime(private val appContext: Context) {
         // State destruction under the lifecycle lock (0.16.3):
         // synchronous on the receiver thread so the abort above is
         // never queued behind a worker flush, but atomic against
-        // startBle / GATT chain / advertising flips running on the
-        // worker, binder and scheduler threads. UI/status/wake-lock
-        // side effects stay outside the lock.
+        // startBle / GATT chain / advertising flips / connFor
+        // registrations running on the worker, binder and
+        // scheduler threads. UI/status/wake-lock side effects
+        // stay outside the lock (record 52).
         val dropped = synchronized(bleLifecycleLock) {
-            bleServerOpen = false
-            val n = synchronized(conns) {
-                val count = conns.size
-                conns.clear()
-                count
-            }
-            activeConn = null
-            pairingConn = null
-            advGeneration++ // invalidate rotation flips + adv callbacks
-            advModeSetUp = null
-            linkSetRunning = false
-            mgSetRunning = false
-            advLinkCallback = null
-            advMgCallback = null
-            advertiser = null
-            gattTableReady = false
-            gattServiceQueue = emptyList()
-            gattServiceIndex = 0
-            try { gattServer?.close() } catch (e: Exception) { /* ignore */ }
-            gattServer = null
-            txChar = null
-            controlChar = null
-            dataChar = null
-            batteryChar = null
-            nusTxChar = null
-            // PairingSession methods are @Synchronized internally;
-            // resetting here also orders it against a reopen.
-            pairing.reset()
-            plaintextBlocked = false
-            n
+            destroyBleStateLocked()
         }
         // Wake ack waiters: their link is gone (dataChar null,
         // counters dropped with the connections).
@@ -1043,6 +1115,53 @@ class GadgetRuntime(private val appContext: Context) {
             "bluetooth adapter off: BLE state torn down " +
                 "(connections dropped=$dropped); will re-open on STATE_ON"
         )
+    }
+
+    /**
+     * Destroy every piece of BLE run state. Caller holds
+     * [bleLifecycleLock]. Shared by adapter-off teardown and
+     * stop() (record 83 #12) so the two cannot drift: the gate
+     * closes and its generation bumps (queued binder work from
+     * this run is refused from here on, even after a re-open),
+     * connections and their active/pairing refs are dropped,
+     * advertising bookkeeping is invalidated, and the GATT
+     * server/characteristics are forgotten. Returns how many
+     * connections were dropped. Side effects (UI/status/wake
+     * lock) are the caller's, outside the lock.
+     */
+    private fun destroyBleStateLocked(): Int {
+        bleGate.markServerClosed()
+        val dropped = synchronized(conns) {
+            val count = conns.size
+            conns.clear()
+            count
+        }
+        activeConn = null
+        pairingConn = null
+        advGeneration++ // invalidate rotation flips + adv callbacks
+        advModeSetUp = null
+        linkSetRunning = false
+        mgSetRunning = false
+        advLinkCallback = null
+        advMgCallback = null
+        advertiser = null
+        gattTableReady = false
+        gattServiceQueue = emptyList()
+        gattServiceIndex = 0
+        try { gattServer?.close() } catch (e: Exception) { /* ignore */ }
+        gattServer = null
+        txChar = null
+        controlChar = null
+        dataChar = null
+        batteryChar = null
+        nusTxChar = null
+        // PairingSession methods are @Synchronized internally;
+        // resetting here also orders it against a reopen.
+        // (Guarded: stop() can reach here if start() died
+        // before pairing was created.)
+        if (::pairing.isInitialized) pairing.reset()
+        plaintextBlocked = false
+        return dropped
     }
 
     // ------------------------------------------- network follow (W4)
@@ -1066,11 +1185,18 @@ class GadgetRuntime(private val appContext: Context) {
                 wifiNetworks.add(network)
                 wifiNetworks.size == 1
             }
+            // A callback racing service stop must not
+            // resurrect the session (record 83 #6).
+            if (!bleGate.started) return
             val action = W4Policy.networkAction(
                 available = true,
                 setUp = isSetUp(),
                 supervisorRunning = wifiSession.isRunning(),
-                sessionUp = wifiSession.isUp()
+                sessionUp = wifiSession.isUp(),
+                // Auth / no-credentials exit: only a manual
+                // start respawns (record 83 #6).
+                manualRestartOnly =
+                    wifiSession.isManualRestartOnly()
             )
             log(
                 "net: Wi-Fi available (first=$first, ${powerStateText()}); " +
@@ -1080,11 +1206,24 @@ class GadgetRuntime(private val appContext: Context) {
                 W4Policy.NetworkAction.START ->
                     wifiSession.start("wifi available")
                 W4Policy.NetworkAction.WAKE ->
-                    if (!wifiSession.wake("wifi available")) {
+                    if (!wifiSession.wake("wifi available") &&
+                        // The supervisor may have exited on
+                        // auth between the policy check and
+                        // wake(); that exit is manual-restart
+                        // only, so no fallback start.
+                        !wifiSession.isManualRestartOnly()
+                    ) {
                         wifiSession.start("wifi available")
                     }
                 else -> Unit
             }
+            // Record 83 #6: refresh the face + summaries on
+            // network return even when the state itself did
+            // not change (deduped publish, already up, or
+            // manual-restart-only NONE) — previously the
+            // avatar could sit dark until the first attempt
+            // of the restarted supervisor finished.
+            refreshWifiDisplay()
         }
 
         override fun onLost(network: Network) {
@@ -1703,7 +1842,8 @@ class GadgetRuntime(private val appContext: Context) {
                 val open = android.app.PendingIntent.getActivity(
                     appContext, 1,
                     Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS),
-                    android.app.PendingIntent.FLAG_UPDATE_CURRENT
+                    android.app.PendingIntent.FLAG_UPDATE_CURRENT or
+                        android.app.PendingIntent.FLAG_IMMUTABLE
                 )
                 val notification =
                     android.app.Notification.Builder(appContext, GadgetService.CHANNEL_ID)
@@ -1899,18 +2039,19 @@ class GadgetRuntime(private val appContext: Context) {
      */
     private fun scheduleToggleAutoStop() {
         val gen = ++toggleGeneration
-        try {
-            toggleAutoStop = advScheduler.schedule({
-                try {
-                    worker.execute {
-                        if (gen == toggleGeneration) {
-                            endToggleTurn("60s cap", beep = true)
-                        }
+        toggleAutoStop = scheduleAdv(
+            VoiceMemo.MAX_RECORD_MS, TimeUnit.MILLISECONDS
+        ) {
+            try {
+                worker.execute {
+                    if (gen == toggleGeneration) {
+                        endToggleTurn("60s cap", beep = true)
                     }
-                } catch (e: Exception) { /* worker shut down */ }
-            }, VoiceMemo.MAX_RECORD_MS, TimeUnit.MILLISECONDS)
-        } catch (e: Exception) {
-            log("headset: auto-stop schedule failed: ${e.message}")
+                }
+            } catch (e: Exception) { /* worker shut down */ }
+        }
+        if (toggleAutoStop == null) {
+            log("headset: auto-stop schedule failed (shut down)")
         }
     }
 
@@ -2148,6 +2289,23 @@ class GadgetRuntime(private val appContext: Context) {
     }
 
     /**
+     * Serialized registry edit for the settings UI
+     * (record 83 #17): the transform runs under the
+     * monitor lock, the same one fix evaluation and
+     * geofence.set/cancel use, so a UI edit cannot
+     * load-modify-save over a concurrent fire/invoke
+     * update (or be overwritten by one). Returns the
+     * stored registry.
+     */
+    fun updateGeofences(
+        transform: (List<Geofence.Entry>) -> List<Geofence.Entry>
+    ): List<Geofence.Entry> =
+        geofenceMonitor.updateEntries { entries ->
+            val updated = transform(entries)
+            updated to updated
+        }
+
+    /**
      * geofence.set (0.18.17, record 77): Muse registers an
      * area reminder (centre it looked up) into the same
      * registry the settings UI edits; the monitor starts
@@ -2235,7 +2393,11 @@ class GadgetRuntime(private val appContext: Context) {
     private val reonTagMonitor = ReonTagMonitor(
         appContext = appContext,
         log = { log(it) },
-        isEnabled = { isReonMonitoringEnabled() }
+        isEnabled = { isReonMonitoringEnabled() },
+        // Duty-cycle steady lines: logcat only, they
+        // would flood the 40-line in-app ring (record
+        // 83 low).
+        debugLog = { Log.d(TAG, it) }
     )
 
     fun isReonMonitoringEnabled(): Boolean =
@@ -2258,9 +2420,15 @@ class GadgetRuntime(private val appContext: Context) {
     )
 
     /** Diagnostic scan screen heard a packet: share it
-     *  with the invoke cache. */
-    fun noteReonExternal(parsed: ReonTag.Parsed, rssi: Int) {
-        reonTagMonitor.noteExternal(parsed, rssi)
+     *  with the invoke cache (service-UUID-confirmed
+     *  packets only, record 83 #9). */
+    fun noteReonExternal(
+        parsed: ReonTag.Parsed, rssi: Int,
+        serviceUuidSeen: Boolean
+    ) {
+        reonTagMonitor.noteExternal(
+            parsed, rssi, serviceUuidSeen
+        )
     }
 
     private fun reonTagRead(): Any? {
@@ -2281,13 +2449,29 @@ class GadgetRuntime(private val appContext: Context) {
     private fun fireGeofenceReminder(
         entry: Geofence.Entry
     ): Boolean {
+        // Record 83 #17: with the session down, refuse
+        // here instead of queueing behind an in-flight
+        // turn — the monitor then re-arms the entry
+        // (once entries included) and a later fix
+        // retries. Queueing accepted the fire, stored
+        // once=false, and the queue discard on Wi-Fi
+        // loss lost the reminder for good. A queued
+        // item that is dropped later is re-armed by
+        // rearmDroppedGeofences via its geofenceId.
+        if (!wifiSession.isUp()) {
+            log(
+                Geofence.fireLogLine(entry, "refused-session-down")
+            )
+            return false
+        }
         val time = SimpleDateFormat("HH:mm", Locale.JAPAN)
             .format(Date())
         val result = submitSend(
             SendQueue.Item(
                 SendQueue.Kind.TEXT,
                 text = Geofence.cannedText(entry, time),
-                sessionId = sideChatId()
+                sessionId = sideChatId(),
+                geofenceId = entry.id
             )
         )
         log(
@@ -2311,11 +2495,41 @@ class GadgetRuntime(private val appContext: Context) {
     // on screen and PTT/headset stop. A timer is the
     // same path with at_epoch_ms converted by Muse.
 
+    /**
+     * Serializes the registry AND the ringing state
+     * (record 83 #4): start/stop/snooze arrive from the
+     * main thread, the PTT/headset worker and the
+     * link.invoke threads, and an unlocked stop landing
+     * mid-start used to clear ringingAlarm before the
+     * ringtone/vibration/WakeLock existed, leaving a
+     * ring nothing could stop. Every ringing field
+     * below is touched only under this lock (the speak
+     * repeat re-checks under it too); ringingAlarm stays
+     * @Volatile for lock-free readers (Activity paint,
+     * PTT/headset routing). Lock order: alarmLock ->
+     * ttsLock (alarm stop drops forced speech); nothing
+     * takes alarmLock under ttsLock.
+     */
     private val alarmLock = Any()
 
-    /** Currently ringing alarm, for the Activity + PTT. */
+    /**
+     * Ringing queue (record 83 #14-2): an alarm firing
+     * while another rings waits instead of replacing
+     * (and silently losing) the first. Touched only
+     * under alarmLock.
+     */
+    private val alarmQueue = Alarm.RingQueue()
+
+    /**
+     * Currently ringing alarm (alarmQueue.current),
+     * for the Activity + PTT.
+     */
     @Volatile var ringingAlarm: Alarm.Entry? = null
         private set
+
+    /** Alarms waiting behind the ringing one (#14-2). */
+    fun alarmWaitingCount(): Int =
+        synchronized(alarmLock) { alarmQueue.waitingCount }
 
     private var alarmRingtone: Ringtone? = null
     private var alarmWakeLock: PowerManager.WakeLock? = null
@@ -2336,9 +2550,11 @@ class GadgetRuntime(private val appContext: Context) {
     fun alarms(): List<Alarm.Entry> = loadAlarms()
 
     /**
-     * Re-arm stored alarms (service start / boot path):
-     * prune long-stale ones, schedule the rest. A
-     * just-missed alarm fires immediately.
+     * Re-arm stored alarms: prune long-stale ones,
+     * schedule the rest. A just-missed alarm fires
+     * immediately. Called by GadgetService from
+     * onStartCommand (after any cold-start fire is
+     * handled, #14-1), never from start().
      */
     fun rescheduleAlarms(reason: String) {
         synchronized(alarmLock) {
@@ -2405,14 +2621,28 @@ class GadgetRuntime(private val appContext: Context) {
             )
         return synchronized(alarmLock) {
             val entries = loadAlarms()
-            val removed = entries.any { it.id == id }
+            var removed = entries.any { it.id == id }
             if (removed) {
                 saveAlarms(Alarm.remove(entries, id))
                 AlarmScheduler.cancel(appContext, id)
             }
-            // Cancelling the ringing alarm stops it too.
-            if (ringingAlarm?.id == id) {
-                stopAlarmRinging("alarm.cancel")
+            // Cancelling the ringing alarm stops it and
+            // promotes the next waiting one; cancelling a
+            // waiting alarm just dequeues it (#14-2).
+            // Either counts as removed even though fired
+            // entries already left the registry.
+            when (val r = alarmQueue.cancel(id)) {
+                is Alarm.RingQueue.CancelResult.Current -> {
+                    removed = true
+                    teardownRingLocked(r.entry, "alarm.cancel")
+                    advanceRingQueueLocked()
+                }
+                Alarm.RingQueue.CancelResult.Waiting -> {
+                    removed = true
+                    // Refresh the overlay's waiting count.
+                    uiListener?.onAlarmRinging(ringingAlarm)
+                }
+                Alarm.RingQueue.CancelResult.Unknown -> Unit
             }
             log("alarm: cancel id=$id removed=$removed")
             Alarm.cancelPayload(id, removed)
@@ -2431,24 +2661,45 @@ class GadgetRuntime(private val appContext: Context) {
      * longer stored was cancelled in a race; stay quiet.
      */
     fun onAlarmFired(id: String) {
-        val entry = synchronized(alarmLock) {
+        // Registry removal + ring start atomic under
+        // alarmLock (#4): a cancel landing between them
+        // would see neither entry nor ringing alarm and
+        // the ring would start anyway.
+        synchronized(alarmLock) {
             val entries = loadAlarms()
-            val found = entries.firstOrNull { it.id == id }
-            if (found != null) {
-                saveAlarms(Alarm.remove(entries, id))
+            val entry = entries.firstOrNull { it.id == id }
+            if (entry == null) {
+                log("alarm: trigger for unknown id=$id; ignored")
+                return
             }
-            found
+            saveAlarms(Alarm.remove(entries, id))
+            log(Alarm.logLine("fire", entry))
+            // Same-minute alarms queue behind the
+            // ringing one instead of replacing it
+            // (#14-2); the first used to vanish here
+            // with no notice after leaving the registry.
+            if (alarmQueue.offer(entry)) {
+                startAlarmRingingLocked(entry)
+            } else {
+                log(
+                    Alarm.logLine("queued behind ringing", entry) +
+                        " waiting=${alarmQueue.waitingCount}"
+                )
+                updateStatus(
+                    "アラーム待機中（${alarmQueue.waitingCount}件）: " +
+                        entry.label
+                )
+                // Refresh the overlay's waiting count.
+                uiListener?.onAlarmRinging(ringingAlarm)
+            }
         }
-        if (entry == null) {
-            log("alarm: trigger for unknown id=$id; ignored")
-            return
-        }
-        log(Alarm.logLine("fire", entry))
-        startAlarmRinging(entry)
     }
 
-    private fun startAlarmRinging(entry: Alarm.Entry) {
-        stopAlarmRinging("replaced by new alarm")
+    /**
+     * Caller holds alarmLock (#4: whole start is
+     * atomic) and [entry] is alarmQueue.current.
+     */
+    private fun startAlarmRingingLocked(entry: Alarm.Entry) {
         ringingAlarm = entry
         updateStatus("アラーム: ${entry.label}")
         uiListener?.onAlarmRinging(entry)
@@ -2497,10 +2748,19 @@ class GadgetRuntime(private val appContext: Context) {
             val vibrator = appContext.getSystemService(
                 Context.VIBRATOR_SERVICE
             ) as? Vibrator
+            // USAGE_ALARM (record 83 #15): without it
+            // DND / manner mode could suppress the
+            // vibration of an explicit alarm.
             vibrator?.vibrate(
                 VibrationEffect.createWaveform(
                     longArrayOf(0, 500, 500), 0
-                )
+                ),
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ALARM)
+                    .setContentType(
+                        AudioAttributes.CONTENT_TYPE_SONIFICATION
+                    )
+                    .build()
             )
         } catch (e: Exception) {
             log("alarm: vibrate failed: ${e.message}")
@@ -2510,10 +2770,18 @@ class GadgetRuntime(private val appContext: Context) {
         // does not silence an explicit alarm.
         val speak = object : Runnable {
             override fun run() {
-                if (ringingAlarm?.id != entry.id) return
-                speakReply(Alarm.spokenText(entry), force = true)
-                alarmSpeakRepeat = this
-                avatarHandler.postDelayed(this, 60_000L)
+                // Re-check + re-post under alarmLock (#4):
+                // a stop between the check and the post
+                // must not leave a repeat (or a forced
+                // utterance) behind after ringing ended.
+                synchronized(alarmLock) {
+                    if (ringingAlarm?.id != entry.id) return
+                    speakReply(
+                        Alarm.spokenText(entry), force = true
+                    )
+                    alarmSpeakRepeat = this
+                    avatarHandler.postDelayed(this, 60_000L)
+                }
             }
         }
         alarmSpeakRepeat = speak
@@ -2525,10 +2793,72 @@ class GadgetRuntime(private val appContext: Context) {
         avatarHandler.postDelayed(timeout, Alarm.RING_TIMEOUT_MS)
     }
 
-    /** Stop ringing (screen button / PTT / headset / timeout). */
-    fun stopAlarmRinging(reason: String) {
-        val was = ringingAlarm ?: return
-        ringingAlarm = null
+    /**
+     * Stop ringing (screen button / PTT / headset /
+     * timeout). The next waiting alarm, if any, starts
+     * at once (#14-2) — stopping one same-minute alarm
+     * must not silence the other; press stop again for
+     * it. [advance] is false only on service stop,
+     * where the whole queue ends with the service.
+     */
+    fun stopAlarmRinging(reason: String, advance: Boolean = true) {
+        synchronized(alarmLock) {
+            stopAlarmRingingLocked(reason, advance)
+        }
+    }
+
+    /** Caller holds alarmLock (#4). */
+    private fun stopAlarmRingingLocked(
+        reason: String, advance: Boolean = true
+    ) {
+        val was = ringingAlarm
+        if (was == null) {
+            if (!advance) alarmQueue.clear()
+            return
+        }
+        teardownRingLocked(was, reason)
+        if (!advance) {
+            val dropped = alarmQueue.clear()
+            ringingAlarm = null
+            if (dropped > 1) {
+                log(
+                    "alarm: service stop dropped " +
+                        "${dropped - 1} waiting alarm(s)"
+                )
+            }
+            uiListener?.onAlarmRinging(null)
+            return
+        }
+        advanceRingQueueLocked()
+    }
+
+    /**
+     * Promote the next waiting alarm after the current
+     * ring was torn down (caller holds alarmLock and
+     * alarmQueue.current is the finished entry or
+     * already cleared by cancel). Starts it, or clears
+     * the overlay when nothing waits.
+     */
+    private fun advanceRingQueueLocked() {
+        val next = alarmQueue.finish()
+        ringingAlarm = next
+        if (next != null) {
+            log(Alarm.logLine("ring next queued", next))
+            startAlarmRingingLocked(next)
+        } else {
+            uiListener?.onAlarmRinging(null)
+        }
+    }
+
+    /**
+     * Tear down the audible ring for [was] (timeout /
+     * speak-repeat callbacks, ringtone, vibration,
+     * wake lock, forced TTS). Caller holds alarmLock
+     * and owns queue/ringingAlarm/UI transitions.
+     */
+    private fun teardownRingLocked(
+        was: Alarm.Entry, reason: String
+    ) {
         alarmRingTimeout?.let { avatarHandler.removeCallbacks(it) }
         alarmRingTimeout = null
         alarmSpeakRepeat?.let {
@@ -2554,27 +2884,42 @@ class GadgetRuntime(private val appContext: Context) {
             // Ignore: the acquire timeout releases it.
         }
         alarmWakeLock = null
+        // The label utterance stops with the ring (#13-2):
+        // drop forced speech only, queued replies stay.
+        dropForcedSpeech("alarm stop ($reason)")
         log(Alarm.logLine("stop ($reason)", was))
-        uiListener?.onAlarmRinging(null)
     }
 
-    /** Snooze the ringing alarm by 5 minutes (plan). */
+    /**
+     * Snooze the ringing alarm by 5 minutes (plan). The
+     * whole transition holds alarmLock (#4): registry
+     * save, AlarmManager schedule and ring stop are
+     * atomic against a racing alarm.cancel, so cancel
+     * either lands first (ringing gone, snooze no-ops)
+     * or after (it removes + cancels the snoozed entry)
+     * — never a prefs-less ghost trigger.
+     */
     fun snoozeAlarm() {
-        val entry = ringingAlarm ?: return
-        val snoozed = Alarm.snoozed(
-            entry, System.currentTimeMillis()
-        )
         synchronized(alarmLock) {
-            saveAlarms(Alarm.upsert(loadAlarms(), snoozed))
+            val entry = ringingAlarm ?: return
+            val snoozed = Alarm.snoozed(
+                entry, System.currentTimeMillis()
+            )
+            // upsertForce (#14-2): at the 32-entry cap the
+            // plain upsert silently kept the old registry
+            // while the trigger below was still scheduled,
+            // so the snooze woke the screen and was then
+            // ignored as an unknown id.
+            saveAlarms(Alarm.upsertForce(loadAlarms(), snoozed))
+            AlarmScheduler.schedule(appContext, snoozed)
+            log(Alarm.logLine("snooze", snoozed))
+            updateStatus(
+                "スヌーズ: " + SimpleDateFormat(
+                    "HH:mm", Locale.JAPAN
+                ).format(Date(snoozed.atMs)) + "に再鳴動"
+            )
+            stopAlarmRingingLocked("snooze")
         }
-        AlarmScheduler.schedule(appContext, snoozed)
-        log(Alarm.logLine("snooze", snoozed))
-        updateStatus(
-            "スヌーズ: " + SimpleDateFormat(
-                "HH:mm", Locale.JAPAN
-            ).format(Date(snoozed.atMs)) + "に再鳴動"
-        )
-        stopAlarmRinging("snooze")
     }
 
     /**
@@ -2715,22 +3060,8 @@ class GadgetRuntime(private val appContext: Context) {
                 .putString("wifi_refresh_token", refresh)
                 .apply()
         },
-        onState = { up, _ ->
-            avatarWifiUp = up
-            // Supervisor alive but session down = connecting /
-            // reconnecting (working face, 0.13.0). When the
-            // supervisor gives up it flips isRunning() false
-            // before the final onState(false), so this settles
-            // back to dark instead of working forever.
-            avatarWifiConnecting = !up && wifiSession.isRunning()
-            refreshAvatar()
-            wifiStateText = if (up) {
-                "接続中（PTTはボイスメモ）"
-            } else {
-                "切断中（PTTはBLE）"
-            }
-            uiListener?.onWifiState(wifiStateText)
-            if (up) refreshChatHistory("session up")
+        onState = { state ->
+            applyWifiState(state, fetchHistory = true)
         },
         onReply = { text, userText -> presentReply(text, userText) },
         onTurnEnded = {
@@ -2755,6 +3086,53 @@ class GadgetRuntime(private val appContext: Context) {
     /** True while the Wi-Fi Noise session is up (settings). */
     fun wifiSessionUp(): Boolean = wifiSession.isUp()
 
+    /** Structured Wi-Fi state (settings choice list). */
+    fun wifiLinkState(): WifiLinkState = wifiSession.state()
+
+    /**
+     * Apply a structured Wi-Fi state to the avatar face,
+     * the settings summary, and the main-screen label
+     * (record 83 #6). Label/text are set before
+     * refreshAvatar() so the Activity's label paint reads
+     * the new values.
+     */
+    // Serializes applyWifiState: publish callbacks arrive
+    // under WifiSession's state lock, refreshes do not, and
+    // a refresh must not paint a stale state over a newer
+    // publish. refreshWifiDisplay reads the state inside
+    // this lock; a publish sets its state before calling
+    // back, so whichever order the two take, the newer
+    // state is applied last.
+    private val wifiDisplayLock = Any()
+
+    private fun applyWifiState(
+        state: WifiLinkState, fetchHistory: Boolean
+    ) {
+        synchronized(wifiDisplayLock) {
+            avatarWifiUp = WifiLinkStates.isUp(state)
+            avatarWifiConnecting =
+                WifiLinkStates.isConnectingFace(state)
+            wifiStateText = WifiLinkStates.summaryJa(state)
+            wifiMainLabelText =
+                WifiLinkStates.mainLabelJa(state)
+            refreshAvatar()
+            uiListener?.onWifiState(wifiStateText)
+            if (fetchHistory && state is WifiLinkState.Up) {
+                refreshChatHistory("session up")
+            }
+        }
+    }
+
+    /** Re-apply the current state (deduped publishes and
+     *  network-return refresh, record 83 #6). */
+    private fun refreshWifiDisplay() {
+        synchronized(wifiDisplayLock) {
+            applyWifiState(
+                wifiSession.state(), fetchHistory = false
+            )
+        }
+    }
+
     /**
      * Manual/UI trigger for the Wi-Fi Noise session.
      * Returns false when skipped (not on a Wi-Fi network)
@@ -2767,8 +3145,7 @@ class GadgetRuntime(private val appContext: Context) {
             return false
         }
         wifiSession.start(reason)
-        avatarWifiConnecting = !wifiSession.isUp() && wifiSession.isRunning()
-        refreshAvatar()
+        refreshWifiDisplay()
         return true
     }
 
@@ -3029,14 +3406,25 @@ class GadgetRuntime(private val appContext: Context) {
      * for the new chat. Log carries only the short prefix.
      */
     fun setSideChatId(id: String) {
-        // Queued media keeps its submit-time chat (review
-        // #5); a queued list request cannot complete after
-        // the subscription retargets, so drop it.
-        val droppedList = synchronized(sendQueueLock) {
-            sendQueue.removeSideChatListRequests()
+        // Drop queued items addressed to the old chat
+        // (record 83 low): the subscription retargets to
+        // the new chat, so their replies could never
+        // arrive and each would stall the queue for the
+        // 120 s turn timeout. Geofence fires among them
+        // re-arm instead of vanishing (#17).
+        val droppedQueued = synchronized(sendQueueLock) {
+            sendQueue.removeOtherChatItems(id)
         }
-        if (droppedList > 0) {
-            log("queue: dropped $droppedList queued list request(s), chat switched")
+        if (droppedQueued.isNotEmpty()) {
+            rearmDroppedGeofences(droppedQueued, "chat switched")
+            log(
+                "queue: dropped ${droppedQueued.size} queued " +
+                    "item(s) for the previous chat, chat switched"
+            )
+            updateStatus(
+                "チャット切替で送信待ち" +
+                    "${droppedQueued.size}件を破棄"
+            )
             notifySendQueue()
         }
         uiPrefs().edit().putString("side_chat_session_id", id).apply()
@@ -3157,6 +3545,29 @@ class GadgetRuntime(private val appContext: Context) {
         return posted
     }
 
+    /**
+     * Re-arm geofence entries whose queued fire was
+     * dropped before posting (record 83 #17), under
+     * the monitor lock like every registry edit. Only
+     * entries still in the fired once state move
+     * (Geofence.rearmDropped).
+     */
+    private fun rearmDroppedGeofences(
+        dropped: List<SendQueue.Item>, reason: String
+    ) {
+        val ids = dropped.mapNotNull { it.geofenceId }
+        if (ids.isEmpty()) return
+        val rearmed = geofenceMonitor.updateEntries { entries ->
+            Geofence.rearmDropped(entries, ids)
+        }
+        if (rearmed > 0) {
+            log(
+                "geofence: re-armed $rearmed dropped " +
+                    "reminder(s) ($reason)"
+            )
+        }
+    }
+
     /** Turn ended: send the next queued item, if any. */
     private fun drainSendQueue() {
         // Atomic claim (0.16.1 review #1): the turn slot is
@@ -3177,11 +3588,24 @@ class GadgetRuntime(private val appContext: Context) {
         if (!sendNow(next)) {
             // Session died between turns: the rest would strand
             // too, so drop them with a notice rather than
-            // holding stale media indefinitely.
-            val dropped = synchronized(sendQueueLock) { sendQueue.clear() }
-            if (dropped > 0) {
-                log("queue: dropped $dropped queued item(s), session down")
-                updateStatus("Wi-Fiセッション切断で送信待ち${dropped + 1}件を破棄")
+            // holding stale media indefinitely. Geofence
+            // fires among them (next included) re-arm
+            // instead of vanishing (#17).
+            val dropped = synchronized(sendQueueLock) {
+                sendQueue.clearItems()
+            }
+            rearmDroppedGeofences(
+                listOf(next) + dropped, "queue dropped"
+            )
+            if (dropped.isNotEmpty()) {
+                log(
+                    "queue: dropped ${dropped.size} queued " +
+                        "item(s), session down"
+                )
+                updateStatus(
+                    "Wi-Fiセッション切断で送信待ち" +
+                        "${dropped.size + 1}件を破棄"
+                )
                 notifySendQueue()
             }
         }
@@ -3369,9 +3793,12 @@ class GadgetRuntime(private val appContext: Context) {
         uiPrefs().edit().putBoolean("tts_enabled", enabled).apply()
         log("memo: TTS ${if (enabled) "enabled" else "disabled"} (ui toggle)")
         if (!enabled) {
-            // Stop speech in flight + queued and drop the
-            // speaking face; reply text stays on screen.
-            flushSpeechQueue("TTS off")
+            // Stop reply speech in flight + queued and
+            // drop the speaking face; reply text stays
+            // on screen. Forced alarm speech survives
+            // (#13-2): the toggle mutes replies, not an
+            // explicitly set alarm.
+            dropNonForcedSpeech("TTS off")
         }
     }
 
@@ -3398,6 +3825,11 @@ class GadgetRuntime(private val appContext: Context) {
      * settings UI (empty until the engine first initializes).
      */
     @Volatile private var jaVoiceNames: List<String> = emptyList()
+    // Distinguishes "engine reported zero Japanese
+    // voices" from "not known yet" (record 83 low):
+    // without it, a zero-voice engine left the voice
+    // settings screen loading forever.
+    @Volatile private var jaVoicesKnown = false
     @Volatile private var systemTtsEngineName: String? = null
 
     fun ttsVoiceName(): String? =
@@ -3423,14 +3855,15 @@ class GadgetRuntime(private val appContext: Context) {
      * the init log) has the list.
      */
     fun ttsVoiceOptions(): List<String>? {
-        val voices = jaVoiceNames
-        if (voices.isEmpty()) {
+        if (!jaVoicesKnown) {
             log("memo: TTS voice list: voices not known yet, " +
                 "initializing system engine")
             synchronized(ttsLock) { ensureSystemTtsLocked() }
             return null
         }
-        return voices
+        // Known, possibly empty (zero Japanese voices):
+        // the UI offers 「既定」 alone (record 83 low).
+        return jaVoiceNames
     }
 
     /** Select a system voice (null = engine default). */
@@ -3476,15 +3909,44 @@ class GadgetRuntime(private val appContext: Context) {
     ): String {
         val wanted = ttsVoiceName()
         var appliedVoice: String? = null
-        if (wanted != null) {
-            val voice = try {
-                engine.voices?.firstOrNull { it.name == wanted }
-            } catch (e: Exception) {
-                null
+        // Record 83 #13-1: 「既定」 (wanted == null) or a
+        // stored voice the engine no longer offers must
+        // actively restore the default voice/language;
+        // skipping setVoice left the previously chosen
+        // voice installed until service restart.
+        val voices = try {
+            engine.voices
+        } catch (e: Exception) {
+            null
+        }
+        val jaNames = voices
+            ?.filter { it.locale?.language == "ja" }
+            ?.map { it.name }
+            ?: emptyList()
+        when (SystemTtsPrefs.voiceAction(wanted, jaNames)) {
+            SystemTtsPrefs.VoiceAction.NAMED -> {
+                val voice = voices?.firstOrNull {
+                    it.name == wanted
+                }
+                if (voice != null) {
+                    val r = engine.setVoice(voice)
+                    if (r == TextToSpeech.SUCCESS) {
+                        appliedVoice = wanted
+                    }
+                }
             }
-            if (voice != null) {
-                val r = engine.setVoice(voice)
-                if (r == TextToSpeech.SUCCESS) appliedVoice = wanted
+            SystemTtsPrefs.VoiceAction.DEFAULT -> {
+                val default = try {
+                    engine.defaultVoice
+                } catch (e: Exception) {
+                    null
+                }
+                val restored = default?.let {
+                    engine.setVoice(it) == TextToSpeech.SUCCESS
+                } ?: false
+                if (!restored) {
+                    engine.setLanguage(Locale.JAPANESE)
+                }
             }
         }
         val pitch = ttsPitch()
@@ -3503,9 +3965,36 @@ class GadgetRuntime(private val appContext: Context) {
     }
 
     @Volatile private var sanottsEngine: SanottsEngine? = null
+    private val sanottsEngineLock = Any()
+
+    /**
+     * The one sanoTTS engine, created once (record 83 #1:
+     * unsynchronized creation could build two engines and
+     * run nativeInit twice). Double-checked under
+     * [sanottsEngineLock]; never called with that lock held
+     * elsewhere, and creation itself takes no other lock.
+     */
     private fun sanotts(): SanottsEngine =
-        sanottsEngine ?: SanottsEngine(appContext) { log(it) }
-            .also { sanottsEngine = it }
+        sanottsEngine ?: synchronized(sanottsEngineLock) {
+            sanottsEngine ?: SanottsEngine(appContext) { log(it) }
+                .also { sanottsEngine = it }
+        }
+
+    /**
+     * sanoTTS utterances run on this single thread
+     * (record 83 #1): the native core's static state is
+     * not thread-safe, so a flushed utterance must finish
+     * unwinding before the next one starts — a fresh
+     * Thread per utterance let them overlap and corrupt
+     * each other. A task whose generation token went
+     * stale while queued aborts immediately in speak(),
+     * so the queue never speaks flushed text late.
+     * Daemon + never shut down: runtime stop/start reuses
+     * it, and stop() interrupts via the generation token.
+     */
+    private val sanottsExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "sanotts-tts").apply { isDaemon = true }
+    }
 
     /**
      * Speak-all-replies (0.13.6), persisted; default off. When
@@ -3644,7 +4133,9 @@ class GadgetRuntime(private val appContext: Context) {
         // and a flush must not slip between enqueue/next() and
         // speak() (which would resurrect interrupted speech).
         synchronized(ttsLock) {
-            val dropped = speechQueue.enqueue(SpeechQueue.Item(id, spoken))
+            val dropped = speechQueue.enqueue(
+                SpeechQueue.Item(id, spoken, forced = force)
+            )
             if (dropped != null) {
                 log(
                     "memo: TTS queue full; dropped oldest waiting " +
@@ -3716,6 +4207,7 @@ class GadgetRuntime(private val appContext: Context) {
             try { created.shutdown() } catch (e: Exception) { /* ignore */ }
             tts = null
             ttsReady = false
+            jaVoicesKnown = false
             updateSpeakingFace()
             return
         }
@@ -3735,6 +4227,7 @@ class GadgetRuntime(private val appContext: Context) {
             log("memo: TTS voices query failed: ${e.message}")
             emptyList()
         }
+        jaVoicesKnown = true
         val tuning = applySystemTtsTuningLocked(created)
         log(
             "memo: TTS ready (engine=${created.defaultEngine}, " +
@@ -3742,8 +4235,14 @@ class GadgetRuntime(private val appContext: Context) {
                 "jaVoices=${jaVoiceNames.joinToString(",")})"
         )
         if (!isTtsEnabled()) {
-            flushSpeechQueueLocked("TTS off during init")
-            return
+            // Reply speech queued before the toggle goes,
+            // but forced alarm speech that started this
+            // init must still speak (#13-2) — dropping it
+            // silenced the first minute of ringing.
+            applySpeechDropLocked(
+                speechQueue.dropNonForced(),
+                "TTS off during init"
+            )
         }
         pumpSpeechQueueLocked()
     }
@@ -3760,21 +4259,53 @@ class GadgetRuntime(private val appContext: Context) {
             )
             armSpeechWatchdogLocked(item)
             updateSpeakingFace()
-            Thread({
-                val ok = try {
-                    sanotts().speak(item.text)
-                } catch (e: Throwable) {
-                    log("sanotts: speak threw: ${e.message}"); false
+            // Capture the generation token here, under
+            // ttsLock, atomically against flush/watchdog/
+            // stop (all of which stop the engine under the
+            // same lock): a stop() after this point makes
+            // the token stale, so the queued task aborts
+            // instead of speaking flushed text (record 83
+            // #1). The next utterance captures the new
+            // generation and is unaffected.
+            val engine = sanotts()
+            val gen = engine.currentGeneration()
+            try {
+                sanottsExecutor.execute {
+                    val ok = try {
+                        // Forced alarm speech on the alarm
+                        // stream (#15): media volume 0 must
+                        // not silence the label.
+                        engine.speak(
+                            item.text, gen,
+                            alarmUsage = item.forced
+                        )
+                    } catch (e: Throwable) {
+                        log("sanotts: speak threw: ${e.message}"); false
+                    }
+                    if (!ok) {
+                        log("sanotts: utterance not spoken (len=${item.text.length})")
+                    }
+                    finishSpeech(item.id)
                 }
-                if (!ok) {
-                    log("sanotts: utterance not spoken (len=${item.text.length})")
-                }
-                finishSpeech(item.id)
-            }, "sanotts-tts").apply { isDaemon = true; start() }
+            } catch (e: RejectedExecutionException) {
+                // Executor is never shut down, so this is
+                // defensive: advance the queue rather than
+                // stall it behind an utterance that will
+                // never run. Caller holds ttsLock.
+                log("sanotts: executor rejected utterance: ${e.message}")
+                finishSpeechLocked(item.id)
+            }
             return
         }
         val engine = tts
         if (engine == null || !ttsReady) return
+        // Nothing waiting (record 83 low): skip the
+        // listener install + tuning Binder IPC that an
+        // empty pump used to run on every queue drain.
+        if (speechQueue.waitingCount() == 0) {
+            updateSpeakingFace()
+            return
+        }
         engine.setOnUtteranceProgressListener(speechListener)
         // Re-apply tuning per utterance (0.17.1): settings
         // changes land on the next reply, and the log line
@@ -3782,8 +4313,21 @@ class GadgetRuntime(private val appContext: Context) {
         val tuning = applySystemTtsTuningLocked(engine)
         while (true) {
             val item = speechQueue.next() ?: break
+            // Forced alarm speech on STREAM_ALARM (#15):
+            // the default media stream is silent at media
+            // volume 0.
+            val params = if (item.forced) {
+                android.os.Bundle().apply {
+                    putInt(
+                        TextToSpeech.Engine.KEY_PARAM_STREAM,
+                        android.media.AudioManager.STREAM_ALARM
+                    )
+                }
+            } else {
+                null
+            }
             val r = engine.speak(
-                item.text, TextToSpeech.QUEUE_ADD, null, item.id
+                item.text, TextToSpeech.QUEUE_ADD, params, item.id
             )
             log(
                 "memo: TTS speak submitted (len=${item.text.length}, " +
@@ -3862,6 +4406,59 @@ class GadgetRuntime(private val appContext: Context) {
         avatarHandler.postDelayed(r, ms)
     }
 
+    /**
+     * TTS off: drop reply speech, keep forced alarm
+     * speech and pump it (#13-2).
+     */
+    private fun dropNonForcedSpeech(reason: String) {
+        synchronized(ttsLock) {
+            applySpeechDropLocked(
+                speechQueue.dropNonForced(), reason
+            )
+            pumpSpeechQueueLocked()
+        }
+    }
+
+    /**
+     * Alarm stopped/snoozed: drop forced alarm speech
+     * (active utterance included), keep queued replies
+     * and pump the next one (#13-2).
+     */
+    private fun dropForcedSpeech(reason: String) {
+        synchronized(ttsLock) {
+            applySpeechDropLocked(
+                speechQueue.dropForced(), reason
+            )
+            pumpSpeechQueueLocked()
+        }
+    }
+
+    /**
+     * Apply a selective queue drop: if the active
+     * utterance was dropped, stop the engine so it does
+     * not keep talking (its late onDone is stale and
+     * ignored by finishSpeech). Caller holds ttsLock;
+     * caller pumps afterwards.
+     */
+    private fun applySpeechDropLocked(
+        drop: SpeechQueue.Drop, reason: String
+    ) {
+        if (drop.dropped == 0) return
+        if (drop.activeDropped) {
+            speechWatchdog?.let {
+                avatarHandler.removeCallbacks(it)
+            }
+            speechWatchdog = null
+            try { tts?.stop() } catch (e: Exception) { /* ignore */ }
+            sanottsEngine?.stop()
+        }
+        log(
+            "memo: TTS speech dropped ($reason, " +
+                "dropped=${drop.dropped})"
+        )
+        updateSpeakingFace()
+    }
+
     /** User interrupt: drop active + queued speech at once. */
     private fun flushSpeechQueue(reason: String) {
         synchronized(ttsLock) { flushSpeechQueueLocked(reason) }
@@ -3888,12 +4485,10 @@ class GadgetRuntime(private val appContext: Context) {
      * cannot drift again.
      */
     private fun stopWifiSessionAfterForget() {
+        // stop() publishes Disconnected(STOPPED); the
+        // refresh covers the deduped-publish case.
         wifiSession.stop()
-        avatarWifiUp = false
-        avatarWifiConnecting = false
-        refreshAvatar()
-        wifiStateText = "未開始"
-        uiListener?.onWifiState(wifiStateText)
+        refreshWifiDisplay()
         refreshPttState()
     }
 
@@ -3924,11 +4519,11 @@ class GadgetRuntime(private val appContext: Context) {
         // A timer that outlives its connection is dropped, so a
         // mode notification never blocks the worker on a dead link.
         scheduleDelayed = { delayMs, action ->
-            advScheduler.schedule({
+            scheduleAdv(delayMs, TimeUnit.MILLISECONDS) {
                 executeWorker {
                     if (synchronized(conns) { conns.values.contains(conn) }) action()
                 }
-            }, delayMs, TimeUnit.MILLISECONDS)
+            }
         }
     )
 
@@ -3957,7 +4552,7 @@ class GadgetRuntime(private val appContext: Context) {
         conn: ConnState, ch: BluetoothGattCharacteristic, packet: ByteArray,
         respectControlWaiting: Boolean = false
     ): Boolean {
-        if (!bleServerOpen) return false
+        if (!bleGate.serverOpen) return false
         val server = gattServer ?: return false
         synchronized(notifyFireLock) {
             if (respectControlWaiting && controlWaiting) return false
@@ -4820,7 +5415,19 @@ class GadgetRuntime(private val appContext: Context) {
     private fun startBle() = synchronized(bleLifecycleLock) { startBleLocked() }
 
     private fun startBleLocked() {
-        if (gattServer != null) return
+        // Record 83 #12: refuse after stop(), atomically —
+        // this check and the open below run under the
+        // lifecycle lock, and stop() flips started under
+        // the same lock before destroying anything, so a
+        // queued retryBle/REOPEN can no longer re-open a
+        // GATT server on a stopped runtime (with the
+        // advScheduler already shut down) and leak it.
+        if (!bleGate.canOpenServer(gattServer != null)) {
+            if (!bleGate.started) {
+                log("startBle ignored: runtime stopped (queued retry/reopen lost the race with stop)")
+            }
+            return
+        }
         bluetoothManager = appContext.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
         adapter = bluetoothManager?.adapter
         val ad = adapter
@@ -4870,7 +5477,7 @@ class GadgetRuntime(private val appContext: Context) {
             log("ERROR: openGattServer returned null")
             return
         }
-        bleServerOpen = true
+        bleGate.markServerOpen()
         // Muse Link setup service (stays in the table after setup, so a
         // set-up gadget can be set up again on any connection).
         val rx = BluetoothGattCharacteristic(
@@ -4984,6 +5591,10 @@ class GadgetRuntime(private val appContext: Context) {
         synchronized(bleLifecycleLock) { addNextGattServiceLocked() }
 
     private fun addNextGattServiceLocked() {
+        // Record 83 #12: a chain step landing after
+        // teardown/stop closed the gate must not advance
+        // (or complete) a dead run's table.
+        if (!bleGate.serverOpen) return
         val server = gattServer ?: return
         if (gattServiceIndex >= gattServiceQueue.size) {
             gattTableReady = true
@@ -5034,7 +5645,7 @@ class GadgetRuntime(private val appContext: Context) {
                 status: Int
             ) {
                 synchronized(bleLifecycleLock) {
-                    if (gen != advGeneration) {
+                    if (gen != advGeneration || !bleGate.serverOpen) {
                         log("ADVSET started ($label) from stale run gen=$gen; ignored")
                         return
                     }
@@ -5173,7 +5784,8 @@ class GadgetRuntime(private val appContext: Context) {
     private fun flipAdvTurn(gen: Int) {
         var nextLink = false
         synchronized(bleLifecycleLock) {
-            if (gen != advGeneration || advModeSetUp != true) return
+            if (gen != advGeneration || advModeSetUp != true ||
+                !bleGate.serverOpen) return
             val adv = advertiser ?: return
             nextLink = !advTurnLink
             log("ADV: rotation flip (${if (advTurnLink) "link" else "musegadgets"} -> ${if (nextLink) "link" else "musegadgets"})")
@@ -5182,24 +5794,24 @@ class GadgetRuntime(private val appContext: Context) {
                 if (cb != null) adv.stopAdvertisingSet(cb)
             } catch (e: Exception) { /* ignore */ }
         }
-        advScheduler.schedule({
+        scheduleAdv(60, TimeUnit.MILLISECONDS) {
             synchronized(bleLifecycleLock) {
-                if (gen != advGeneration || advModeSetUp != true) return@schedule
+                if (gen != advGeneration || advModeSetUp != true ||
+                    !bleGate.serverOpen) return@scheduleAdv
                 advTurnLink = nextLink
                 startAdvTurn(nextLink)
             }
-            advScheduler.schedule(
-                { flipAdvTurn(gen) },
-                ADV_TURN_MS, java.util.concurrent.TimeUnit.MILLISECONDS
-            )
-        }, 60, java.util.concurrent.TimeUnit.MILLISECONDS)
+            scheduleAdv(ADV_TURN_MS, TimeUnit.MILLISECONDS) {
+                flipAdvTurn(gen)
+            }
+        }
     }
 
     private fun startAdvertising() =
         synchronized(bleLifecycleLock) { startAdvertisingLocked() }
 
     private fun startAdvertisingLocked() {
-        if (!bleServerOpen) {
+        if (!bleGate.serverOpen) {
             log("startAdvertising skipped: BLE server not open (adapter off?)")
             return
         }
@@ -5238,10 +5850,9 @@ class GadgetRuntime(private val appContext: Context) {
             advTurnLink = true
             startAdvTurn(true)
             val gen = advGeneration
-            advScheduler.schedule(
-                { flipAdvTurn(gen) },
-                ADV_TURN_MS, java.util.concurrent.TimeUnit.MILLISECONDS
-            )
+            scheduleAdv(ADV_TURN_MS, TimeUnit.MILLISECONDS) {
+                flipAdvTurn(gen)
+            }
             log("startAdvertising requested (setUp=true, rotating link 0x03 / musegadgets every ${ADV_TURN_MS}ms, via AdvertisingSet)")
         }
     }
@@ -5268,7 +5879,25 @@ class GadgetRuntime(private val appContext: Context) {
      * never changes for the life of the run.
      */
     private fun onBecameSetUpDuringRun(source: String) {
-        synchronized(bleLifecycleLock) { advModeSetUp = true }
+        // Record 83 #12: only a live run can be frozen.
+        // After teardown/stop advModeSetUp is null and must
+        // stay null until the next run's startAdvertising
+        // re-reads isSetUp() — a late flip must not
+        // resurrect it on a dead run.
+        val applied = synchronized(bleLifecycleLock) {
+            if (!bleGate.serverOpen) false else {
+                advModeSetUp = true
+                true
+            }
+        }
+        if (!applied) {
+            log("ADV: setUp flip ($source) ignored: BLE server not open")
+            return
+        }
+        logBecameSetUpDuringRun(source)
+    }
+
+    private fun logBecameSetUpDuringRun(source: String) {
         log(
             "ADV: setUp flipped false->true ($source); advertising frozen for this run " +
                 "- no set added, no data updated, nothing restarted " +
@@ -5285,12 +5914,28 @@ class GadgetRuntime(private val appContext: Context) {
      * reconnect is pending in those flows.
      */
     private fun refreshAdvertising() {
-        if (!bleServerOpen) {
+        // Record 83 #12: the open check, the freeze
+        // decision and the advModeSetUp flip are one atomic
+        // step under the lifecycle lock — a teardown/stop
+        // landing between a lock-free check and the flip
+        // used to resurrect advModeSetUp on a dead run.
+        // The log / advertising restart stay outside the
+        // lock; startAdvertising re-checks the gate under
+        // it, so a teardown in between still wins.
+        var freeze = false
+        val open = synchronized(bleLifecycleLock) {
+            if (!bleGate.serverOpen) false else {
+                freeze = advModeSetUp == false && isSetUp()
+                if (freeze) advModeSetUp = true
+                true
+            }
+        }
+        if (!open) {
             log("ADV: refreshAdvertising skipped: BLE server not open")
             return
         }
-        if (advModeSetUp == false && isSetUp()) {
-            onBecameSetUpDuringRun("refreshAdvertising guard")
+        if (freeze) {
+            logBecameSetUpDuringRun("refreshAdvertising guard")
             return
         }
         log("ADV: full advertising restart via refreshAdvertising (teardown or cold re-sync)")
@@ -5307,7 +5952,7 @@ class GadgetRuntime(private val appContext: Context) {
             synchronized(bleLifecycleLock) {
                 val expected =
                     gattServiceQueue.getOrNull(gattServiceIndex)?.second
-                if (!bleServerOpen || service == null || service !== expected) {
+                if (!bleGate.serverOpen || service == null || service !== expected) {
                     log("onServiceAdded stale/ignored status=$status uuid=${service?.uuid}")
                     return
                 }
@@ -5328,18 +5973,55 @@ class GadgetRuntime(private val appContext: Context) {
         override fun onConnectionStateChange(device: BluetoothDevice?, status: Int, newState: Int) {
             log("connection state: device=${device?.address} status=$status newState=$newState")
             if (device == null) return
-            if (!bleServerOpen) {
+            if (!bleGate.serverOpen) {
                 log("connection state ignored: BLE server not open (stale callback)")
                 return
             }
             if (newState == BluetoothProfile.STATE_CONNECTED) {
-                val conn = connFor(device)
-                activeConn = conn
+                // Record 83 #12: registration + activeConn
+                // assignment are atomic under the lifecycle
+                // lock (connFor's gate), against the
+                // teardown/stop destroy that clears conns
+                // under the same lock. The lock-free
+                // serverOpen check above is only a fast path;
+                // a teardown landing after it makes connFor
+                // refuse instead of registering a zombie.
+                val (conn, generation) = synchronized(bleLifecycleLock) {
+                    val c = connFor(device)
+                    if (c != null) activeConn = c
+                    c to bleGate.generation
+                }
+                if (conn == null) {
+                    log("connection state ignored: BLE gate closed during CONNECTED (stale callback)")
+                    return
+                }
                 // Create the mg session object now, as before, so its
                 // state is ready before the first write lands.
                 conn.mg
                 batteryChar?.value = byteArrayOf(currentBatteryLevel().toByte())
+                // Wake-lock/status side effects stay outside
+                // the lock (record 52), re-validated against
+                // the registration: if teardown/disconnect
+                // already dropped this connection, its
+                // release/notify already ran (or is running)
+                // and acquiring here would leak the partial
+                // wake lock with isConnected() false. If the
+                // drop lands after the acquire, the second
+                // check releases idle-checked (a Wi-Fi memo
+                // turn holding the lock is never cut off);
+                // if it lands after that, teardown's own
+                // releaseWakeLockIfIdle runs after the
+                // acquire and releases it.
+                if (!isConnLive(conn, generation)) {
+                    log("connected callback superseded by teardown/disconnect; wake lock not acquired")
+                    return
+                }
                 acquireWakeLock()
+                if (!isConnLive(conn, generation)) {
+                    releaseWakeLockIfIdle()
+                    log("connected callback superseded by teardown/disconnect; wake lock released")
+                    return
+                }
                 onConnectionChanged?.invoke(true)
                 updateStatus("connected: ${device.address}")
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
@@ -5347,7 +6029,21 @@ class GadgetRuntime(private val appContext: Context) {
                 // 0.3.8 a disconnect wiped the single global state, so
                 // the setup connection's late disconnect killed the
                 // operational connection that had already replaced it.
-                val conn = synchronized(conns) { conns.remove(device.address) }
+                // Removal + active/pairing ref clearing are atomic
+                // under the lifecycle lock (record 83 #12), against
+                // a racing CONNECTED registration / teardown
+                // destroy: a late disconnect can no longer null
+                // the activeConn a newer connection just set.
+                val conn = synchronized(bleLifecycleLock) {
+                    val removed = synchronized(conns) {
+                        conns.remove(device.address)
+                    }
+                    if (removed != null) {
+                        if (activeConn === removed) activeConn = null
+                        if (pairingConn === removed) pairingConn = null
+                    }
+                    removed
+                }
                 // Outstanding total just dropped with the conn:
                 // wake drain/ack waiters (0.16.3).
                 notifySignal.signal()
@@ -5355,8 +6051,6 @@ class GadgetRuntime(private val appContext: Context) {
                     log("disconnect for untracked device ${device.address}; live state untouched")
                     return
                 }
-                if (activeConn === conn) activeConn = null
-                if (pairingConn === conn) pairingConn = null
                 // A disconnect mid-turn aborts capture at once (no
                 // flush: the peer is gone). W4: the abort itself is
                 // synchronous on this binder thread — queueing it
@@ -5408,7 +6102,10 @@ class GadgetRuntime(private val appContext: Context) {
 
         override fun onMtuChanged(device: BluetoothDevice?, mtu: Int) {
             log("MTU changed: $mtu (device=${device?.address})")
-            if (device != null && bleServerOpen) connFor(device).mtu = mtu
+            // connFor refuses (null) once the gate closed:
+            // a stale MTU callback must not resurrect a
+            // connection after teardown (record 83 #12).
+            if (device != null) connFor(device)?.mtu = mtu
         }
 
         override fun onNotificationSent(device: BluetoothDevice?, status: Int) {
@@ -5454,7 +6151,7 @@ class GadgetRuntime(private val appContext: Context) {
         ) {
             val v = value ?: ByteArray(0)
             log("DESCRIPTOR WRITE uuid=${descriptor?.uuid} value=${toHex(v)}")
-            if (!bleServerOpen) return
+            if (!bleGate.serverOpen) return
             if (descriptor?.uuid == CCCD_UUID) {
                 val on = v.size >= 2 && v[0].toInt() != 0
                 descriptor.value = v
@@ -5491,23 +6188,47 @@ class GadgetRuntime(private val appContext: Context) {
             preparedWrite: Boolean, responseNeeded: Boolean, offset: Int, value: ByteArray?
         ) {
             val v = value ?: ByteArray(0)
-            if (!bleServerOpen) return
+            // Record 83 #12: stamp the queued worker task
+            // with the generation captured atomically here
+            // on the binder thread. The worker re-validates
+            // it inside connFor's gate, so a task that runs
+            // after adapter-off teardown cleared conns — or
+            // after teardown + re-open, where serverOpen is
+            // true again — drops instead of re-inserting a
+            // zombie ConnState that would pin isConnected()
+            // and leak the wake lock.
+            val generation = bleGate.captureGeneration() ?: return
             if (responseNeeded) {
                 gattServer?.let { srv -> try { srv.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, null) } catch (e: Exception) { /* teardown race */ } }
             }
             when (characteristic?.uuid) {
                 RX_UUID -> executeWorker {
-                    if (device != null) handleRxWrite(connFor(device), v)
+                    val conn = device?.let { connFor(it, generation) }
+                    if (conn != null) {
+                        handleRxWrite(conn, v)
+                    } else if (device != null) {
+                        log("RX write dropped: BLE run ended before worker ran (stale generation)")
+                    }
                 }
                 MG_CONTROL_UUID -> executeWorker {
                     // Full payload, always: the tunnel diagnosis lives or
                     // dies by seeing exactly what the app writes here.
                     log("MG Control write (${v.size} bytes) hex=${toHex(v)} ascii=${toAscii(v)}")
-                    if (device != null) handleMgControlWrite(connFor(device), v)
+                    val conn = device?.let { connFor(it, generation) }
+                    if (conn != null) {
+                        handleMgControlWrite(conn, v)
+                    } else if (device != null) {
+                        log("MG Control write dropped: BLE run ended before worker ran (stale generation)")
+                    }
                 }
                 MG_DATA_UUID -> executeWorker {
                     log("MG Data write (${v.size} bytes) hex=${toHex(v)} ascii=${toAscii(v)}")
-                    if (device != null) connFor(device).mg.handleDataWrite(v)
+                    val conn = device?.let { connFor(it, generation) }
+                    if (conn != null) {
+                        conn.mg.handleDataWrite(v)
+                    } else if (device != null) {
+                        log("MG Data write dropped: BLE run ended before worker ran (stale generation)")
+                    }
                 }
                 NUS_RX_UUID -> log("NUS RX (${v.size} bytes): ${String(v, Charsets.UTF_8).trim()}")
                 else -> log("WRITE to unexpected uuid=${characteristic?.uuid} (${v.size} bytes)")
@@ -5658,7 +6379,19 @@ class GadgetRuntime(private val appContext: Context) {
     private fun dispatchMessage(conn: ConnState, data: ByteArray, transport: LinkTransport) {
         // This connection carries the Link pairing conversation now.
         conn.hadLinkTraffic = true
-        pairingConn = conn
+        // Record 83 #12: only a still-registered connection
+        // of the live run becomes pairingConn — a write task
+        // that obtained its conn before teardown must not
+        // leave a zombie ref behind after the destroy
+        // cleared it. (Processing the already-received
+        // message itself continues, as before.)
+        synchronized(bleLifecycleLock) {
+            if (bleGate.serverOpen &&
+                synchronized(conns) { conns[conn.address] === conn }
+            ) {
+                pairingConn = conn
+            }
+        }
         // Latch the conversation's transport for this connection: the
         // first Link message decides, and replies never switch bearers
         // mid-connection (a message on the other bearer is still served —

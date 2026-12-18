@@ -67,6 +67,12 @@ object NfcTag {
     fun shortTechs(techs: List<String>): List<String> =
         techs.map { shortTech(it) }
 
+    /** Control chars -> '?', capped at 32 chars. */
+    fun sanitizeLogToken(s: String): String =
+        s.take(32).map { c ->
+            if (c < ' ' || c == '\u007F') '?' else c
+        }.joinToString("")
+
     /**
      * Log line: no UID, no NDEF payload. sameAsPrev lets the
      * log prove UID stability without printing it.
@@ -85,7 +91,13 @@ object NfcTag {
             if (info.records.isNotEmpty()) {
                 sb.append(" recordTypes=")
                     .append(info.records.joinToString(",") {
-                        "${it.tnf}/${it.type}/${it.payloadLen}B"
+                        // Tag-controlled text (record 83
+                        // low): strip control characters
+                        // and cap the length so a crafted
+                        // type cannot forge log lines or
+                        // flood the ring.
+                        "${it.tnf}/${sanitizeLogToken(it.type)}/" +
+                            "${it.payloadLen}B"
                     })
             }
         }
@@ -149,35 +161,83 @@ object NfcTag {
     class Debounce(private val windowMs: Long = UNREGISTERED_DEBOUNCE_MS) {
         private var lastUid: ByteArray? = null
         private var lastAtMs: Long = Long.MIN_VALUE
-        var count: Int = 0
-            private set
-        /** null on the first accepted read. */
-        var sameAsPrev: Boolean? = null
-            private set
+        private var count: Int = 0
 
         /**
-         * True if this read should fire. [window] overrides
-         * the default: registered tags use the longer
-         * anti-repeat window, unregistered tags the short
-         * one so registration can be retried quickly.
+         * One accepted read, returned atomically with the
+         * accept decision (record 83 #19): count and
+         * sameAsPrev used to be separate fields read
+         * after accept() returned, so a second binder
+         * thread's accept could interleave and the first
+         * read would log/dialog with the second's count.
+         */
+        data class Accepted(
+            val count: Int,
+            /** null on the first accepted read. */
+            val sameAsPrev: Boolean?
+        )
+
+        /**
+         * The accepted read, or null when suppressed.
+         * [window] overrides the default: registered tags
+         * use the longer anti-repeat window, unregistered
+         * tags the short one so registration can be
+         * retried quickly. Callers must run their ignore
+         * gates (dialog/alarm/recording) BEFORE calling
+         * this, so an ignored tap does not consume the
+         * window (#19).
          */
         @Synchronized
         fun accept(
             uid: ByteArray, nowMs: Long,
             window: Long = windowMs
-        ): Boolean {
+        ): Accepted? {
             val prev = lastUid
             if (prev != null && prev.contentEquals(uid) &&
                 nowMs - lastAtMs in 0 until window
             ) {
-                return false
+                return null
             }
-            sameAsPrev = prev?.contentEquals(uid)
+            val sameAsPrev = prev?.contentEquals(uid)
             lastUid = uid.copyOf()
             lastAtMs = nowMs
             count++
-            return true
+            return Accepted(count, sameAsPrev)
         }
+    }
+
+    /** Why a tap is ignored, or [PROCEED]. */
+    enum class TapGate {
+        PROCEED,
+        /** A dialog is up; never overwrite its input. */
+        DIALOG_SHOWING,
+        /** Alarm ringing; stop/snooze owns the screen. */
+        ALARM_RINGING,
+        /** Recording / camera: taps are discarded. */
+        RECORDING_OR_CAMERA,
+        NOT_RESUMED
+    }
+
+    /**
+     * Ignore-gate decision for one tap (record 83
+     * #19), evaluated before the debounce is consumed:
+     * a tap ignored for recording/camera used to burn
+     * the registered tag's 10 s window, a re-read while
+     * the registration dialog was open replaced it and
+     * ate the typed name, and a tap during alarm
+     * ringing put a dialog/TTS over stop/snooze.
+     */
+    fun tapGate(
+        resumed: Boolean,
+        dialogShowing: Boolean,
+        alarmRinging: Boolean,
+        recordingOrCamera: Boolean
+    ): TapGate = when {
+        !resumed -> TapGate.NOT_RESUMED
+        alarmRinging -> TapGate.ALARM_RINGING
+        dialogShowing -> TapGate.DIALOG_SHOWING
+        recordingOrCamera -> TapGate.RECORDING_OR_CAMERA
+        else -> TapGate.PROCEED
     }
 
     // -------------------------------------------------- registry (0.18.8)

@@ -26,16 +26,16 @@ object AlarmScheduler {
     const val EXTRA_ID = "alarm_id"
 
     private fun pendingIntent(
-        context: Context, id: String
-    ): PendingIntent {
+        context: Context, id: String, flags: Int =
+            PendingIntent.FLAG_UPDATE_CURRENT or
+                PendingIntent.FLAG_IMMUTABLE
+    ): PendingIntent? {
         val intent = Intent(context, AlarmReceiver::class.java)
             .setAction(ACTION_FIRE)
             .setData(Uri.parse("atomgadget-alarm://$id"))
             .putExtra(EXTRA_ID, id)
         return PendingIntent.getBroadcast(
-            context, id.hashCode(), intent,
-            PendingIntent.FLAG_UPDATE_CURRENT or
-                PendingIntent.FLAG_IMMUTABLE
+            context, id.hashCode(), intent, flags
         )
     }
 
@@ -44,16 +44,20 @@ object AlarmScheduler {
         val mgr = context.getSystemService(
             Context.ALARM_SERVICE
         ) as AlarmManager
-        // Tapping the status-bar alarm icon opens the app.
+        // Tapping the status-bar alarm icon opens the
+        // app. Own request code (record 83 low): 0
+        // collided with GadgetService's notification
+        // intent (same MainActivity intent).
         val show = PendingIntent.getActivity(
-            context, 0,
+            context, REQUEST_CODE_SHOW,
             Intent(context, MainActivity::class.java),
             PendingIntent.FLAG_UPDATE_CURRENT or
                 PendingIntent.FLAG_IMMUTABLE
         )
         mgr.setAlarmClock(
             AlarmManager.AlarmClockInfo(entry.atMs, show),
-            pendingIntent(context, entry.id)
+            // FLAG_UPDATE_CURRENT always creates one.
+            pendingIntent(context, entry.id)!!
         )
     }
 
@@ -61,8 +65,23 @@ object AlarmScheduler {
         val mgr = context.getSystemService(
             Context.ALARM_SERVICE
         ) as AlarmManager
-        mgr.cancel(pendingIntent(context, id))
+        // FLAG_NO_CREATE (record 83 low): only cancel a
+        // PendingIntent that actually exists, and cancel
+        // the PendingIntent itself too — creating one
+        // just to cancel the alarm left it registered
+        // with the system.
+        val pi = pendingIntent(
+            context, id,
+            PendingIntent.FLAG_NO_CREATE or
+                PendingIntent.FLAG_IMMUTABLE
+        ) ?: return
+        mgr.cancel(pi)
+        pi.cancel()
     }
+
+    // Distinct from GadgetService's notification intent
+    // (2) and the a11y prompt (1).
+    private const val REQUEST_CODE_SHOW = 3
 
     /** Re-arm every stored alarm (boot / service start). */
     fun scheduleAll(context: Context, entries: List<Alarm.Entry>) {

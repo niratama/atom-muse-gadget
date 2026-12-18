@@ -81,6 +81,32 @@ object Alarm {
         return sorted(entries + entry)
     }
 
+    /**
+     * Add or replace ignoring [MAX_ENTRIES] (record 83
+     * #14-2): snooze re-registers an alarm that already
+     * fired and left the registry, so a registry refilled
+     * to the cap meanwhile must not silently drop it —
+     * the old upsert returned the list unchanged while
+     * the caller still scheduled the trigger, and the
+     * snoozed alarm woke the screen 5 minutes later only
+     * to be ignored as an unknown id. The cap stays an
+     * alarm.set admission limit; the registry can exceed
+     * it only by alarms that were already admitted and
+     * fired (bounded by simultaneous fires), and [parse]
+     * keeps them.
+     */
+    fun upsertForce(
+        entries: List<Entry>, entry: Entry
+    ): List<Entry> {
+        val idx = entries.indexOfFirst { it.id == entry.id }
+        if (idx >= 0) {
+            return sorted(
+                entries.toMutableList().also { it[idx] = entry }
+            )
+        }
+        return sorted(entries + entry)
+    }
+
     fun remove(entries: List<Entry>, id: String): List<Entry> =
         entries.filterNot { it.id == id }
 
@@ -115,7 +141,13 @@ object Alarm {
             if (!validId(id) || atMs <= 0) continue
             if (out.any { it.id == id }) continue
             out.add(Entry(id, atMs, label))
-            if (out.size >= MAX_ENTRIES) break
+            // No MAX_ENTRIES truncation here (#14-2): a
+            // snooze saved via upsertForce may legitimately
+            // put the registry over the admission cap, and
+            // truncating on load would drop the
+            // furthest-out alarm. The pref is our own
+            // store; alarm.set still enforces the cap.
+            if (out.size >= MAX_ENTRIES * 4) break
         }
         return sorted(out)
     }
@@ -280,6 +312,107 @@ object Alarm {
     /** Same alarm, 5 minutes from now (plan snooze). */
     fun snoozed(entry: Entry, nowMs: Long): Entry =
         entry.copy(atMs = nowMs + SNOOZE_MS)
+
+    /**
+     * Ringing queue (record 83 #14-2): alarms that fire
+     * while another is ringing wait their turn instead
+     * of replacing it. The old start path stopped the
+     * first alarm as "replaced by new alarm" after its
+     * entry had already left the registry, so two
+     * alarms set for the same minute silently lost the
+     * first. Pure state machine; GadgetRuntime owns the
+     * sound/vibration/UI and calls [finish] when the
+     * current ring stops, snoozes or times out, then
+     * starts the returned next entry. Not thread-safe:
+     * the runtime serializes every call under alarmLock.
+     */
+    class RingQueue {
+        /** The alarm ringing now, or null. */
+        var current: Entry? = null
+            private set
+
+        private val waiting = ArrayDeque<Entry>()
+
+        /** Alarms waiting behind [current]. */
+        val waitingCount: Int get() = waiting.size
+
+        fun waitingIds(): List<String> = waiting.map { it.id }
+
+        /**
+         * A fired alarm arrives. Returns true when it
+         * becomes [current] and should start ringing
+         * now; false when it queued behind the current
+         * ring (or was already current/waiting — a
+         * duplicate fire for the same id never queues
+         * twice).
+         */
+        fun offer(entry: Entry): Boolean {
+            if (current?.id == entry.id) return false
+            if (waiting.any { it.id == entry.id }) return false
+            if (current == null) {
+                current = entry
+                return true
+            }
+            waiting.addLast(entry)
+            return false
+        }
+
+        /**
+         * The current ring ended (stop / snooze /
+         * timeout). Promotes the longest-waiting alarm
+         * to [current] and returns it so the caller can
+         * start it; null when nothing waits.
+         */
+        fun finish(): Entry? {
+            current = if (waiting.isEmpty()) {
+                null
+            } else {
+                waiting.removeFirst()
+            }
+            return current
+        }
+
+        sealed class CancelResult {
+            /** Was ringing; caller stops it, then [finish]. */
+            data class Current(val entry: Entry) : CancelResult()
+            /** Only waited; nothing audible to stop. */
+            object Waiting : CancelResult()
+            object Unknown : CancelResult()
+        }
+
+        /**
+         * Cancel by id wherever it sits. Cancelling
+         * [current] clears it here; the caller stops the
+         * audible ring and calls [finish] to promote the
+         * next waiting alarm.
+         */
+        fun cancel(id: String): CancelResult {
+            if (current?.id == id) {
+                val was = current!!
+                current = null
+                return CancelResult.Current(was)
+            }
+            val idx = waiting.indexOfFirst { it.id == id }
+            if (idx >= 0) {
+                waiting.removeAt(idx)
+                return CancelResult.Waiting
+            }
+            return CancelResult.Unknown
+        }
+
+        fun isCurrent(id: String): Boolean = current?.id == id
+
+        fun isWaiting(id: String): Boolean =
+            waiting.any { it.id == id }
+
+        /** Drop current + waiting (service stop). */
+        fun clear(): Int {
+            val n = waiting.size + if (current != null) 1 else 0
+            current = null
+            waiting.clear()
+            return n
+        }
+    }
 
     /** What TTS says when the alarm rings. */
     fun spokenText(entry: Entry): String =

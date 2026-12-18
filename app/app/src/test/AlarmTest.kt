@@ -159,6 +159,57 @@ fun main() {
         !Alarm.logLine("set", a).contains("起床") &&
             Alarm.logLine("set", a).contains("labelLen=2"))
 
+    // Ring queue (record 83 #14-2): same-minute alarms
+    // wait instead of replacing (and losing) the first.
+    val rq = Alarm.RingQueue()
+    val r1 = Alarm.Entry("r1", now, "一")
+    val r2 = Alarm.Entry("r2", now, "二")
+    val r3 = Alarm.Entry("r3", now, "三")
+    check("ringq first rings now", rq.offer(r1) &&
+        rq.current == r1 && rq.waitingCount == 0)
+    check("ringq second waits", !rq.offer(r2) &&
+        rq.current == r1 && rq.waitingCount == 1)
+    check("ringq third waits fifo", !rq.offer(r3) &&
+        rq.waitingIds() == listOf("r2", "r3"))
+    check("ringq duplicate current refused", !rq.offer(r1) &&
+        rq.waitingCount == 2)
+    check("ringq duplicate waiting refused", !rq.offer(r2) &&
+        rq.waitingCount == 2)
+    check("ringq finish promotes second",
+        rq.finish() == r2 && rq.current == r2 &&
+            rq.waitingCount == 1)
+    check("ringq cancel waiting",
+        rq.cancel("r3") ==
+            Alarm.RingQueue.CancelResult.Waiting &&
+            rq.current == r2 && rq.waitingCount == 0)
+    check("ringq cancel unknown",
+        rq.cancel("nope") ==
+            Alarm.RingQueue.CancelResult.Unknown)
+    check("ringq cancel current",
+        rq.cancel("r2") ==
+            Alarm.RingQueue.CancelResult.Current(r2) &&
+            rq.current == null)
+    check("ringq finish empty", rq.finish() == null)
+    rq.offer(r1); rq.offer(r2)
+    check("ringq clear counts all", rq.clear() == 2 &&
+        rq.current == null && rq.waitingCount == 0)
+
+    // Snooze at the cap (#14-2): upsertForce saves past
+    // MAX_ENTRIES and parse keeps the overflow, while
+    // plain upsert still refuses a new id when full.
+    val snoozedFull = Alarm.upsertForce(
+        full, Alarm.Entry("snoozed", now + 300_000)
+    )
+    check("upsertForce past cap",
+        snoozedFull.size == Alarm.MAX_ENTRIES + 1 &&
+            snoozedFull.any { it.id == "snoozed" })
+    check("parse keeps over-cap registry",
+        Alarm.parse(Alarm.serialize(snoozedFull)).size ==
+            Alarm.MAX_ENTRIES + 1)
+    check("upsertForce replaces in place",
+        Alarm.upsertForce(full, full[0].copy(label = "変更"))
+            .size == Alarm.MAX_ENTRIES)
+
     println("alarm checks=$checks failures=$failures")
     if (failures > 0) kotlin.system.exitProcess(1)
 }

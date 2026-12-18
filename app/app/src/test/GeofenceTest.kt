@@ -98,6 +98,29 @@ fun main() {
     check("rearm", rearmed.enabled && !rearmed.inside &&
         rearmed.candidateCount == 0)
 
+    // Dropped queued fire re-arms only the fired once
+    // entry (record 83 #17); edited/repeat/unknown ids
+    // are left alone.
+    val firedOnce = c2.entry
+    val repeatFired = entry.copy(
+        id = "rep", once = false, inside = true)
+    val edited = firedOnce.copy(id = "ed", enabled = true)
+    val (rearmedAll, rearmedCount) = Geofence.rearmDropped(
+        listOf(firedOnce, repeatFired, edited),
+        listOf(firedOnce.id, "rep", "ed", "ghost")
+    )
+    check("rearmDropped count", rearmedCount == 1)
+    check("rearmDropped once re-armed",
+        rearmedAll[0].enabled && !rearmedAll[0].inside &&
+            rearmedAll[0].candidateCount == 0)
+    check("rearmDropped repeat untouched",
+        rearmedAll[1] == repeatFired)
+    check("rearmDropped edited untouched",
+        rearmedAll[2] == edited)
+    check("rearmDropped empty ids no-op",
+        Geofence.rearmDropped(listOf(firedOnce), emptyList()) ==
+            (listOf(firedOnce) to 0))
+
     // Accuracy credit: 380 m away with 100 m accuracy is a
     // candidate for a 300 m area; with 10 m it is not.
     check("accuracy credited",
@@ -142,6 +165,80 @@ fun main() {
         exited.decision == Geofence.Decision.EXIT &&
             !exited.entry.inside)
 
+    // Record 83 #8: exit accuracy is uncapped. A coarse
+    // network fix (450 m, +/-500 m) while truly inside a
+    // 200 m area must not exit (the capped formula gave
+    // 450-100=350 > 200+100, one-shot EXIT + re-fire).
+    val inside200 = entry.copy(
+        radiusM = 200, once = false, inside = true
+    )
+    check("coarse fix no false exit",
+        Geofence.evaluate(inside200, 450.0, 500.0).let {
+            it.decision == Geofence.Decision.NONE && it.entry.inside
+        })
+    // But a coarse fix whose whole error circle is beyond
+    // radius+margin still exits, so coarse-only fixes
+    // after leaving cannot stick inside.
+    check("coarse fix certain exit",
+        Geofence.evaluate(inside200, 1000.0, 500.0).let {
+            it.decision == Geofence.Decision.EXIT &&
+                !it.entry.inside
+        })
+    // Exit boundary on plain distance: radius+100 holds,
+    // beyond exits.
+    check("exit boundary holds",
+        Geofence.evaluate(r2.entry, 400.0, 0.0).decision ==
+            Geofence.Decision.NONE)
+    check("exit boundary exits",
+        Geofence.evaluate(r2.entry, 401.0, 0.0).decision ==
+            Geofence.Decision.EXIT)
+    // Invalid accuracy never exits.
+    check("nan accuracy no exit",
+        Geofence.evaluate(r2.entry, 5000.0, Double.NaN).let {
+            it.decision == Geofence.Decision.NONE && it.entry.inside
+        })
+
+    // Coarse fixes are ignored for entry judgement: no
+    // candidate even at distance 0, and no candidate-run
+    // reset (record 83 #8).
+    check("coarse fix no candidate",
+        Geofence.evaluate(entry, 0.0, 500.0).let {
+            it.decision == Geofence.Decision.NONE &&
+                it.entry.candidateCount == 0
+        })
+    check("coarse fix keeps candidate run",
+        Geofence.evaluate(c1.entry, 450.0, 500.0).let {
+            it.decision == Geofence.Decision.NONE &&
+                it.entry.candidateCount == 1
+        })
+    check("coarse threshold",
+        !Geofence.isCoarseFix(null) &&
+            !Geofence.isCoarseFix(300.0) &&
+            Geofence.isCoarseFix(301.0) &&
+            Geofence.isCoarseFix(Double.NaN) &&
+            Geofence.isCoarseFix(-1.0))
+    check("accuracy 300 still candidate",
+        Geofence.evaluate(entry, 350.0, 300.0).decision ==
+            Geofence.Decision.CANDIDATE)
+    // Candidate reset needs certainty too: 450 m +/-250 m
+    // could still be inside a 300 m area (run kept), while
+    // 600 m +/-250 m is certainly outside (run broken).
+    check("ambiguous fix keeps candidate run",
+        Geofence.evaluate(c1.entry, 450.0, 250.0).let {
+            it.decision == Geofence.Decision.NONE &&
+                it.entry.candidateCount == 1
+        })
+    check("certain outside breaks candidate run",
+        Geofence.evaluate(c1.entry, 600.0, 250.0).let {
+            it.decision == Geofence.Decision.NONE &&
+                it.entry.candidateCount == 0
+        })
+    // Stale-cache threshold for the monitor filter.
+    check("stale threshold",
+        !Geofence.isStaleFix(0L) &&
+            !Geofence.isStaleFix(Geofence.MAX_FIX_AGE_MS) &&
+            Geofence.isStaleFix(Geofence.MAX_FIX_AGE_MS + 1))
+
     // Cadence by nearest distance.
     check("cadence far",
         Geofence.cadence(2000.0) == (60_000L to 100f))
@@ -149,6 +246,23 @@ fun main() {
         Geofence.cadence(null) == (60_000L to 100f))
     check("cadence near",
         Geofence.cadence(800.0) == (15_000L to 25f))
+    // Hysteresis (record 83 low): near holds to 1.2 km,
+    // far enters only at 1 km; boundary alternation
+    // cannot flip the band each fix.
+    check("cadence hysteresis holds near",
+        Geofence.cadence(1100.0, wasNear = true) ==
+            (15_000L to 25f))
+    check("cadence hysteresis far stays far",
+        Geofence.cadence(1100.0, wasNear = false) ==
+            (60_000L to 100f))
+    check("cadence hysteresis exits past 1.2km",
+        Geofence.cadence(1201.0, wasNear = true) ==
+            (60_000L to 100f))
+    check("cadence hysteresis enters at 1km",
+        Geofence.cadence(1000.0, wasNear = false) ==
+            (15_000L to 25f))
+    check("cadence hysteresis unknown is far",
+        !Geofence.cadenceNear(null, wasNear = true))
 
     // Canned text: name/time/message, no coordinates.
     val text = Geofence.cannedText(entry, "11:30")

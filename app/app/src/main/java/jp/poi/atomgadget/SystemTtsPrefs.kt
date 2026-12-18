@@ -33,7 +33,10 @@ object SystemTtsPrefs {
     fun nextRate(current: Float): Float = next(current, RATE_STEPS)
 
     private fun snap(value: Float, steps: List<Float>): Float {
-        if (value.isNaN() || value <= 0f) return 1.0f
+        // !isFinite covers NaN and both infinities
+        // (record 83 low): +Infinity used to snap to the
+        // minimum step via NaN distances in minByOrNull.
+        if (!value.isFinite() || value <= 0f) return 1.0f
         return steps.minByOrNull { abs(it - value) } ?: 1.0f
     }
 
@@ -59,6 +62,35 @@ object SystemTtsPrefs {
     fun resolveVoice(stored: String?, jaVoiceNames: List<String>): String? =
         if (stored.isNullOrEmpty()) null
         else jaVoiceNames.firstOrNull { it == stored }
+
+    /** How to apply the stored voice choice to an engine. */
+    enum class VoiceAction {
+        /** setVoice(the stored voice). */
+        NAMED,
+        /**
+         * Re-apply the engine default voice (or the
+         * Japanese language when the engine reports no
+         * default voice).
+         */
+        DEFAULT
+    }
+
+    /**
+     * Record 83 #13-1: choosing 「既定」 (stored null)
+     * after a named voice must actively restore the
+     * default; merely skipping setVoice left the
+     * previous voice installed until service restart.
+     * A stored voice the engine no longer offers takes
+     * the same default path instead of sticking.
+     */
+    fun voiceAction(
+        stored: String?, jaVoiceNames: List<String>
+    ): VoiceAction =
+        if (resolveVoice(stored, jaVoiceNames) != null) {
+            VoiceAction.NAMED
+        } else {
+            VoiceAction.DEFAULT
+        }
 
     fun nextVoice(current: String?, jaVoiceNames: List<String>): String? {
         val options = voiceOptions(jaVoiceNames)

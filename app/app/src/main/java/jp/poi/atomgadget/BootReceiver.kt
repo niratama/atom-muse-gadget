@@ -25,12 +25,35 @@ class BootReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent?) {
         if (intent?.action != Intent.ACTION_BOOT_COMPLETED) return
+        val prefs = context.getSharedPreferences("pairing", Context.MODE_PRIVATE)
+        val setUp = W4Policy.shouldAutoStartOnBoot(
+            paired = prefs.getBoolean("paired", false),
+            accessTokenPresent = !prefs.getString("access_token", null).isNullOrEmpty()
+        )
+        if (setUp) {
+            try {
+                context.startForegroundService(Intent(context, GadgetService::class.java))
+                Log.i(TAG, "boot: set up; gadget service auto-started")
+                // The service re-arms stored alarms from
+                // onStartCommand; scheduleAll() here too
+                // registered every alarm twice (record 83
+                // #14-1).
+                return
+            } catch (e: Exception) {
+                Log.e(TAG, "boot: service auto-start failed: ${e.message}")
+                // Fall through: still re-arm alarms below
+                // so they ring (and revive the service)
+                // even though auto-start failed.
+            }
+        } else {
+            Log.i(TAG, "boot: not set up; gadget service not auto-started")
+        }
         // Alarms (0.18.13): AlarmManager registrations do
         // not survive reboot, so re-arm stored alarms even
         // when the gadget service does not auto-start
-        // (never set up / forgotten). Long-stale ones are
-        // pruned; just-missed ones fire at once via
-        // AlarmReceiver.
+        // (never set up / forgotten / start failed).
+        // Long-stale ones are pruned; just-missed ones
+        // fire at once via AlarmReceiver.
         try {
             val ui = context.getSharedPreferences(
                 "ui", Context.MODE_PRIVATE
@@ -50,21 +73,6 @@ class BootReceiver : BroadcastReceiver() {
             }
         } catch (e: Exception) {
             Log.e(TAG, "boot: alarm re-arm failed: ${e.message}")
-        }
-        val prefs = context.getSharedPreferences("pairing", Context.MODE_PRIVATE)
-        val setUp = W4Policy.shouldAutoStartOnBoot(
-            paired = prefs.getBoolean("paired", false),
-            accessTokenPresent = !prefs.getString("access_token", null).isNullOrEmpty()
-        )
-        if (!setUp) {
-            Log.i(TAG, "boot: not set up; gadget service not auto-started")
-            return
-        }
-        try {
-            context.startForegroundService(Intent(context, GadgetService::class.java))
-            Log.i(TAG, "boot: set up; gadget service auto-started")
-        } catch (e: Exception) {
-            Log.e(TAG, "boot: service auto-start failed: ${e.message}")
         }
     }
 

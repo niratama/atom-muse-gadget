@@ -523,17 +523,39 @@ object SpokenText {
  * thread-safe; covered by test-voice.sh.
  */
 class SpeechQueue(private val maxWaiting: Int = MAX_WAITING) {
-    data class Item(val id: String, val text: String)
+    /**
+     * [forced] items (alarm label, record 83 #13-2) speak
+     * even when reply TTS is off: TTS-off drops must keep
+     * them, and alarm stop drops only them.
+     */
+    data class Item(
+        val id: String,
+        val text: String,
+        val forced: Boolean = false
+    )
+
+    /** Outcome of a selective drop (see dropForced). */
+    data class Drop(val dropped: Int, val activeDropped: Boolean)
 
     private val waiting = ArrayDeque<Item>()
     private var active: Item? = null
 
-    /** Enqueue; returns the dropped oldest waiting item, if any. */
+    /**
+     * Enqueue; returns the dropped waiting item, if any.
+     * Beyond the cap the oldest non-forced waiting item
+     * goes first, so a reply burst cannot evict a forced
+     * alarm utterance; all-forced falls back to oldest.
+     */
     @Synchronized
     fun enqueue(item: Item): Item? {
         var dropped: Item? = null
         while (waiting.size >= maxWaiting) {
-            dropped = waiting.removeFirst()
+            val idx = waiting.indexOfFirst { !it.forced }
+            dropped = if (idx >= 0) {
+                waiting.removeAt(idx)
+            } else {
+                waiting.removeFirst()
+            }
         }
         waiting.addLast(item)
         return dropped
@@ -563,6 +585,35 @@ class SpeechQueue(private val maxWaiting: Int = MAX_WAITING) {
         waiting.clear()
         active = null
         return n
+    }
+
+    /**
+     * Drop every non-forced item, keeping forced ones
+     * (TTS turned off / still initializing, #13-2). The
+     * caller stops the engine iff [Drop.activeDropped],
+     * then pumps whatever forced item remains.
+     */
+    @Synchronized
+    fun dropNonForced(): Drop = dropMatching { !it.forced }
+
+    /**
+     * Drop every forced item, keeping replies (alarm
+     * stopped/snoozed, #13-2). Same caller contract as
+     * [dropNonForced].
+     */
+    @Synchronized
+    fun dropForced(): Drop = dropMatching { it.forced }
+
+    private fun dropMatching(match: (Item) -> Boolean): Drop {
+        val before = waiting.size
+        waiting.removeAll(match)
+        var dropped = before - waiting.size
+        val activeDropped = active?.let(match) == true
+        if (activeDropped) {
+            active = null
+            dropped++
+        }
+        return Drop(dropped, activeDropped)
     }
 
     @Synchronized fun waitingCount(): Int = waiting.size
@@ -1052,7 +1103,15 @@ class SendQueue {
          * was composed in, not whichever chat is selected
          * when the queue drains.
          */
-        val sessionId: String = ""
+        val sessionId: String = "",
+        /**
+         * Geofence entry this text fired for, when any
+         * (record 83 #17): if the queued item is dropped
+         * before posting (Wi-Fi died mid-queue, service
+         * stop), the runtime re-arms that entry so a
+         * once-only reminder is not lost with the queue.
+         */
+        val geofenceId: String? = null
     ) {
         val sizeBytes: Int get() = bytes?.size ?: (text?.length ?: 0)
     }
@@ -1071,16 +1130,33 @@ class SendQueue {
     fun clear(): Int { val n = items.size; items.clear(); return n }
 
     /**
-     * Drop queued side-chat list requests (0.16.1 review
-     * #5): their reply must arrive on the subscription of
-     * the chat they were sent to, which a chat switch
-     * retargets, so they cannot complete after a switch.
-     * Returns how many were dropped.
+     * Drop everything and return what was dropped, so
+     * the caller can re-arm geofence-originated items
+     * (record 83 #17) instead of losing them silently.
      */
-    fun removeSideChatListRequests(): Int {
-        val before = items.size
-        items.removeAll { it.sideChatListRequest }
-        return before - items.size
+    fun clearItems(): List<Item> {
+        val dropped = items.toList()
+        items.clear()
+        return dropped
+    }
+
+    /**
+     * Drop every queued item addressed to a chat other
+     * than [sessionId] (record 83 low, widening the
+     * 0.16.1 #5 list-request-only drop): after a chat
+     * switch the subscription points at the new chat,
+     * so an old-chat item drained later posts to a chat
+     * nobody is subscribed to — its reply never arrives
+     * and the queue stalls behind it until the 120 s
+     * turn timeout. Returns the dropped items so the
+     * caller can re-arm geofence-originated ones.
+     */
+    fun removeOtherChatItems(sessionId: String): List<Item> {
+        val dropped = items.filter { it.sessionId != sessionId }
+        if (dropped.isNotEmpty()) {
+            items.removeAll { it.sessionId != sessionId }
+        }
+        return dropped
     }
 
     companion object { const val MAX = 5 }

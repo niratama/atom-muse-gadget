@@ -28,6 +28,7 @@ mkdir -p "$OUT"
   "$SRC/NoiseProto.kt" \
   "$SRC/WebSocketClient.kt" \
   "$SRC/Resilience.kt" \
+  "$SRC/MgProtocol.kt" \
   "$SRC/WifiSession.kt" \
   "$APP_DIR/app/src/test/VoiceChatTest.kt"
 

@@ -5,6 +5,7 @@ import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
 import java.io.File
+import java.util.concurrent.atomic.AtomicLong
 
 /** JNI entry points; see app/src/main/cpp/sanotts_jni.c. */
 object SanottsNative {
@@ -21,11 +22,15 @@ object SanottsNative {
     external fun nativeInit(modelPath: String, dictPath: String): Int
 
     /**
-     * One segment. Returns [status, synthMs, samples,
-     * firstChunkMs]; status 1 ok / 0 failed / -1 stopped.
-     * synthMs excludes sink (playback) time.
+     * One segment as standard UTF-8 bytes (record 83 #3:
+     * a String would arrive as JNI Modified UTF-8, whose
+     * CESU-8 surrogate pairs for emoji / extension kanji
+     * the native core rejects as invalid UTF-8). Returns
+     * [status, synthMs, samples, firstChunkMs]; status
+     * 1 ok / 0 failed / -1 stopped. synthMs excludes sink
+     * (playback) time.
      */
-    external fun nativeSynth(text: String, sink: PcmSink): LongArray
+    external fun nativeSynth(text: ByteArray, sink: PcmSink): LongArray
 
     external fun nativeLastError(): String
 }
@@ -37,33 +42,121 @@ object SanottsNative {
  * streams 22,050Hz mono PCM chunks to an AudioTrack as
  * they are synthesized. Blocking: call from a worker
  * thread; [stop] interrupts from any thread.
+ *
+ * Concurrency (record 83 #1): the native core keeps state
+ * in statics, so utterances must run one at a time —
+ * GadgetRuntime submits them to a single-thread executor.
+ * Each utterance carries the [generation] token captured
+ * when it was submitted; [stop] advances the generation,
+ * so an utterance still queued behind (or unwinding from)
+ * an interrupted one sees a stale token and aborts instead
+ * of resetting a shared stop flag and reviving the old
+ * utterance. The JNI shim additionally serializes native
+ * calls with a mutex as a defensive second line.
  */
 class SanottsEngine(
     private val context: Context,
     private val log: (String) -> Unit
 ) {
-    @Volatile private var stopRequested = false
-    @Volatile private var track: AudioTrack? = null
+    private val generation = AtomicLong(0)
+
+    // Guards [track]: registration, stop()'s pause/flush and
+    // the final null+release are atomic against each other,
+    // so stop() can never touch a released AudioTrack.
+    private val trackLock = Any()
+    private var track: AudioTrack? = null
     private var initState = 0 // 0 unknown, 1 kana, 2 kanji, -1 failed
 
+    /** Token for an utterance submitted now; see class doc. */
+    fun currentGeneration(): Long = generation.get()
+
+    private fun isStale(gen: Long): Boolean = generation.get() != gen
+
+    /** Interrupt the current utterance (and any queued one
+     *  submitted before this call). */
     fun stop() {
-        stopRequested = true
-        try { track?.pause() } catch (e: Exception) { /* ignore */ }
-        try { track?.flush() } catch (e: Exception) { /* ignore */ }
+        synchronized(trackLock) {
+            // Advance inside trackLock: speak() registers its
+            // track under the same lock after re-checking the
+            // token, so either stop() sees that track and
+            // pauses/flushes it, or speak() sees the stale
+            // token and never starts playback.
+            generation.incrementAndGet()
+            try { track?.pause() } catch (e: Exception) { /* ignore */ }
+            try { track?.flush() } catch (e: Exception) { /* ignore */ }
+        }
     }
 
+    /**
+     * Extract [name] to [dst] unless the existing copy
+     * is provably the bundled asset (record 83 low):
+     * the asset is hashed (streamed, once per process
+     * init) and compared with the stamp written at the
+     * last extraction, so a model/dictionary swap in a
+     * new APK re-extracts instead of silently keeping
+     * the old files. A failed extraction deletes its
+     * .tmp (up to 13.7 MB) instead of leaving it behind.
+     */
     private fun extractAsset(name: String, dst: File): Boolean {
-        if (dst.isFile && dst.length() > 0) return true
+        val tmp = File(dst.parentFile, dst.name + ".tmp")
+        val stampFile = File(dst.parentFile, dst.name + ".sha256")
         return try {
             dst.parentFile?.mkdirs()
-            val tmp = File(dst.parentFile, dst.name + ".tmp")
+            val digest = java.security.MessageDigest
+                .getInstance("SHA-256")
+            var assetLength = 0L
+            context.assets.open(name).use { input ->
+                val buf = ByteArray(64 * 1024)
+                while (true) {
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    digest.update(buf, 0, n)
+                    assetLength += n
+                }
+            }
+            val assetHash = digest.digest()
+                .joinToString("") { "%02x".format(it) }
+            val stamp = try {
+                if (stampFile.isFile) {
+                    stampFile.readText().trim()
+                } else null
+            } catch (e: Exception) {
+                null
+            }
+            if (dst.isFile && SanottsPrefs.assetCurrent(
+                    dst.length(), assetLength, stamp, assetHash
+                )
+            ) {
+                return true
+            }
             context.assets.open(name).use { input ->
                 tmp.outputStream().use { input.copyTo(it) }
             }
-            tmp.renameTo(dst)
+            if (!tmp.renameTo(dst)) {
+                // Cross-filesystem or a stale dst in the
+                // way: replace explicitly.
+                dst.delete()
+                if (!tmp.renameTo(dst)) {
+                    log("sanotts: extract $name rename failed")
+                    return false
+                }
+            }
+            try {
+                stampFile.writeText(assetHash)
+            } catch (e: Exception) {
+                // Stamp unwritten: next init re-extracts,
+                // which is safe, just slower.
+                log("sanotts: stamp write failed: ${e.message}")
+            }
+            true
         } catch (e: Exception) {
             log("sanotts: extract $name failed: ${e.message}")
             false
+        } finally {
+            // Never leave a (possibly 13.7 MB) .tmp behind.
+            try {
+                if (tmp.exists()) tmp.delete()
+            } catch (e: Exception) { /* ignore */ }
         }
     }
 
@@ -96,10 +189,18 @@ class SanottsEngine(
         return initState > 0
     }
 
-    /** Speak [text]; blocks until done/stopped. */
-    fun speak(text: String): Boolean {
-        stopRequested = false
+    /**
+     * Speak [text] for generation [gen] (captured via
+     * [currentGeneration] at submit time); blocks until
+     * done/stopped. A stale [gen] — [stop] ran after this
+     * utterance was submitted — aborts before speaking.
+     */
+    fun speak(
+        text: String, gen: Long, alarmUsage: Boolean = false
+    ): Boolean {
+        if (isStale(gen)) return false
         if (!ensureInit()) return false
+        if (isStale(gen)) return false
         val segments = SanottsPrefs.splitSentences(text)
         if (segments.isEmpty()) return false
 
@@ -110,7 +211,16 @@ class SanottsEngine(
         val at = AudioTrack.Builder()
             .setAudioAttributes(
                 AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    // Alarm label speech uses USAGE_ALARM
+                    // (record 83 #15) so media volume 0
+                    // cannot silence it; replies stay media.
+                    .setUsage(
+                        if (alarmUsage) {
+                            AudioAttributes.USAGE_ALARM
+                        } else {
+                            AudioAttributes.USAGE_MEDIA
+                        }
+                    )
                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                     .build()
             )
@@ -124,26 +234,39 @@ class SanottsEngine(
             .setBufferSizeInBytes(maxOf(minBuf, SAMPLE_RATE)) // ~0.5s
             .setTransferMode(AudioTrack.MODE_STREAM)
             .build()
-        track = at
-        totalFrames = 0
+        // Register atomically against stop() (see there): if
+        // the token went stale while the track was built,
+        // drop it without ever playing.
+        synchronized(trackLock) {
+            if (isStale(gen)) {
+                at.release()
+                return false
+            }
+            track = at
+        }
+        var totalFrames = 0
         var anySpoken = false
+        var drained = false
         try {
             at.play()
             for ((i, seg) in segments.withIndex()) {
-                if (stopRequested) break
-                val r = SanottsNative.nativeSynth(seg, object : SanottsNative.PcmSink {
-                    override fun onPcm(pcm: ShortArray): Boolean {
-                        if (stopRequested) return false
-                        var off = 0
-                        while (off < pcm.size && !stopRequested) {
-                            val w = at.write(pcm, off, pcm.size - off)
-                            if (w <= 0) return false
-                            off += w
-                            totalFrames += w
+                if (isStale(gen)) break
+                val r = SanottsNative.nativeSynth(
+                    seg.toByteArray(Charsets.UTF_8),
+                    object : SanottsNative.PcmSink {
+                        override fun onPcm(pcm: ShortArray): Boolean {
+                            if (isStale(gen)) return false
+                            var off = 0
+                            while (off < pcm.size && !isStale(gen)) {
+                                val w = at.write(pcm, off, pcm.size - off)
+                                if (w <= 0) return false
+                                off += w
+                                totalFrames += w
+                            }
+                            return !isStale(gen)
                         }
-                        return !stopRequested
                     }
-                })
+                )
                 val audioMs = r[2] * 1000 / SAMPLE_RATE
                 val rtf = if (audioMs > 0) r[1].toDouble() / audioMs else 0.0
                 log(
@@ -157,28 +280,46 @@ class SanottsEngine(
                 if (r[0] == -1L) break
             }
             // Let the tail play out unless interrupted.
-            if (!stopRequested) {
-                // playbackHeadPosition is in frames.
-                val deadline = System.currentTimeMillis() + 30_000
-                while (!stopRequested &&
+            // MODE_STREAM only starts draining a sub-buffer
+            // utterance (< ~500ms here) once stop() is
+            // called, so stop BEFORE waiting (record 83 #2:
+            // waiting first hung short utterances for the
+            // full timeout, then released them unheard).
+            if (!isStale(gen)) {
+                try { at.stop() } catch (e: Exception) { /* ignore */ }
+                // playbackHeadPosition is in frames. The wait
+                // is bounded by the audio length + slack, not
+                // a flat 30s.
+                val deadline = System.currentTimeMillis() +
+                    totalFrames * 1000L / SAMPLE_RATE + 3_000L
+                while (!isStale(gen) &&
                     at.playbackHeadPosition < totalFrames &&
+                    at.playState != AudioTrack.PLAYSTATE_STOPPED &&
                     System.currentTimeMillis() < deadline
                 ) {
                     Thread.sleep(50)
                 }
+                drained = !isStale(gen)
             }
         } catch (t: Throwable) {
             log("sanotts: speak threw: ${t.message}")
         } finally {
-            try { at.stop() } catch (e: Exception) { /* ignore */ }
-            at.release()
-            if (track === at) track = null
+            synchronized(trackLock) {
+                // Null before release, under the lock stop()
+                // takes: it can never pause/flush this track
+                // once release begins (record 83 #1).
+                if (track === at) track = null
+                if (!drained) {
+                    // Interrupted/failed: discard the tail.
+                    try { at.pause() } catch (e: Exception) { /* ignore */ }
+                    try { at.flush() } catch (e: Exception) { /* ignore */ }
+                }
+                try { at.stop() } catch (e: Exception) { /* ignore */ }
+                at.release()
+            }
         }
         return anySpoken
     }
-
-    // Frames written to the current track (tail wait above).
-    @Volatile private var totalFrames = 0
 
     companion object {
         const val SAMPLE_RATE = 22050

@@ -841,6 +841,51 @@ private fun speechQueueTests() {
     val prod = SpeechQueue()
     repeat(5) { prod.enqueue(item("p$it")) }
     check("queue default cap 5", prod.enqueue(item("p5"))?.id == "p0")
+
+    // Forced (alarm) items, record 83 #13-2: TTS-off
+    // drops keep them, alarm stop drops only them, and
+    // the cap evicts replies before a forced item.
+    fun forced(id: String) =
+        SpeechQueue.Item(id, "text-$id", forced = true)
+    val fq = SpeechQueue(maxWaiting = 3)
+    fq.enqueue(forced("alarm"))
+    fq.enqueue(item("r1")); fq.enqueue(item("r2"))
+    check("queue cap evicts reply before forced",
+        fq.enqueue(item("r3"))?.id == "r1")
+    val offDrop = fq.dropNonForced()
+    check("queue TTS-off drop keeps forced",
+        offDrop.dropped == 2 && !offDrop.activeDropped &&
+            fq.next()?.id == "alarm")
+    fq.enqueue(item("r4"))
+    val stopDrop = fq.dropForced()
+    check("queue alarm-stop drop only forced",
+        stopDrop.dropped == 1 && stopDrop.activeDropped &&
+            fq.next()?.id == "r4")
+    fq.finish("r4")
+    // Active non-forced dropped, waiting forced survives
+    // to be pumped next; waiting forced dropped while a
+    // reply is active leaves the reply running.
+    fq.enqueue(item("r5")); fq.enqueue(forced("alarm2"))
+    fq.next()
+    val initDrop = fq.dropNonForced()
+    check("queue drop active reply keeps forced waiting",
+        initDrop.dropped == 1 && initDrop.activeDropped &&
+            fq.next()?.id == "alarm2")
+    fq.enqueue(item("r6"))
+    val keepActive = fq.dropNonForced()
+    check("queue drop keeps active forced",
+        keepActive.dropped == 1 && !keepActive.activeDropped &&
+            fq.activeId() == "alarm2")
+    fq.finish("alarm2")
+    fq.enqueue(item("r7")); fq.enqueue(forced("alarm3"))
+    fq.next()
+    val keepReply = fq.dropForced()
+    check("queue drop forced waiting keeps active reply",
+        keepReply.dropped == 1 && !keepReply.activeDropped &&
+            fq.activeId() == "r7")
+    check("queue selective drop empty",
+        SpeechQueue().dropForced() ==
+            SpeechQueue.Drop(0, false))
 }
 
 fun sendQueueTests() {
@@ -870,15 +915,31 @@ fun sendQueueTests() {
     pinned.offer(SendQueue.Item(
         SendQueue.Kind.VOICE, bytes = ByteArray(1),
         sessionId = "chat-b"))
-    check("sendq drop list requests on switch",
-        pinned.removeSideChatListRequests() == 1 &&
-            pinned.size == 2)
-    check("sendq pinned session kept",
-        pinned.poll()?.sessionId == "chat-a")
-    check("sendq pinned session fifo",
+    // Chat switch drops ALL old-chat queued items
+    // (record 83 low), list request included; the
+    // new chat's item stays.
+    val droppedSwitch = pinned.removeOtherChatItems("chat-b")
+    check("sendq drop other-chat on switch",
+        droppedSwitch.size == 2 && pinned.size == 1)
+    check("sendq new-chat item kept",
         pinned.poll()?.sessionId == "chat-b")
     check("sendq drop none left",
-        pinned.removeSideChatListRequests() == 0)
+        pinned.removeOtherChatItems("chat-b").isEmpty())
+    // Dropped items come back for geofence re-arm
+    // (record 83 #17), geofenceId intact.
+    val geo = SendQueue()
+    geo.offer(SendQueue.Item(
+        SendQueue.Kind.TEXT, text = "area",
+        geofenceId = "g1"))
+    geo.offer(SendQueue.Item(
+        SendQueue.Kind.TEXT, text = "plain"))
+    val droppedItems = geo.clearItems()
+    check("sendq clearItems returns dropped",
+        droppedItems.size == 2 && geo.size == 0 &&
+            droppedItems[0].geofenceId == "g1" &&
+            droppedItems[1].geofenceId == null)
+    check("sendq clearItems empty",
+        geo.clearItems().isEmpty())
 }
 
 fun main() {

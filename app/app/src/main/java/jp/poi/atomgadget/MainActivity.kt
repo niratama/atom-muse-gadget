@@ -185,7 +185,9 @@ class MainActivity : Activity() {
         GEOFENCE_LIST, ALARM_LIST, REON_SCAN
     }
 
-    private var screen = Screen.MAIN
+    // @Volatile: read on the NFC binder thread for the
+    // tap gate (record 83 #19).
+    @Volatile private var screen = Screen.MAIN
     /** Page a full-screen list overlay returns to (0.18.9):
      *  the picker opens from menu or settings, NFC from
      *  settings. Header back and system back both use it. */
@@ -226,7 +228,7 @@ class MainActivity : Activity() {
     private lateinit var pageMarkerSegments: Array<View>
     private lateinit var pageMarkerBadge: View
     private var unreadReplyBadge = false
-    private var voiceRecording = false
+    @Volatile private var voiceRecording = false
     private lateinit var historyView: View
     private lateinit var settingsView: View
     private lateinit var logScreenView: View
@@ -316,6 +318,9 @@ class MainActivity : Activity() {
     private var lastOrientationDeg = -1
     private var upsideAlignPending = true
     private var upsideAlignDeadlineMs = 0L
+    private var upsideListenerOn = false
+    private var upsideGateLog: String? = null
+    private var upsideBlockedLogMs = 0L
     private val upsideWatchdog = Runnable {
         finishUpside("watchdog")
     }
@@ -336,6 +341,7 @@ class MainActivity : Activity() {
                     !upsideManual) {
                     cancelUpside("auto-rotation off")
                 }
+                updateUpsideListener()
                 refreshUpsideSummaries()
                 evaluateUpside()
             }
@@ -348,7 +354,7 @@ class MainActivity : Activity() {
     // expiry + idle screensaver/clock): runs only while resumed.
     private val motionHandler = Handler(Looper.getMainLooper())
     private var motionRunning = false
-    private var resumed = false
+    @Volatile private var resumed = false
 
     // Avatar video (0.14.0), main-thread only. Two slots
     // alternate: the pending slot prepares invisibly and
@@ -389,6 +395,79 @@ class MainActivity : Activity() {
     private val nfcDebounce = NfcTag.Debounce()
     private var nfcDialog: AlertDialog? = null
 
+    /**
+     * Every AlertDialog currently up (record 83
+     * #15/#23): dismissAllDialogs closes them on alarm
+     * ringing (no dialog window may cover stop/snooze),
+     * screen change, recording start and onDestroy,
+     * and the NFC tap gate (#19) reads
+     * [anyDialogShowing] on the binder thread so a tap
+     * never overwrites dialog input. Main-thread set;
+     * the flag is the volatile mirror.
+     */
+    private val openDialogs = mutableSetOf<AlertDialog>()
+    @Volatile private var anyDialogShowing = false
+
+    /** Register [dialog] in [openDialogs]; returns it. */
+    private fun trackDialog(dialog: AlertDialog): AlertDialog {
+        openDialogs.add(dialog)
+        anyDialogShowing = true
+        dialog.setOnDismissListener {
+            openDialogs.remove(dialog)
+            if (nfcDialog === dialog) nfcDialog = null
+            anyDialogShowing = openDialogs.isNotEmpty()
+        }
+        return dialog
+    }
+
+    /** Show a builder dialog tracked for alarm/NFC gates. */
+    private fun showTrackedDialog(
+        builder: AlertDialog.Builder
+    ): AlertDialog = showTrackedDialog(builder.create())
+
+    /**
+     * Show an already-created dialog tracked for the
+     * alarm/NFC gates (record 83 #23: every AlertDialog
+     * goes through here so dismissAllDialogs can reach
+     * it on screen change, recording start, alarm
+     * ringing and onDestroy — an untracked dialog leaks
+     * its window or floats over the next screen).
+     */
+    private fun showTrackedDialog(
+        dialog: AlertDialog
+    ): AlertDialog {
+        trackDialog(dialog)
+        try {
+            dialog.show()
+        } catch (e: Exception) {
+            // Window gone (finishing): do not leave the
+            // NFC gate flag stuck on.
+            openDialogs.remove(dialog)
+            if (nfcDialog === dialog) nfcDialog = null
+            anyDialogShowing = openDialogs.isNotEmpty()
+            throw e
+        }
+        return dialog
+    }
+
+    private fun dismissAllDialogs() {
+        // Copy: dismiss() mutates openDialogs via the
+        // dismiss listener.
+        for (dialog in openDialogs.toList()) {
+            try { dialog.dismiss() } catch (e: Exception) {
+                // Already gone with the window.
+            }
+        }
+        openDialogs.clear()
+        anyDialogShowing = false
+        nfcDialog = null
+    }
+
+    /** Ringing overlay up (main thread). */
+    private fun alarmRingingShowing(): Boolean =
+        ::alarmRingingView.isInitialized &&
+            alarmRingingView.visibility == View.VISIBLE
+
     // REON Tag scan spike (0.18.14): scan only while the
     // scan screen is shown and resumed. Last payload kept
     // in memory only for same-tag / changed comparison;
@@ -403,14 +482,33 @@ class MainActivity : Activity() {
     private var flickDownY = 0f
     private var flickConsumed = false
     private var sendQueueCount = 0
-    private var runtime: GadgetRuntime? = null
-    private var bound = false
+    @Volatile private var runtime: GadgetRuntime? = null
+    /**
+     * bindService() has been issued and not yet unbound
+     * (record 83 #5/#23). This is the ONLY bind flag: it
+     * is set from bindService()'s return value, stays
+     * true across onServiceDisconnected (a pending bind
+     * and a crashed-service binding, which the system
+     * reconnects when the service restarts, both count),
+     * and is cleared only by an actual unbindService()
+     * in stop/destroy. The old separate `bound` flag,
+     * set on connect and cleared on disconnect, let
+     * onDestroy skip the unbind in exactly those states
+     * (ServiceConnectionLeaked) and was read nowhere.
+     */
+    private var bindRequested = false
+    /**
+     * Location/mic permission request deferred because
+     * this create was an alarm launch (#5): the ringing
+     * overlay comes first, the dialog after ringing
+     * ends (or on a later resume with nothing ringing).
+     */
+    private var permissionRequestPending = false
 
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
             val rt = (service as GadgetService.LocalBinder).runtime
             runtime = rt
-            bound = true
             rt.uiListener = uiListener
             // Paint the current state (the runtime kept it while no
             // Activity existed).
@@ -434,6 +532,13 @@ class MainActivity : Activity() {
             setConfirmEnabled(rt.confirmEnabled)
             refreshTtsUi()
             refreshAlarmSummary()
+            // Alarm launch handled: drop the extra so a
+            // later resume (or a manual service stop)
+            // does not restart the service for a stale
+            // alarm (#5). Before the overlay paint, so a
+            // not-ringing paint can release a deferred
+            // permission request.
+            intent?.removeExtra(AlarmScheduler.EXTRA_ID)
             showAlarmRinging(rt.ringingAlarm)
             if (screen == Screen.HISTORY) rebuildHistory()
         }
@@ -441,7 +546,14 @@ class MainActivity : Activity() {
         override fun onServiceDisconnected(name: ComponentName?) {
             runtime?.uiListener = null
             runtime = null
-            bound = false
+            // bindRequested stays true: the binding
+            // survives and reconnects if the service
+            // restarts (startGadgetService re-starts it).
+            // The ringing overlay must not outlive the
+            // runtime that owns stop/snooze (#5): its
+            // buttons would be dead and back is blocked
+            // while it shows.
+            showAlarmRinging(null)
             refreshServiceSummary()
         }
     }
@@ -461,6 +573,9 @@ class MainActivity : Activity() {
         }
         override fun onWifiState(text: String) = runOnUiThread {
             wifiStateView.text = text
+            // Main-screen label carries the same reason
+            // (record 83 #6), e.g. 未接続（DNS失敗・再試行待ち）.
+            updateStateLabel(avatarState)
             // Keep an open Wi-Fi choice list honest (row
             // flips 接続する -> 再接続する on connect).
             if (screen == Screen.SETTING_CHOICE &&
@@ -539,6 +654,12 @@ class MainActivity : Activity() {
                     stateLabelView.layoutParams = lp
                 }
             }
+            if (active && !voiceRecording) {
+                // Recording start closes any dialog
+                // (record 83 #23), including on screens
+                // that do not bounce back to MAIN below.
+                dismissAllDialogs()
+            }
             if (active && !voiceRecording &&
                 (screen == Screen.MENU || screen == Screen.SETTINGS ||
                     screen == Screen.CHAT_PICKER ||
@@ -588,6 +709,17 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Alarm cold start (record 83 #15): turn the
+        // screen on and show over the lock screen for
+        // the ringing UI only. These used to be pinned
+        // in the manifest, bypassing the lock screen
+        // for the whole app at all times;
+        // showAlarmRinging(null) clears them when
+        // ringing ends (or the bind finds none).
+        if (intent?.hasExtra(AlarmScheduler.EXTRA_ID) == true) {
+            setTurnScreenOn(true)
+            setShowWhenLocked(true)
+        }
         // Keep-screen-on is only a convenience while this screen
         // is up; the gadget does not depend on it. The idle
         // screensaver dims instead of letting it sleep.
@@ -610,7 +742,22 @@ class MainActivity : Activity() {
         // Location (BLE scan results on Android 9) and microphone
         // (PTT voice) are both runtime permissions at targetSdk
         // 28; ask for whichever are missing in one dialog, then
-        // start the service either way.
+        // start the service either way. Exception (#5): an
+        // alarm launch binds first and defers the dialog —
+        // gating the bind on the dialog left a ringing
+        // alarm with no stop/snooze screen.
+        if (intent?.hasExtra(AlarmScheduler.EXTRA_ID) == true) {
+            permissionRequestPending =
+                missingPermissions().isNotEmpty()
+            startGadgetService()
+        } else if (missingPermissions().isEmpty()) {
+            startGadgetService()
+        } else {
+            requestMissingPermissions()
+        }
+    }
+
+    private fun missingPermissions(): List<String> {
         val missing = mutableListOf<String>()
         if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) !=
             PackageManager.PERMISSION_GRANTED
@@ -622,10 +769,69 @@ class MainActivity : Activity() {
         ) {
             missing.add(Manifest.permission.RECORD_AUDIO)
         }
-        if (missing.isEmpty()) {
-            startGadgetService()
-        } else {
+        return missing
+    }
+
+    private fun requestMissingPermissions() {
+        permissionRequestPending = false
+        val missing = missingPermissions()
+        if (missing.isNotEmpty()) {
             requestPermissions(missing.toTypedArray(), REQ_LOCATION)
+        }
+    }
+
+    /**
+     * Ask for deferred permissions once nothing is
+     * ringing (#5); no-op while the overlay is up or
+     * the Activity is not resumed (onResume retries).
+     */
+    private fun maybeRequestDeferredPermissions() {
+        if (!permissionRequestPending || !resumed) return
+        if (::alarmRingingView.isInitialized &&
+            alarmRingingView.visibility == View.VISIBLE
+        ) {
+            return
+        }
+        if (runtime?.ringingAlarm != null) return
+        // Alarm launch not yet bound: ringing state is
+        // unknown, do not pop the dialog over it.
+        if (runtime == null &&
+            intent?.hasExtra(AlarmScheduler.EXTRA_ID) == true
+        ) {
+            return
+        }
+        requestMissingPermissions()
+    }
+
+    /**
+     * Alarm launch into the surviving Activity (#5):
+     * AlarmReceiver uses CLEAR_TOP | SINGLE_TOP, so a
+     * task-resident MainActivity gets the alarm extra
+     * here, not in onCreate. If the owner had stopped
+     * the service, runtime is null and nothing would
+     * bind — the alarm rang with no stop/snooze UI.
+     * Bind (onServiceConnected paints the overlay), or
+     * refresh the overlay when already bound.
+     */
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent?.hasExtra(AlarmScheduler.EXTRA_ID) != true) {
+            return
+        }
+        // Ringing-only lock-screen bypass (#15), as in
+        // onCreate; cleared by showAlarmRinging(null).
+        setTurnScreenOn(true)
+        setShowWhenLocked(true)
+        val rt = runtime
+        if (rt != null) {
+            showAlarmRinging(rt.ringingAlarm)
+            intent.removeExtra(AlarmScheduler.EXTRA_ID)
+        } else {
+            // Extra stays until onServiceConnected (or a
+            // manual stop) so onResume can retry the
+            // bind if this attempt does not land.
+            startGadgetService()
         }
     }
 
@@ -644,13 +850,63 @@ class MainActivity : Activity() {
         if (::avatarVideoViews.isInitialized) {
             for (slot in 0..1) applyVideoTransform(slot)
         }
+        applyCameraPreviewTransform()
         refreshUpsideSummaries()
+    }
+
+    /**
+     * Camera preview orientation (record 83 #11): Camera2 +
+     * TextureView's implicit transform assumes ROTATION_0,
+     * so in reverse portrait the preview would be 180
+     * degrees upside down. Rotate the view 180 around its
+     * center there; identity in portrait. Reapplied on
+     * surface size changes and after the preview view is
+     * resized to the buffer aspect (center moves).
+     */
+    private fun applyCameraPreviewTransform() {
+        if (!::cameraPreview.isInitialized) return
+        if (cameraPreview.width == 0 || cameraPreview.height == 0) {
+            return
+        }
+        @Suppress("DEPRECATION")
+        val displayDegrees = CameraPhoto
+            .displayDegreesFromSurfaceRotation(
+                windowManager.defaultDisplay.rotation
+            )
+        val rotate = CameraPhoto.previewRotationDegrees(displayDegrees)
+        val matrix = Matrix()
+        if (rotate != 0) {
+            matrix.setRotate(
+                rotate.toFloat(),
+                cameraPreview.width / 2f,
+                cameraPreview.height / 2f
+            )
+        }
+        cameraPreview.setTransform(matrix)
     }
 
     override fun onResume() {
         super.onResume()
         resumed = true
         noteInteraction()
+        // Alarm rebind safety net (#5): an unhandled
+        // alarm extra with no runtime means the bind
+        // from onCreate/onNewIntent has not landed (or
+        // the service died); (re)start + bind so the
+        // ringing overlay can show. The extra is
+        // consumed on connect / manual stop, so a plain
+        // resume never resurrects a stopped service.
+        // Already bound: keep the overlay honest.
+        val rt = runtime
+        if (rt != null) {
+            showAlarmRinging(rt.ringingAlarm)
+        } else if (intent?.hasExtra(
+                AlarmScheduler.EXTRA_ID
+            ) == true
+        ) {
+            startGadgetService()
+        }
+        maybeRequestDeferredPermissions()
         if (screenWasOff) {
             screenWasOff = false
             triggerWaking()
@@ -676,7 +932,12 @@ class MainActivity : Activity() {
         enableNfcReader()
         // Upside-down (0.18.21): align without animation on
         // startup/resume (first clear reading within 2 s),
-        // then sensor-driven演出 while resumed.
+        // then sensor-driven演出 while resumed. Reset the
+        // last reading first (record 83 #16): a stale angle
+        // from before sleep would consume the align window
+        // instantly and the fresh reading would then fire
+        // the演出 instead of aligning silently.
+        lastOrientationDeg = -1
         upsideAlignPending = true
         upsideAlignDeadlineMs = SystemClock.uptimeMillis() + 2_000L
         upsidePolicy.resetCandidate()
@@ -688,16 +949,19 @@ class MainActivity : Activity() {
         } catch (e: Exception) {
             Log.w("AtomGadget", "upside: observer failed", e)
         }
-        if (upsideListener.canDetectOrientation()) {
-            upsideListener.enable()
-        }
+        updateUpsideListener()
         refreshUpsideSummaries()
-        evaluateUpside()
+        // No immediate evaluateUpside() here (#16): wait for
+        // the first fresh sensor reading (the motion ticker
+        // still expires the align window if none arrives).
     }
 
     override fun onPause() {
         resumed = false
         upsideListener.disable()
+        upsideListenerOn = false
+        upsideGateLog = null
+        lastOrientationDeg = -1
         try {
             contentResolver.unregisterContentObserver(
                 autoRotationObserver)
@@ -724,13 +988,25 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        // Record 83 #23: close every tracked dialog
+        // (WindowLeaked otherwise) and drop all pending
+        // motionHandler work — delayed video-switch /
+        // watchdog Runnables would otherwise retain this
+        // destroyed Activity until they fire.
+        dismissAllDialogs()
+        motionRunning = false
+        motionHandler.removeCallbacksAndMessages(null)
         cameraCapture.close()
         releaseAvatarVideo()
         try { unregisterReceiver(screenReceiver) } catch (e: Exception) { /* ignore */ }
         runtime?.uiListener = null
-        if (bound) {
+        // Unbind whenever bindService was issued and not
+        // yet unbound — including before
+        // onServiceConnected and after an abnormal
+        // disconnect (#5/#23: ServiceConnectionLeaked).
+        if (bindRequested) {
             unbindService(connection)
-            bound = false
+            bindRequested = false
         }
         super.onDestroy()
     }
@@ -914,7 +1190,12 @@ class MainActivity : Activity() {
                     "uuidSeen=$uuidSeen"
             )
             runOnUiThread {
-                if (screen != Screen.REON_SCAN) return@runOnUiThread
+                // Re-check (record 83 low): a result queued
+                // before onPause/stop must not resurrect
+                // the scanning status.
+                if (!resumed || !reonScanning ||
+                    screen != Screen.REON_SCAN
+                ) return@runOnUiThread
                 reonStatusText =
                     "サービスUUIDのみ受信（RSSI ${result.rssi}、" +
                         "Manufacturerデータなし）"
@@ -923,7 +1204,7 @@ class MainActivity : Activity() {
             return
         }
         val parsed = ReonTag.parse(payload)
-        runtime?.noteReonExternal(parsed, result.rssi)
+        runtime?.noteReonExternal(parsed, result.rssi, uuidSeen)
         val prev = reonLast
         val sameTag = if (prev?.address != null &&
             parsed.address != null
@@ -943,7 +1224,9 @@ class MainActivity : Activity() {
         val time = SimpleDateFormat("HH:mm:ss", Locale.JAPAN)
             .format(Date())
         runOnUiThread {
-            if (screen != Screen.REON_SCAN) return@runOnUiThread
+            if (!resumed || !reonScanning ||
+                screen != Screen.REON_SCAN
+            ) return@runOnUiThread
             noteInteraction()
             hideScreensaver()
             reonStatusText = "スキャン中…（${count}件受信）"
@@ -1017,18 +1300,22 @@ class MainActivity : Activity() {
             )
     }
 
-    /** Tap toggles background monitoring (default off;
-     *  duty-cycled scan in the runtime, record 75). */
-    private fun toggleReonMonitoring() {
-        val next = !(runtime?.isReonMonitoringEnabled()
+    private fun reonMonitoringEnabled(): Boolean =
+        runtime?.isReonMonitoringEnabled()
             ?: uiPrefs().getBoolean(
                 "reon_tag_monitoring", false
-            ))
+            )
+
+    /** Apply the choice-list value (default off;
+     *  duty-cycled scan in the runtime, record 75).
+     *  Was a tap-toggle on the settings row until
+     *  0.18.25 (record 87). */
+    private fun setReonMonitoring(enabled: Boolean) {
         if (runtime != null) {
-            runtime?.setReonMonitoringEnabled(next)
+            runtime?.setReonMonitoringEnabled(enabled)
         } else {
             uiPrefs().edit()
-                .putBoolean("reon_tag_monitoring", next)
+                .putBoolean("reon_tag_monitoring", enabled)
                 .apply()
         }
         refreshReonSummary()
@@ -1068,40 +1355,73 @@ class MainActivity : Activity() {
             Log.i("AtomGadget", "nfc: read with empty uid; discarded")
             return
         }
+        // Ignore gates BEFORE the debounce (record 83
+        // #19), reading volatile mirrors on this binder
+        // thread: an ignored tap must not consume the
+        // anti-repeat window (a recording-edge tap used
+        // to mute a registered tag for 10 s), a re-read
+        // while the registration dialog is open must not
+        // replace it and eat the typed name, and a tap
+        // during alarm ringing must not put a dialog or
+        // TTS over stop/snooze.
+        val gate = NfcTag.tapGate(
+            resumed = resumed,
+            dialogShowing = anyDialogShowing,
+            alarmRinging = runtime?.ringingAlarm != null,
+            recordingOrCamera = screen == Screen.CAMERA ||
+                voiceRecording ||
+                runtime?.isRecordingActive() == true
+        )
+        if (gate != NfcTag.TapGate.PROCEED) {
+            Log.i("AtomGadget", "nfc: discarded ($gate)")
+            if (gate == NfcTag.TapGate.RECORDING_OR_CAMERA) {
+                runOnUiThread {
+                    Toast.makeText(
+                        this,
+                        "録音・カメラ中はNFCタグを無視しました",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+            return
+        }
         val entry = NfcTag.find(nfcEntries(), uid)
         val window = if (entry != null) {
             NfcTag.REGISTERED_DEBOUNCE_MS
         } else {
             NfcTag.UNREGISTERED_DEBOUNCE_MS
         }
-        if (!nfcDebounce.accept(uid, SystemClock.uptimeMillis(), window)) {
-            return // held tag / anti-repeat window
-        }
-        val count = nfcDebounce.count
-        val sameAsPrev = nfcDebounce.sameAsPrev
+        val accepted = nfcDebounce.accept(
+            uid, SystemClock.uptimeMillis(), window
+        ) ?: return // held tag / anti-repeat window
         val info = readNfcTag(tag, uid)
-        Log.i("AtomGadget", NfcTag.logLine(info, count, sameAsPrev))
+        Log.i(
+            "AtomGadget",
+            NfcTag.logLine(
+                info, accepted.count, accepted.sameAsPrev
+            )
+        )
         runOnUiThread {
             if (!resumed) return@runOnUiThread
-            noteInteraction()
-            hideScreensaver()
-            // Plan: taps during recording / camera are
-            // discarded, not queued (simple conflict rule).
-            if (screen == Screen.CAMERA || voiceRecording ||
-                runtime?.isRecordingActive() == true
-            ) {
-                Log.i("AtomGadget", "nfc: discarded (recording/camera)")
-                Toast.makeText(
-                    this, "録音・カメラ中はNFCタグを無視しました",
-                    Toast.LENGTH_SHORT
-                ).show()
+            // Re-check on the UI thread: a dialog or the
+            // alarm overlay may have come up between the
+            // binder-thread gate and here; never replace
+            // a showing dialog or interrupt ringing.
+            if (anyDialogShowing || alarmRingingShowing()) {
+                Log.i(
+                    "AtomGadget",
+                    "nfc: discarded (dialog/alarm on UI)"
+                )
                 return@runOnUiThread
             }
+            noteInteraction()
+            hideScreensaver()
             beepNfc()
             if (entry == null) {
                 showNfcEditDialog(
                     uidKey = NfcTag.uidKey(uid), existing = null,
-                    info = info, count = count, sameAsPrev = sameAsPrev
+                    info = info, count = accepted.count,
+                    sameAsPrev = accepted.sameAsPrev
                 )
             } else {
                 fireNfcTag(entry)
@@ -1197,8 +1517,9 @@ class MainActivity : Activity() {
 
     // ---- Area reminders (0.18.12, record 71) ----
     // Registry in ui prefs (same key the runtime monitor
-    // reads); every edit saves + asks the runtime to
-    // reconcile its subscription. Coordinates appear only
+    // reads); edits go through the runtime's serialized
+    // update (record 83 #17), which saves + reconciles
+    // the subscription. Coordinates appear only
     // in the edit dialog fields, never in logs or the list.
 
     private fun geofenceEntries(): List<Geofence.Entry> =
@@ -1206,22 +1527,42 @@ class MainActivity : Activity() {
             uiPrefs().getString("geofence_reminders", null)
         )
 
-    private fun saveGeofenceEntries(
-        entries: List<Geofence.Entry>
-    ) {
-        uiPrefs().edit()
-            .putString(
-                "geofence_reminders",
-                Geofence.serialize(entries)
-            )
-            .apply()
+    /**
+     * One registry edit (record 83 #17). With a runtime,
+     * the transform runs under the geofence monitor
+     * lock — the same lock fix evaluation and
+     * geofence.set/cancel use — instead of this screen
+     * doing its own read-modify-write on uiPrefs and
+     * losing (or clobbering) a concurrent update.
+     * Without a runtime the service is stopped, so no
+     * monitor/invoke writer exists and the direct
+     * prefs write is the only path. Returns the stored
+     * registry.
+     */
+    private fun mutateGeofenceEntries(
+        transform: (List<Geofence.Entry>) ->
+            List<Geofence.Entry>
+    ): List<Geofence.Entry> {
+        val rt = runtime
+        val updated = if (rt != null) {
+            rt.updateGeofences(transform)
+        } else {
+            transform(geofenceEntries()).also { entries ->
+                uiPrefs().edit()
+                    .putString(
+                        "geofence_reminders",
+                        Geofence.serialize(entries)
+                    )
+                    .apply()
+            }
+        }
         refreshGeofenceSummary()
         if (::geofenceList.isInitialized &&
             screen == Screen.GEOFENCE_LIST
         ) {
             rebuildGeofenceList()
         }
-        runtime?.refreshGeofence()
+        return updated
     }
 
     private fun refreshGeofenceSummary() {
@@ -1318,14 +1659,37 @@ class MainActivity : Activity() {
                 subtitle = Alarm.listSubtitle(e, format),
                 selected = false
             ) {
-                AlertDialog.Builder(this)
+                showTrackedDialog(
+                    AlertDialog.Builder(this)
                     .setTitle("アラームを取消")
                     .setMessage(
                         "${format(e.atMs)}『${e.label}』を" +
                             "取消しますか？"
                     )
                     .setPositiveButton("取消する") { _, _ ->
-                        runtime?.cancelAlarm(e.id)
+                        // Record 83 #14-3: with the service
+                        // stopped (runtime == null) this
+                        // used to no-op yet still toast
+                        // success. Cancel directly in prefs
+                        // + AlarmManager then; no runtime
+                        // means nothing is ringing and no
+                        // concurrent registry writer.
+                        val rt = runtime
+                        if (rt != null) {
+                            rt.cancelAlarm(e.id)
+                        } else {
+                            uiPrefs().edit()
+                                .putString(
+                                    "alarms",
+                                    Alarm.serialize(
+                                        Alarm.remove(
+                                            alarmEntries(), e.id
+                                        )
+                                    )
+                                )
+                                .apply()
+                            AlarmScheduler.cancel(this, e.id)
+                        }
                         Toast.makeText(
                             this, "アラームを取消しました",
                             Toast.LENGTH_SHORT
@@ -1334,7 +1698,7 @@ class MainActivity : Activity() {
                         rebuildAlarmList()
                     }
                     .setNegativeButton("戻る", null)
-                    .show()
+                )
             })
         }
     }
@@ -1349,18 +1713,43 @@ class MainActivity : Activity() {
         if (!::alarmRingingView.isInitialized) return
         if (entry == null) {
             alarmRingingView.visibility = View.GONE
+            // Record 83 #15: showWhenLocked/turnScreenOn
+            // are ringing-only. The manifest used to pin
+            // both true, so with a screen lock set the
+            // whole app (history/settings/token/camera)
+            // stayed reachable over the lock screen after
+            // ringing ended.
+            setShowWhenLocked(false)
+            setTurnScreenOn(false)
+            noteInteraction()
+            resumeAvatarVideo()
+            applyBrightness()
+            // Ringing over: a permission dialog deferred
+            // by an alarm cold start may go up now (#5).
+            maybeRequestDeferredPermissions()
             return
         }
         if (upsideActive) cancelUpside("alarm")
-        alarmRingingLabel.text = entry.label
+        // No dialog window may cover stop/snooze (#15).
+        dismissAllDialogs()
+        val waiting = runtime?.alarmWaitingCount() ?: 0
+        alarmRingingLabel.text = entry.label +
+            if (waiting > 0) {
+                "\n（ほかに${waiting}件待機中）"
+            } else {
+                ""
+            }
         alarmRingingTime.text = SimpleDateFormat(
             "HH:mm", Locale.JAPAN
         ).format(Date(entry.atMs))
         alarmRingingView.visibility = View.VISIBLE
         noteInteraction()
         hideScreensaver()
-        // Wake the display for the ringing screen
-        // (manifest turnScreenOn covers cold start).
+        pauseAvatarVideo()
+        applyBrightness()
+        // Wake the display for the ringing screen.
+        // Cold start sets these in onCreate/onNewIntent
+        // from the alarm extra, before the bind paints.
         setTurnScreenOn(true)
         setShowWhenLocked(true)
     }
@@ -1544,16 +1933,14 @@ class MainActivity : Activity() {
             .setNegativeButton("キャンセル", null)
         if (existing != null) {
             builder.setNeutralButton("削除") { _, _ ->
-                saveGeofenceEntries(
-                    Geofence.remove(
-                        geofenceEntries(), existing.id
-                    )
-                )
+                val after = mutateGeofenceEntries {
+                    Geofence.remove(it, existing.id)
+                }
                 Log.i(
                     "AtomGadget",
                     "geofence: deleted " +
                         "nameLen=${existing.name.length} " +
-                        "count=${geofenceEntries().size}"
+                        "count=${after.size}"
                 )
                 Toast.makeText(
                     this,
@@ -1597,9 +1984,15 @@ class MainActivity : Activity() {
                         ).show()
                         return@setOnClickListener
                     }
-                    val after = Geofence.upsert(
-                        geofenceEntries(), entry
-                    )
+                    // Upsert under the monitor lock
+                    // (#17); at the cap Geofence.upsert
+                    // returns the registry unchanged, so
+                    // the absence check below still
+                    // detects the refusal after the
+                    // (no-op) save.
+                    val after = mutateGeofenceEntries {
+                        Geofence.upsert(it, entry)
+                    }
                     if (existing == null &&
                         after.none { it.id == entry.id }
                     ) {
@@ -1611,7 +2004,6 @@ class MainActivity : Activity() {
                         ).show()
                         return@setOnClickListener
                     }
-                    saveGeofenceEntries(after)
                     Log.i(
                         "AtomGadget",
                         "geofence: " +
@@ -1644,7 +2036,7 @@ class MainActivity : Activity() {
                     dialog.dismiss()
                 }
         }
-        dialog.show()
+        showTrackedDialog(dialog)
     }
 
     /**
@@ -1725,7 +2117,7 @@ class MainActivity : Activity() {
                     ))
                     return
                 }
-                SettingChoiceRows.wifiSession(rt.wifiSessionUp())
+                SettingChoiceRows.wifiSession(rt.wifiLinkState())
             }
             SettingChoiceKind.REPLY_FONT_SIZE ->
                 SettingChoiceRows.fontSize(replyFontSize())
@@ -1798,6 +2190,20 @@ class MainActivity : Activity() {
                                 SystemTtsPrefs.DEFAULT_RATE
                             )
                         )
+                )
+            SettingChoiceKind.UPSIDE_ENABLED ->
+                SettingChoiceRows.onOff(
+                    upsideEnabled(),
+                    "ひっくり返すと演出して画面を回転" +
+                        "（自動回転ON時）",
+                    "演出しない（向きも維持）"
+                )
+            SettingChoiceKind.REON_MONITORING ->
+                SettingChoiceRows.onOff(
+                    reonMonitoringEnabled(),
+                    "TAGの広告を間欠スキャンして" +
+                        "温湿度を保持",
+                    "監視しない"
                 )
         }
         for (row in rows) {
@@ -1886,6 +2292,10 @@ class MainActivity : Activity() {
                     .putFloat("tts_rate", value).apply()
                 refreshTtsUi()
             }
+            SettingChoiceKind.UPSIDE_ENABLED ->
+                setUpsideEnabled(row.value == "on")
+            SettingChoiceKind.REON_MONITORING ->
+                setReonMonitoring(row.value == "on")
         }
         if (kind.stayOpen) {
             // Move the check in place; the sample preview
@@ -1981,6 +2391,15 @@ class MainActivity : Activity() {
         count: Int,
         sameAsPrev: Boolean?
     ) {
+        // A tap-originated registration (info != null)
+        // never replaces a showing dialog (#19): the
+        // held tag re-fires after the 2 s unregistered
+        // debounce and used to wipe the typed name.
+        // List edits (info == null) are explicit taps.
+        if (info != null && anyDialogShowing) return
+        // No演出 rotation under the registration dialog
+        // (#16); canFire also excludes it while showing.
+        if (upsideActive) cancelUpside("nfc dialog")
         val pad = dp(20)
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -2110,7 +2529,7 @@ class MainActivity : Activity() {
                     dialog.dismiss()
                 }
         }
-        dialog.show()
+        showTrackedDialog(dialog)
     }
 
     private fun readNfcTag(tag: Tag, uid: ByteArray): NfcTag.Info {
@@ -2280,6 +2699,7 @@ class MainActivity : Activity() {
         // long-press and vertical scrolls pass through; a
         // consumed flick swallows UP so no click fires under it.
         if (ev.action == MotionEvent.ACTION_UP && !flickConsumed &&
+            !alarmRingingShowing() &&
             (screen == Screen.MENU || screen == Screen.MAIN ||
                 screen == Screen.SETTINGS) &&
             !voiceRecording && avatarState != AvatarState.RECORDING
@@ -2291,6 +2711,14 @@ class MainActivity : Activity() {
             )
             if (target != null) {
                 flickConsumed = true
+                // Deliver ACTION_CANCEL to the child first
+                // (record 83 low): swallowing the UP alone
+                // left button pressed state / ScrollView
+                // drag state behind.
+                val cancel = MotionEvent.obtain(ev)
+                cancel.action = MotionEvent.ACTION_CANCEL
+                super.dispatchTouchEvent(cancel)
+                cancel.recycle()
                 showScreen(screenOf(target))
                 return true
             }
@@ -2329,7 +2757,21 @@ class MainActivity : Activity() {
     private fun startGadgetService() {
         val intent = Intent(this, GadgetService::class.java)
         startForegroundService(intent)
-        bindService(intent, connection, Context.BIND_AUTO_CREATE)
+        // Bind once (#5): re-entry (alarm onNewIntent /
+        // onResume retry, permission result, settings
+        // toggle) must not stack bindService calls on
+        // the same connection. A crashed-service binding
+        // also counts — startForegroundService above
+        // restarts the service and the system reconnects
+        // it. Already bound: refresh the ringing
+        // overlay instead.
+        if (!bindRequested) {
+            bindRequested = bindService(
+                intent, connection, Context.BIND_AUTO_CREATE
+            )
+        } else {
+            runtime?.let { showAlarmRinging(it.ringingAlarm) }
+        }
         // Optimistic summary until bind lands (connection
         // callback then refreshes to 開始中).
         if (::serviceStateView.isInitialized && runtime == null) {
@@ -2339,14 +2781,22 @@ class MainActivity : Activity() {
 
     private fun stopGadgetService() {
         runtime?.uiListener = null
-        if (bound) {
+        if (bindRequested) {
             unbindService(connection)
-            bound = false
+            bindRequested = false
         }
         runtime = null
+        // Manual stop ends any ringing in the runtime,
+        // but uiListener was just detached, so hide the
+        // overlay here; also drop a pending alarm extra
+        // so onResume does not resurrect the service
+        // the owner just stopped (#5).
+        intent?.removeExtra(AlarmScheduler.EXTRA_ID)
+        showAlarmRinging(null)
         stopService(Intent(this, GadgetService::class.java))
         statusView.text = "サービス停止中"
         wifiStateView.text = "未開始"
+        updateStateLabel(avatarState)
         tokenStateView.text =
             ConnectionSettings.tokenSummary(storedTokenLength())
         refreshServiceSummary()
@@ -2486,7 +2936,8 @@ class MainActivity : Activity() {
     // leaves the poster PNG up. All main-thread.
 
     private fun shouldPlayVideo(): Boolean =
-        resumed && screen == Screen.MAIN && !screensaverShowing
+        resumed && screen == Screen.MAIN &&
+            !screensaverShowing && !alarmRingingShowing()
 
     private fun showAvatarVideo(state: AvatarState) {
         if (!::avatarVideoViews.isInitialized) return
@@ -2828,6 +3279,72 @@ class MainActivity : Activity() {
     private fun upsideEnabled(): Boolean =
         uiPrefs().getBoolean("upside_enabled", true)
 
+    /** Apply the choice-list value. Was a tap-toggle on
+     *  the settings row until 0.18.25; a scroll mis-tap
+     *  left it OFF unnoticed (records 86/87). */
+    private fun setUpsideEnabled(enabled: Boolean) {
+        uiPrefs().edit()
+            .putBoolean("upside_enabled", enabled)
+            .apply()
+        Log.i("AtomGadget",
+            "upside: setting enabled=${upsideEnabled()}")
+        if (!enabled && upsideActive && !upsideManual) {
+            cancelUpside("setting off")
+        }
+        upsidePolicy.resetCandidate()
+        updateUpsideListener()
+        refreshUpsideSummaries()
+        evaluateUpside()
+    }
+
+    /**
+     * Run the orientation listener only while it can
+     * matter (record 83 low): resumed, setting ON,
+     * auto-rotation ON. The screensaver used to gate it
+     * too (0.18.22), but flipping the device while the
+     * idle clock showed then did nothing at all — no
+     * reading, no演出, no log (record 85). The listener
+     * now stays on under the screensaver and a flip
+     * wakes it via startUpside(). Disabling drops the
+     * last reading + candidate so a stale angle cannot
+     * fire the演出 on re-enable before a fresh reading
+     * lands.
+     */
+    private fun updateUpsideListener() {
+        val enabled = upsideEnabled()
+        val autoRotation = autoRotationOn()
+        val canDetect = upsideListener.canDetectOrientation()
+        val want = resumed && enabled && autoRotation
+        // Log the full gate state whenever it changes
+        // (record 86): the 0.18.23 diagnostic only logged
+        // on->off transitions, so a device whose setting
+        // was OFF from the start stayed silent — no
+        // listener, no blocked line (the last reading is
+        // -1 while disabled), nothing in logcat to tell
+        // setting OFF from a dead sensor.
+        val gate = "resumed=$resumed enabled=$enabled " +
+            "autoRotation=$autoRotation canDetect=$canDetect"
+        if (want && canDetect) {
+            upsideListener.enable()
+            upsideListenerOn = true
+            if (upsideGateLog != gate) {
+                upsideGateLog = gate
+                Log.i("AtomGadget",
+                    "upside: listener on $gate")
+            }
+        } else {
+            upsideListener.disable()
+            upsideListenerOn = false
+            if (upsideGateLog != gate) {
+                upsideGateLog = gate
+                Log.i("AtomGadget",
+                    "upside: listener off $gate")
+            }
+            lastOrientationDeg = -1
+            upsidePolicy.resetCandidate()
+        }
+    }
+
     private fun applyScreenOrientation(
         reverse: Boolean, reason: String
     ) {
@@ -2849,6 +3366,17 @@ class MainActivity : Activity() {
         refreshUpsideSummaries()
     }
 
+    /**
+     * Screens/states the演出 and the resume align must not
+     * rotate under (record 83 #16): camera, alarm ringing,
+     * NFC dialog, pairing approval.
+     */
+    private fun upsideBlocked(): Boolean =
+        screen == Screen.CAMERA || pairingConfirm ||
+            nfcDialog?.isShowing == true ||
+            (::alarmRingingView.isInitialized &&
+                alarmRingingView.visibility == View.VISIBLE)
+
     /** Sensor evaluation; also driven by the motion ticker
      *  because the listener only reports changes. */
     private fun evaluateUpside() {
@@ -2858,6 +3386,11 @@ class MainActivity : Activity() {
             if (now > upsideAlignDeadlineMs) {
                 upsideAlignPending = false
             } else {
+                // Blocked: keep the align pending until the
+                // deadline instead of rotating under the
+                // camera / alarm / dialog (#16); returning
+                // to MAIN inside the window still aligns.
+                if (upsideBlocked()) return
                 val target =
                     upsidePolicy.classify(lastOrientationDeg)
                 if (target != null) {
@@ -2870,11 +3403,41 @@ class MainActivity : Activity() {
                 return
             }
         }
+        // IDLE only (user decision, record 82), but the
+        // waking/touch faces are display overrides on an
+        // idle runtime: flipping right after screen-on
+        // (waking face, ~3 s) must still fire (record 85).
+        // The screensaver no longer blocks either; a flip
+        // wakes it (startUpside hides it).
         val canFire = screen == Screen.MAIN &&
-            !screensaverShowing && !pairingConfirm &&
-            avatarState == AvatarState.IDLE &&
+            !upsideBlocked() &&
+            (avatarState == AvatarState.IDLE ||
+                avatarState == AvatarState.WAKING ||
+                avatarState == AvatarState.TOUCH) &&
             runtimeAvatarState == AvatarState.IDLE &&
             autoRotationOn() && upsideEnabled()
+        if (!canFire) {
+            // Diagnostic (record 85): an opposite reading
+            // that cannot fire logs its gate state at most
+            // every 2 s, so a no-fire flip is explainable
+            // from logcat instead of silent.
+            val target = upsidePolicy.classify(lastOrientationDeg)
+            if (target != null && target != currentReverse() &&
+                now - upsideBlockedLogMs >= 2_000L
+            ) {
+                upsideBlockedLogMs = now
+                Log.i(
+                    "AtomGadget",
+                    "upside: blocked deg=$lastOrientationDeg " +
+                        "screen=$screen avatar=$avatarState " +
+                        "runtime=$runtimeAvatarState " +
+                        "screensaver=$screensaverShowing " +
+                        "blocked=${upsideBlocked()} " +
+                        "autoRotation=${autoRotationOn()} " +
+                        "enabled=${upsideEnabled()}"
+                )
+            }
+        }
         if (upsidePolicy.onOrientation(
                 lastOrientationDeg, now,
                 currentReverse(), canFire
@@ -2887,31 +3450,47 @@ class MainActivity : Activity() {
     private fun startUpside(manual: Boolean) {
         if (upsideActive) return
         val asset = AvatarState.UPSIDE_DOWN.videoAsset!!
-        var rotation: String? = null
-        try {
-            val retriever = MediaMetadataRetriever()
-            try {
-                assets.openFd(asset).use { fd ->
-                    retriever.setDataSource(
-                        fd.fileDescriptor, fd.startOffset, fd.length
-                    )
-                }
-                rotation = retriever.extractMetadata(
-                    MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION
-                )
-            } finally {
-                retriever.release()
-            }
-        } catch (e: Exception) {
-            Log.w("AtomGadget", "upside: metadata read failed", e)
-        }
         Log.i(
             "AtomGadget",
             "upside: start manual=$manual asset=$asset " +
-                "metadataRotation=$rotation " +
                 "requested=$requestedOrientation " +
                 "displayRotation=${windowManager.defaultDisplay.rotation}"
         )
+        // Diagnostic metadata read off the UI thread
+        // (record 83 low): the spike-era synchronous
+        // MediaMetadataRetriever load sat in the演出
+        // start path. The value only feeds this log.
+        Thread({
+            try {
+                val retriever = MediaMetadataRetriever()
+                val rotation = try {
+                    assets.openFd(asset).use { fd ->
+                        retriever.setDataSource(
+                            fd.fileDescriptor,
+                            fd.startOffset, fd.length
+                        )
+                    }
+                    retriever.extractMetadata(
+                        MediaMetadataRetriever
+                            .METADATA_KEY_VIDEO_ROTATION
+                    )
+                } finally {
+                    retriever.release()
+                }
+                Log.i(
+                    "AtomGadget",
+                    "upside: metadataRotation=$rotation asset=$asset"
+                )
+            } catch (e: Exception) {
+                Log.w(
+                    "AtomGadget",
+                    "upside: metadata read failed", e
+                )
+            }
+        }, "upside-metadata").also {
+            it.isDaemon = true
+            it.start()
+        }
         upsideActive = true
         upsideManual = manual
         noteInteraction()
@@ -3046,7 +3625,17 @@ class MainActivity : Activity() {
 
     private fun updateStateLabel(state: AvatarState) {
         if (!::stateLabelView.isInitialized) return
-        val base = state.labelJa
+        // Record 83 #6: while dark/working the label is
+        // the Wi-Fi summary (reason included), not a bare
+        // 未接続 / 接続中… that hid why. Other faces keep
+        // their own label.
+        val base = if (state == AvatarState.DARK ||
+            state == AvatarState.WORKING
+        ) {
+            runtime?.wifiMainLabelText ?: state.labelJa
+        } else {
+            state.labelJa
+        }
         // Queued sends (0.15.4) ride the state label:
         // 「考え中…・送信待ち2件」.
         val label = when {
@@ -3123,17 +3712,22 @@ class MainActivity : Activity() {
     private fun updateScreensaver(nowMs: Long) {
         if (!::screensaverView.isInitialized) return
         val should = resumed && screen == Screen.MAIN &&
-            ScreensaverPolicy.shouldShow(avatarState, nowMs, lastInteractionMs)
+            ScreensaverPolicy.shouldShow(
+                avatarState, nowMs, lastInteractionMs,
+                alarmRinging = alarmRingingShowing()
+            )
         if (should && !screensaverShowing) {
             screensaverShowing = true
             screensaverView.visibility = View.VISIBLE
             pauseAvatarVideo()
+            updateUpsideListener()
             Log.i("AtomGadget", "ui: screensaver on")
             applyBrightness()
         } else if (!should && screensaverShowing &&
-            avatarState != AvatarState.IDLE &&
-            avatarState != AvatarState.DARK &&
-            avatarState != AvatarState.WORKING
+            (alarmRingingShowing() ||
+                (avatarState != AvatarState.IDLE &&
+                    avatarState != AvatarState.DARK &&
+                    avatarState != AvatarState.WORKING))
         ) {
             hideScreensaver()
         }
@@ -3150,6 +3744,7 @@ class MainActivity : Activity() {
     private fun hideScreensaver() {
         if (!screensaverShowing) return
         screensaverShowing = false
+        updateUpsideListener()
         if (::screensaverView.isInitialized) {
             screensaverView.visibility = View.GONE
         }
@@ -3171,8 +3766,9 @@ class MainActivity : Activity() {
         if (!resumed) return
         // Settings/history stay readable; the dim-idle rule is
         // for the main screen (recording still wins).
-        val value = if (screen != Screen.MAIN &&
-            avatarState != AvatarState.RECORDING
+        val value = if (alarmRingingShowing() ||
+            (screen != Screen.MAIN &&
+                avatarState != AvatarState.RECORDING)
         ) {
             UiBrightness.ACTIVE
         } else {
@@ -3207,6 +3803,11 @@ class MainActivity : Activity() {
                 }
         }
         if (enabled) {
+            // Pairing approval outranks the演出 (#16):
+            // cancel first so applyEffectiveAvatar shows
+            // PAIRING, not UPSIDE_DOWN, and no watchdog
+            // rotation lands during approval.
+            if (upsideActive) cancelUpside("pairing")
             noteInteraction()
             hideScreensaver()
             if (screen != Screen.MAIN) showScreen(Screen.MAIN)
@@ -3364,7 +3965,8 @@ class MainActivity : Activity() {
                 showScreen(listReturnScreen)
             }
         }
-        AlertDialog.Builder(this)
+        showTrackedDialog(
+            AlertDialog.Builder(this)
             .setTitle("サイドチャット")
             .setMessage(
                 "対象チャットのID（session_id）を貼り付けてください。" +
@@ -3384,7 +3986,7 @@ class MainActivity : Activity() {
             }
             .setNeutralButton("メインに戻す") { _, _ -> apply("") }
             .setNegativeButton("キャンセル", null)
-            .show()
+        )
     }
 
     // ---------------------------------------------------------- camera (0.15.0)
@@ -3428,6 +4030,7 @@ class MainActivity : Activity() {
         cameraStatusView.text = "カメラ起動中…"
         cameraRecording = false
         refreshCameraControls()
+        applyCameraPreviewTransform()
         cameraCapture.listener = cameraListener
         cameraCapture.open(texture, cameraFrontFacing)
     }
@@ -3448,12 +4051,21 @@ class MainActivity : Activity() {
                 FrameLayout.LayoutParams(widthPx, heightPx).apply {
                     gravity = Gravity.CENTER
                 }
+            // Center moved with the resize; reapply the
+            // reverse-portrait transform after layout (#11).
+            cameraPreview.post { applyCameraPreviewTransform() }
             cameraStatusView.text =
                 if (frontFacing) "インカメラ" else "アウトカメラ"
         }
 
         override fun onPhoto(jpeg: ByteArray, width: Int, height: Int) {
             runOnUiThread {
+                // Re-check on the UI thread (record 83
+                // low): a callback queued before cancel /
+                // pause must not send the cancelled media.
+                if (!resumed || screen != Screen.CAMERA) {
+                    return@runOnUiThread
+                }
                 Log.i(
                     "AtomGadget",
                     "camera: photo ready jpeg=${jpeg.size}B ${width}x$height"
@@ -3474,6 +4086,9 @@ class MainActivity : Activity() {
         }
 
         override fun onRecordingStarted() = runOnUiThread {
+            if (!resumed || screen != Screen.CAMERA) {
+                return@runOnUiThread
+            }
             cameraRecording = true
             cameraRecordStartedAtMs = SystemClock.elapsedRealtime()
             refreshCameraControls()
@@ -3482,6 +4097,9 @@ class MainActivity : Activity() {
 
         override fun onVideo(mp4: ByteArray, durationMs: Long) {
             runOnUiThread {
+                if (!resumed || screen != Screen.CAMERA) {
+                    return@runOnUiThread
+                }
                 Log.i(
                     "AtomGadget",
                     "camera: video ready mp4=${mp4.size}B " +
@@ -3610,6 +4228,7 @@ class MainActivity : Activity() {
         Screen.MENU -> UiPage.MENU
         Screen.SETTINGS, Screen.LOG, Screen.NFC_LIST,
         Screen.GEOFENCE_LIST, Screen.REON_SCAN,
+        Screen.ALARM_LIST,
         Screen.SETTING_CHOICE, Screen.TOKEN_INPUT ->
             UiPage.SETTINGS
         // Picker is an overlay over its opening page.
@@ -3648,6 +4267,17 @@ class MainActivity : Activity() {
 
     private fun showScreen(next: Screen) {
         val previous = screen
+        // No dialog floats over the next screen (record
+        // 83 #23): e.g. an edit dialog left up while PTT
+        // or a flick moves screens. Same-screen calls
+        // (rebuilds) keep it.
+        if (previous != next) dismissAllDialogs()
+        // Leaving MAIN cancels the演出 (#16): otherwise the
+        // paused avatar video never completes and the 6 s
+        // watchdog rotates the screen mid-camera/settings.
+        if (next != Screen.MAIN && upsideActive) {
+            cancelUpside("screen $next")
+        }
         screen = next
         noteInteraction()
         hideScreensaver()
@@ -4718,7 +5348,9 @@ class MainActivity : Activity() {
 
                 override fun onSurfaceTextureSizeChanged(
                     surface: SurfaceTexture, width: Int, height: Int
-                ) = Unit
+                ) {
+                    applyCameraPreviewTransform()
+                }
 
                 override fun onSurfaceTextureDestroyed(
                     surface: SurfaceTexture
@@ -5031,19 +5663,13 @@ class MainActivity : Activity() {
         ttsRateView = settingRow(list, "読み上げ速度", "1.00×") {
             showSettingChoice(SettingChoiceKind.TTS_RATE)
         }
+        // Choice list, not a tap-toggle (0.18.25,
+        // record 87): scroll mis-taps flipped it OFF
+        // unnoticed (record 86).
         upsideSettingSummary = settingRow(
             list, "逆さ演出", ""
         ) {
-            uiPrefs().edit()
-                .putBoolean("upside_enabled", !upsideEnabled())
-                .apply()
-            if (!upsideEnabled() && upsideActive &&
-                !upsideManual) {
-                cancelUpside("setting off")
-            }
-            upsidePolicy.resetCandidate()
-            refreshUpsideSummaries()
-            evaluateUpside()
+            showSettingChoice(SettingChoiceKind.UPSIDE_ENABLED)
         }
         refreshUpsideSummaries()
         settingRow(list, "音声クレジット", "sanoTTS-jp（つくよみちゃん）")
@@ -5067,10 +5693,12 @@ class MainActivity : Activity() {
         refreshAlarmSummary()
 
         list.addView(sectionHeader("REON Tag"))
+        // Choice list, not a tap-toggle (0.18.25,
+        // record 87), same as the upside-down setting.
         reonStateView = settingRow(
             list, "温湿度の監視", "監視OFF・未受信"
         ) {
-            toggleReonMonitoring()
+            showSettingChoice(SettingChoiceKind.REON_MONITORING)
         }
         refreshReonSummary()
         settingRow(

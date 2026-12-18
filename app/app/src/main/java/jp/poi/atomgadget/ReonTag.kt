@@ -83,6 +83,29 @@ object ReonTag {
         else -> -1
     }
 
+    /** Formats whose layout is known (record 83 #9):
+     *  5 / 7 from rpp-web, 8 the owner's tag. Anything
+     *  else may be a foreign Sony payload that merely
+     *  matched the company-id scan filter, or a future
+     *  format whose identifier position is unknown. */
+    fun isKnownFormat(format: Int?): Boolean =
+        format == 5 || format == 7 || format == 8
+
+    /**
+     * Minimum decoded length of a complete packet of
+     * [format], or -1 when unknown. Format 5 / 7 run
+     * through the 6-byte address (rpp-web reads it at
+     * offset 21 / 16, so a real packet is at least
+     * that long; longer is fine); format 8 is the
+     * owner's 12-byte packet ending in battery.
+     */
+    fun minLength(format: Int?): Int = when (format) {
+        5 -> 27
+        7 -> 22
+        8 -> 12
+        else -> -1
+    }
+
     /** Temperature int16 LE/100 at offset 3 (record 76). */
     const val TEMPERATURE_OFFSET = 3
 
@@ -131,8 +154,11 @@ object ReonTag {
                 humidityPercent == other.humidityPercent &&
                 lightRaw == other.lightRaw &&
                 accelRaw == other.accelRaw &&
-                (address?.contentEquals(other.address ?: ByteArray(0))
-                    ?: (other.address == null))
+                // Nullable contentEquals (record 83 low):
+                // null vs empty is unequal in BOTH
+                // directions; the old Elvis form made
+                // empty-vs-null true one way only.
+                address.contentEquals(other.address)
         }
 
         override fun hashCode(): Int {
@@ -196,9 +222,19 @@ object ReonTag {
         return signed / 100.0
     }
 
-    /** True when this packet carries a usable reading. */
+    /**
+     * True when this packet carries a usable reading:
+     * plausible temperature/humidity in a known format
+     * at its full minimum length (record 83 #9). The
+     * scan filter is Sony-company-wide, so range checks
+     * alone let a foreign Sony payload that happens to
+     * decode into range pose as a reading and evict
+     * the real cache entry.
+     */
     fun hasReading(p: Parsed): Boolean =
-        p.temperatureC != null && p.humidityPercent != null
+        isKnownFormat(p.format) &&
+            p.decoded.size >= minLength(p.format) &&
+            p.temperatureC != null && p.humidityPercent != null
 
     /** One cached observation for reon.tag.read. */
     data class Reading(
@@ -244,15 +280,25 @@ object ReonTag {
         monitoringEnabled: Boolean,
         freshScanRequested: Boolean
     ): Map<String, Any?> {
+        // Monitoring off wins over any cached reading
+        // (record 83 #9): the cache is not cleared on
+        // toggle-off and the diagnostic scan screen
+        // feeds it too, so checking the cache first
+        // returned ok:true with a stale value while
+        // monitoring was disabled, against spec().
+        if (!monitoringEnabled) {
+            return linkedMapOf(
+                "ok" to false,
+                "error" to "monitoring_disabled",
+                "monitoring_enabled" to false,
+                "fresh_scan_requested" to freshScanRequested
+            )
+        }
         if (reading == null || !hasReading(reading.parsed)) {
             return linkedMapOf(
                 "ok" to false,
-                "error" to if (monitoringEnabled) {
-                    "no_reading_yet"
-                } else {
-                    "monitoring_disabled"
-                },
-                "monitoring_enabled" to monitoringEnabled,
+                "error" to "no_reading_yet",
+                "monitoring_enabled" to true,
                 "fresh_scan_requested" to freshScanRequested
             )
         }
@@ -314,11 +360,19 @@ object ReonTag {
      * Decoded hex with the address bytes replaced by XX.
      * Grouped 8 bytes per line with offset labels when
      * [multiline], else space-separated on one line.
+     * Unknown format: everything past firmware/format
+     * is XX (record 83 #9) — the address/serial
+     * position is unknown there, so showing the raw
+     * bytes in a log or on screen could print an
+     * identifier in full. Known format 8 carries no
+     * address, so its hex shows as-is.
      */
     fun maskedHex(p: Parsed, multiline: Boolean = true): String {
         val aOff = p.format?.let { addressOffset(it) } ?: -1
+        val known = isKnownFormat(p.format)
         fun tok(i: Int): String =
             if (aOff >= 0 && i in aOff until aOff + 6) "XX"
+            else if (!known && i >= 2) "XX"
             else "%02x".format(p.decoded[i].toInt() and 0xFF)
         if (!multiline) {
             return p.decoded.indices.joinToString(" ") { tok(it) }
@@ -444,5 +498,70 @@ object ReonTag {
         sb.append("int16 LE/100 候補: ")
             .append(if (c.isEmpty()) "なし" else c.joinToString(", "))
         return sb.toString()
+    }
+
+    // -------------------------------------------------- scan pacing (record 83 #18)
+    //
+    // Android throttles BLE scan starts (5 per 30 s per
+    // app since Android 7, enforced harder on 9): beyond
+    // it startScan fails with SCAN_FAILED_SCANNING_TOO_
+    // FREQUENTLY and scans silently return nothing for a
+    // while. The duty cycle alone (20 s on / 40 s off)
+    // never approaches that, but invoke kicks and
+    // settings toggles could. Cap ourselves below the
+    // platform limit and back off after failures.
+
+    /** Platform limit is 5 starts / 30 s; stay under it. */
+    const val MAX_SCAN_STARTS = 4
+    const val SCAN_START_WINDOW_MS = 30_000L
+
+    /**
+     * Sliding-window scan-start limiter. [tryAcquire]
+     * records the start and returns true when allowed;
+     * [retryAfterMs] says when the oldest start leaves
+     * the window. Caller supplies a monotonic clock and
+     * serializes calls (the monitor's lock).
+     */
+    class ScanStartLimiter(
+        private val maxStarts: Int = MAX_SCAN_STARTS,
+        private val windowMs: Long = SCAN_START_WINDOW_MS
+    ) {
+        private val starts = ArrayDeque<Long>()
+
+        private fun prune(nowMs: Long) {
+            while (starts.isNotEmpty() &&
+                nowMs - starts.first() >= windowMs
+            ) {
+                starts.removeFirst()
+            }
+        }
+
+        fun tryAcquire(nowMs: Long): Boolean {
+            prune(nowMs)
+            if (starts.size >= maxStarts) return false
+            starts.addLast(nowMs)
+            return true
+        }
+
+        /** Ms until a start slot frees; 0 when one is free. */
+        fun retryAfterMs(nowMs: Long): Long {
+            prune(nowMs)
+            if (starts.size < maxStarts) return 0L
+            return (starts.first() + windowMs - nowMs)
+                .coerceAtLeast(1L)
+        }
+    }
+
+    /**
+     * Pause after the [consecutiveFailures]-th scan
+     * failure (1-based): 40 s doubling to a 5 min cap,
+     * so a throttled/failed scanner is not retried into
+     * the platform limit. A successful start resets the
+     * count in the monitor.
+     */
+    fun scanFailureBackoffMs(consecutiveFailures: Int): Long {
+        if (consecutiveFailures <= 1) return 40_000L
+        val shift = minOf(consecutiveFailures - 1, 3)
+        return minOf(40_000L shl shift, 300_000L)
     }
 }

@@ -227,12 +227,14 @@ object CameraPhoto {
 
     /**
      * MediaRecorder orientation hint for a clip recorded at
-     * [displayDegrees]. Unlike the still path this is not
-     * mirrored for the front camera, so the sign does not
-     * flip: hint = sensor - display for both cameras (the
-     * Camera2Video sample's DEFAULT/INVERSE tables). In
-     * portrait this matches [rotationDegrees]; sideways the
-     * front camera differs.
+     * [displayDegrees]: same sign rule as the still path
+     * ([rotationDegrees]) — front sensor + display, back
+     * sensor - display (record 83 #22). The Camera2Video
+     * sample's INVERSE_ORIENTATIONS table this used to cite
+     * is for a 270-degree back camera, not the front one;
+     * with sensor - display for both, portrait and upside
+     * down coincidentally matched but sideways front clips
+     * came out 180 degrees upside down.
      *
      * Device evidence (0.15.2, back camera, sensor 90): the
      * chat player honors the hint — portrait with hint 90
@@ -242,11 +244,36 @@ object CameraPhoto {
      */
     fun videoOrientationHint(
         sensorOrientation: Int,
-        displayDegrees: Int
-    ): Int {
-        val raw = sensorOrientation - displayDegrees
-        return ((raw % 360) + 360) % 360
-    }
+        displayDegrees: Int,
+        frontFacing: Boolean
+    ): Int = rotationDegrees(
+        sensorOrientation, displayDegrees, frontFacing
+    )
+
+    /**
+     * Display-rotation degrees for a Surface.ROTATION_*
+     * value (0..3 quarter turns clockwise from natural).
+     * Seeds the camera's physical-orientation tracking at
+     * open time (record 83 #11): opening the camera while
+     * the screen is in reverse portrait (ROTATION_180)
+     * must start from 180, not 0, or a shutter before the
+     * first sensor reading (or while flat) is upside down.
+     */
+    fun displayDegreesFromSurfaceRotation(rotation: Int): Int =
+        ((rotation % 4) + 4) % 4 * 90
+
+    /**
+     * TextureView transform rotation for the camera preview
+     * at [displayDegrees] (record 83 #11). Camera2 +
+     * TextureView's implicit transform assumes ROTATION_0,
+     * so in reverse portrait the live preview is 180
+     * degrees upside down unless the view itself is rotated
+     * 180 around its center. The UI only ever sits at 0 or
+     * 180 (portrait / reverse portrait), so anything else
+     * needs no transform.
+     */
+    fun previewRotationDegrees(displayDegrees: Int): Int =
+        if (((displayDegrees % 360) + 360) % 360 == 180) 180 else 0
 
     /**
      * Next (dimension cap, quality) attempts for the compress

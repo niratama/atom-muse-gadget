@@ -99,10 +99,8 @@ object MiniJson {
             is String -> writeString(sb, v)
             is Boolean -> sb.append(if (v) "true" else "false")
             is Int, is Long -> sb.append(v.toString())
-            is Double -> {
-                if (v == Math.floor(v) && !v.isInfinite()) sb.append(v.toLong().toString())
-                else sb.append(v.toString())
-            }
+            is Double -> writeDouble(sb, v)
+            is Float -> writeDouble(sb, v.toDouble())
             is Map<*, *> -> {
                 sb.append('{')
                 var first = true
@@ -124,6 +122,32 @@ object MiniJson {
                 sb.append(']')
             }
             else -> throw IllegalArgumentException("cannot stringify ${v.javaClass}")
+        }
+    }
+
+    /**
+     * Numbers (record 83 low): NaN/Infinity have no JSON
+     * form — emitting them produced invalid JSON the
+     * peer then choked on, so refuse loudly instead. A
+     * huge integral Double must not saturate through
+     * toLong() into Long.MAX_VALUE; beyond the exact
+     * Long range it goes out in scientific notation,
+     * which is valid JSON. Float is accepted (it used
+     * to throw as an unknown type).
+     */
+    private fun writeDouble(sb: StringBuilder, v: Double) {
+        if (!v.isFinite()) {
+            throw IllegalArgumentException(
+                "cannot stringify non-finite number"
+            )
+        }
+        if (v == Math.floor(v) &&
+            v >= Long.MIN_VALUE.toDouble() &&
+            v < 9223372036854775808.0 // 2^63, first Double past Long.MAX
+        ) {
+            sb.append(v.toLong().toString())
+        } else {
+            sb.append(v.toString())
         }
     }
 

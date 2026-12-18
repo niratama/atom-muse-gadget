@@ -17,6 +17,7 @@ mkdir -p "$OUT"
   -jvm-target 1.8 \
   -d "$OUT/ui-test.jar" \
   "$SRC/AvatarState.kt" \
+  "$SRC/Resilience.kt" \
   "$SRC/UiState.kt" \
   "$SRC/SystemTtsPrefs.kt" \
   "$SRC/SanottsPrefs.kt" \

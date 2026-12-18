@@ -132,6 +132,78 @@ fun main() {
         SanottsPrefs.splitSentences("50%です。3.5倍です。") ==
             listOf("五十パーセントです。", "三点五倍です。"))
 
+    // Record 83 #21: currency unit must not leak past an
+    // alphanumeric amount onto the next number / sentence end.
+    check("currency alnum amount consumes unit",
+        SanottsPrefs.normalizeForSpeech("$50kを3人で") ==
+            "５０ｋドルを三人で")
+    check("currency alnum at end",
+        SanottsPrefs.normalizeForSpeech("予算は$50k") ==
+            "予算は５０ｋドル")
+    check("currency decimal no integer part",
+        SanottsPrefs.normalizeForSpeech("$.5") == "ゼロ点五ドル")
+
+    // Zero-padded clock hour; invalid minutes/seconds and
+    // digit-terminated forms are not times.
+    check("clock zero padded hour",
+        SanottsPrefs.normalizeForSpeech("08:30") == "八時三十分")
+    check("clock minute over 59 not a time",
+        SanottsPrefs.normalizeForSpeech("0:99") ==
+            "ゼロコロン九十九")
+    check("clock three digit minute not a time",
+        SanottsPrefs.normalizeForSpeech("1:100") == "一コロン百")
+    check("clock second over 59 not consumed",
+        SanottsPrefs.normalizeForSpeech("8:30:99") ==
+            "八時三十分コロン九十九")
+
+    // Commas group only in exact 3-digit groups.
+    check("comma list not grouped",
+        SanottsPrefs.normalizeForSpeech("1,2,3") == "一、二、三")
+    check("comma millions grouped",
+        SanottsPrefs.normalizeForSpeech("1,000,000円") == "百万円")
+    check("comma four digit tail not grouped",
+        SanottsPrefs.normalizeForSpeech("1,0000") == "一、ゼロ")
+
+    // Sign survives a leading decimal point.
+    check("negative no integer part",
+        SanottsPrefs.normalizeForSpeech("-.5") ==
+            "マイナスゼロ点五")
+
+    // Split boundary: a comma exactly at the cap must not
+    // produce a 61-char segment.
+    val commaAtCap = "あ".repeat(60) + "、" + "い".repeat(10)
+    val commaParts = SanottsPrefs.splitSentences(commaAtCap)
+    check("comma at cap bounded",
+        commaParts.all {
+            it.length <= SanottsPrefs.MAX_SEGMENT_CHARS
+        })
+    // Hard split never breaks a surrogate pair.
+    val emoji = "あ" + "😀".repeat(31)
+    val emojiParts = SanottsPrefs.splitSentences(emoji)
+    check("surrogate split bounded",
+        emojiParts.all {
+            it.length <= SanottsPrefs.MAX_SEGMENT_CHARS
+        })
+    check("surrogate split intact",
+        emojiParts.all {
+            !it.last().isHighSurrogate() &&
+                !it.first().isLowSurrogate()
+        })
+    check("surrogate split lossless",
+        emojiParts.joinToString("") == emoji)
+
+    // Asset extraction currency (record 83 low).
+    check("asset current same hash+length",
+        SanottsPrefs.assetCurrent(100, 100, "abc", "abc"))
+    check("asset stale hash re-extracts",
+        !SanottsPrefs.assetCurrent(100, 100, "old", "new"))
+    check("asset stale length re-extracts",
+        !SanottsPrefs.assetCurrent(90, 100, "abc", "abc"))
+    check("asset no stamp re-extracts",
+        !SanottsPrefs.assetCurrent(100, 100, null, "abc"))
+    check("asset empty extraction re-extracts",
+        !SanottsPrefs.assetCurrent(0, 0, "abc", "abc"))
+
     println("sanotts: $checks checks, failures=$failures")
     if (failures > 0) kotlin.system.exitProcess(1)
 }

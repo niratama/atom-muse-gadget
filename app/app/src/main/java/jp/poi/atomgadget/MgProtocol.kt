@@ -195,6 +195,90 @@ fun audioFramesPerNotification(
     return (minOf(mtu - 3, 512, maxNotifyBytes) / frameBytes).coerceAtLeast(1)
 }
 
+/**
+ * Shared link.invoke dispatch for both control paths
+ * (BLE here, Wi-Fi in WifiSession; record 83 #10).
+ * Validates the invoke id before any side effect and
+ * contains handler failures, so one bad invoke can
+ * neither run a command it cannot answer for nor
+ * tear down the session / drop the link.result.
+ */
+object LinkInvoke {
+    /**
+     * Runs [handler] for one link.invoke [msg] and
+     * returns the link.result JSON to send back, or
+     * null when the invoke must be dropped: a missing,
+     * empty, or non-string id cannot be correlated
+     * with a result, so the handler is not run at
+     * all (no alarm.set / geofence.set side effects
+     * behind an unanswerable invoke). A handler
+     * exception — or a payload MiniJson cannot
+     * serialise — becomes ok:false with the exception
+     * class only (messages may carry paths/values).
+     * [log] receives one line per invoke, unprefixed;
+     * callers add their transport prefix.
+     */
+    fun resultJson(
+        msg: Map<String, Any?>,
+        handler: (String, Map<String, Any?>) -> Any?,
+        log: (String) -> Unit
+    ): String? {
+        val name = msg["command"] as? String ?: ""
+        val invokeId = (msg["id"] as? String)
+            ?.takeIf { it.isNotEmpty() }
+        if (invokeId == null) {
+            log(
+                "link.invoke command=$name dropped: " +
+                    "missing/invalid id"
+            )
+            return null
+        }
+        @Suppress("UNCHECKED_CAST")
+        val params = msg["params"] as? Map<String, Any?>
+            ?: emptyMap()
+        return try {
+            val payload = handler(name, params)
+            val result = if (payload != null) {
+                linkedMapOf<String, Any?>(
+                    "method" to "link.result",
+                    "id" to invokeId,
+                    "ok" to true,
+                    "payload" to payload
+                )
+            } else {
+                linkedMapOf<String, Any?>(
+                    "method" to "link.result",
+                    "id" to invokeId,
+                    "ok" to false,
+                    "error" to "no command named $name"
+                )
+            }
+            val json = MiniJson.stringify(result)
+            log(
+                "link.invoke command=$name -> " +
+                    "link.result ok=${payload != null}"
+            )
+            json
+        } catch (e: Exception) {
+            log(
+                "link.invoke command=$name -> " +
+                    "link.result ok=false " +
+                    "error=handler failed: " +
+                    e.javaClass.simpleName
+            )
+            MiniJson.stringify(
+                linkedMapOf<String, Any?>(
+                    "method" to "link.result",
+                    "id" to invokeId,
+                    "ok" to false,
+                    "error" to "handler failed: " +
+                        e.javaClass.simpleName
+                )
+            )
+        }
+    }
+}
+
 class MgConnection(
     private val nodeId: String,
     private val mtu: () -> Int,
@@ -1597,26 +1681,19 @@ class MgConnection(
             log("mg: /link-control message method=${msg["method"]} (no answer)")
             return
         }
-        val name = msg["command"] as? String ?: ""
-        @Suppress("UNCHECKED_CAST")
-        val params = msg["params"] as? Map<String, Any?>
-            ?: emptyMap()
-        val payload = invokeHandler(name, params)
-        val result = if (payload != null) {
-            linkedMapOf<String, Any?>(
-                "method" to "link.result", "id" to msg["id"], "ok" to true, "payload" to payload
-            )
-        } else {
-            linkedMapOf<String, Any?>(
-                "method" to "link.result", "id" to msg["id"], "ok" to false,
-                "error" to "no command named $name"
-            )
-        }
-        log("mg: link.invoke command=$name -> link.result ok=${payload != null}")
+        // Id validation + handler try/catch live in
+        // LinkInvoke (record 83 #10): an invalid id
+        // drops the invoke unrun, a handler failure
+        // still answers ok:false instead of losing
+        // the link.result.
+        val resultJson = LinkInvoke.resultJson(
+            msg, invokeHandler
+        ) { log("mg: $it") } ?: return
         outq.addLast(
             MgProto.requestEnvelope(
                 MgProto.bodyChunkFrame(
-                    CTRL_STREAM_ID, MgProto.controlMessage(MiniJson.stringify(result))
+                    CTRL_STREAM_ID,
+                    MgProto.controlMessage(resultJson)
                 )
             )
         )

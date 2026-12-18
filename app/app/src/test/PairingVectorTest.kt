@@ -226,6 +226,45 @@ fun main(args: Array<String>) {
         }
     }
 
+    // MiniJson numbers (record 83 low).
+    check(
+        "minijson float",
+        MiniJson.stringify(mapOf("v" to 1.5f)) == "{\"v\":1.5}"
+    )
+    check(
+        "minijson huge double not saturated",
+        MiniJson.stringify(1e30) == "1.0E30" &&
+            MiniJson.parse(MiniJson.stringify(1e30)) == 1e30
+    )
+    check(
+        "minijson integral double",
+        MiniJson.stringify(42.0) == "42"
+    )
+    check(
+        "minijson long max boundary",
+        MiniJson.stringify(9223372036854775807.0) ==
+            "9.223372036854776E18"
+    )
+    for (bad in listOf(
+        Double.NaN, Double.POSITIVE_INFINITY,
+        Double.NEGATIVE_INFINITY
+    )) {
+        var threw = false
+        try {
+            MiniJson.stringify(mapOf("v" to bad))
+        } catch (e: IllegalArgumentException) {
+            threw = true
+        }
+        check("minijson non-finite refused $bad", threw)
+    }
+    var floatThrew = false
+    try {
+        MiniJson.stringify(Float.NaN)
+    } catch (e: IllegalArgumentException) {
+        floatThrew = true
+    }
+    check("minijson float nan refused", floatThrew)
+
     println("----")
     println("$checks checks, $failures failures")
     if (failures > 0) kotlin.system.exitProcess(1)

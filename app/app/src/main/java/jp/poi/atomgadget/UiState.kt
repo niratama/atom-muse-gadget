@@ -221,8 +221,15 @@ object ScreensaverPolicy {
     fun shouldShow(
         state: AvatarState,
         nowMs: Long,
-        lastInteractionMs: Long
+        lastInteractionMs: Long,
+        alarmRinging: Boolean = false
     ): Boolean {
+        // Record 83 #15: the ring timeout (5 min) is
+        // longer than the idle delay (2 min), so without
+        // this exclusion the screensaver dimmed over the
+        // ringing screen and swallowed the first tap on
+        // stop/snooze.
+        if (alarmRinging) return false
         val quiet = state == AvatarState.IDLE ||
             state == AvatarState.DARK ||
             state == AvatarState.WORKING
@@ -554,7 +561,14 @@ enum class SettingChoiceKind(
     TTS_ENGINE("読み上げエンジン", false),
     TTS_VOICE("システム声", true),
     TTS_PITCH("声の高さ", true),
-    TTS_RATE("読み上げ速度", true)
+    TTS_RATE("読み上げ速度", true),
+    // ON/OFF rows that used to toggle on the settings row
+    // itself (0.18.25, record 87): a scroll mis-tap could
+    // silently flip them (the upside-down setting was
+    // found OFF with no memory of changing it, record
+    // 86), so they open the same choice list as TTS on/off.
+    UPSIDE_ENABLED("逆さ演出", false),
+    REON_MONITORING("温湿度の監視", false)
 }
 
 /** One row of a settings selection list (0.18.10). */
@@ -594,16 +608,24 @@ object SettingChoiceRows {
      * supervisor owns reconnect; forget/unpair stops it),
      * so this is a single honest action row instead of a
      * fake on/off. Checked while connected; tapping then
-     * asks the supervisor to reconnect.
+     * asks the supervisor to reconnect. The subtitle is
+     * the structured-state summary (record 83 #6):
+     * reconnecting shows attempt / reason / next retry,
+     * disconnected shows why, instead of a bare
+     * "start the session" that hid a DNS failure.
      */
-    fun wifiSession(up: Boolean): List<SettingChoiceRow> = listOf(
-        SettingChoiceRow(
-            if (up) "再接続する" else "接続する",
-            if (up) "現在接続中です（PTTはボイスメモ）"
-            else "Wi-Fiセッションを開始します",
-            up, "start"
+    fun wifiSession(
+        state: WifiLinkState
+    ): List<SettingChoiceRow> {
+        val up = state is WifiLinkState.Up
+        return listOf(
+            SettingChoiceRow(
+                if (up) "再接続する" else "接続する",
+                WifiLinkStates.summaryJa(state),
+                up, "start"
+            )
         )
-    )
+    }
 
     fun fontSize(current: ReplyFontSize): List<SettingChoiceRow> =
         ReplyFontSize.values().map { size ->
@@ -647,13 +669,16 @@ object SettingChoiceRows {
      * Default voice first, then the engine's Japanese
      * voices in stable order. A stored name the engine no
      * longer offers resolves to (and checks) the default.
-     * Empty [jaVoiceNames] = not known yet, no rows.
+     * Empty [jaVoiceNames] = engine reported no Japanese
+     * voices (record 83 low): the default row alone is
+     * still offered, so 「既定」 stays selectable instead
+     * of an empty / forever-loading list. (Not-known-yet
+     * is the caller's null, handled before this.)
      */
     fun voice(
         currentName: String?,
         jaVoiceNames: List<String>
     ): List<SettingChoiceRow> {
-        if (jaVoiceNames.isEmpty()) return emptyList()
         val resolved = SystemTtsPrefs.resolveVoice(
             currentName, jaVoiceNames
         )

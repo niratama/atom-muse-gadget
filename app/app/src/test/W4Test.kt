@@ -245,6 +245,306 @@ fun notifySignalTests() {
     val ok = sig.awaitChange(150) { true }
     val elapsed = System.currentTimeMillis() - t2
     check("signal: timeout bounds the wait", ok && elapsed in 100..2_000)
+
+    // Interrupt (record 83 low): returns false AND the
+    // interrupt flag wait() cleared is restored.
+    Thread.currentThread().interrupt()
+    val interrupted = sig.awaitChange(5_000) { true }
+    check("signal: interrupt returns false", !interrupted)
+    check("signal: interrupt flag restored",
+        Thread.interrupted()) // also clears it again
+}
+
+private fun wifiLinkStateTests() {
+    // Record 83 #6: structured state + failure
+    // classification. The 2026-12-16 shape: DNS failure
+    // during backoff must read as reconnecting with the
+    // reason, never as connecting.
+    check("wifi: DNS classified",
+        WifiLinkStates.classifyFailure(
+            java.net.UnknownHostException("api.muse.ai")
+        ) == WifiFailureReason.DNS)
+    check("wifi: wrapped DNS classified",
+        WifiLinkStates.classifyFailure(
+            java.io.IOException(
+                "wrap",
+                java.net.UnknownHostException("api.muse.ai")
+            )
+        ) == WifiFailureReason.DNS)
+    check("wifi: timeout classified",
+        WifiLinkStates.classifyFailure(
+            java.net.SocketTimeoutException("read timed out")
+        ) == WifiFailureReason.TIMEOUT)
+    check("wifi: connect refused is network",
+        WifiLinkStates.classifyFailure(
+            java.net.ConnectException("refused")
+        ) == WifiFailureReason.NETWORK)
+    check("wifi: socket reset is network",
+        WifiLinkStates.classifyFailure(
+            java.net.SocketException("reset")
+        ) == WifiFailureReason.NETWORK)
+    check("wifi: EOF is network",
+        WifiLinkStates.classifyFailure(
+            java.io.EOFException()
+        ) == WifiFailureReason.NETWORK)
+    check("wifi: other is unknown",
+        WifiLinkStates.classifyFailure(
+            IllegalStateException("x")
+        ) == WifiFailureReason.UNKNOWN)
+    check("wifi: http 401/403 auth",
+        WifiLinkStates.classifyHttpStatus(401) ==
+            WifiFailureReason.AUTH &&
+            WifiLinkStates.classifyHttpStatus(403) ==
+            WifiFailureReason.AUTH)
+    check("wifi: http 503 server",
+        WifiLinkStates.classifyHttpStatus(503) ==
+            WifiFailureReason.SERVER)
+    check("wifi: http none is network",
+        WifiLinkStates.classifyHttpStatus(null) ==
+            WifiFailureReason.NETWORK &&
+            WifiLinkStates.classifyHttpStatus(-1) ==
+            WifiFailureReason.NETWORK)
+
+    // WORKING face only while an attempt is in flight:
+    // not during the retry wait, not when disconnected
+    // (incl. network lost), not when up.
+    check("wifi: connecting face only for Connecting",
+        WifiLinkStates.isConnectingFace(
+            WifiLinkState.Connecting
+        ) && !WifiLinkStates.isConnectingFace(
+            WifiLinkState.Reconnecting(
+                3, 20, WifiFailureReason.DNS, 20_000
+            )
+        ) && !WifiLinkStates.isConnectingFace(
+            WifiLinkState.Disconnected(
+                WifiFailureReason.NETWORK
+            )
+        ) && !WifiLinkStates.isConnectingFace(
+            WifiLinkState.Up
+        ))
+
+    // Summaries carry attempt / reason / next retry.
+    val retry = WifiLinkStates.summaryJa(
+        WifiLinkState.Reconnecting(
+            3, 20, WifiFailureReason.DNS, 20_000
+        )
+    )
+    check("wifi: reconnecting summary",
+        retry.contains("DNS失敗") &&
+            retry.contains("3/20") &&
+            retry.contains("20秒後") &&
+            !retry.startsWith("接続中"))
+    check("wifi: reconnecting now summary",
+        WifiLinkStates.summaryJa(
+            WifiLinkState.Reconnecting(
+                1, 20, WifiFailureReason.TIMEOUT, 0
+            )
+        ).contains("まもなく再試行"))
+    check("wifi: up summary",
+        WifiLinkStates.summaryJa(WifiLinkState.Up)
+            .contains("接続中"))
+    check("wifi: connecting summary",
+        WifiLinkStates.summaryJa(WifiLinkState.Connecting)
+            .startsWith("接続中…"))
+    check("wifi: auth summary says re-pair",
+        WifiLinkStates.summaryJa(
+            WifiLinkState.Disconnected(WifiFailureReason.AUTH)
+        ).contains("再ペアリング"))
+    check("wifi: no-creds summary",
+        WifiLinkStates.summaryJa(
+            WifiLinkState.Disconnected(
+                WifiFailureReason.NO_CREDENTIALS
+            )
+        ).contains("認証情報なし"))
+    check("wifi: stopped summary is not-started",
+        WifiLinkStates.summaryJa(
+            WifiLinkState.Disconnected(
+                WifiFailureReason.STOPPED
+            )
+        ) == "未開始")
+    check("wifi: network-lost summary",
+        WifiLinkStates.summaryJa(
+            WifiLinkState.Disconnected(
+                WifiFailureReason.NETWORK
+            )
+        ).contains("ネットワーク切断"))
+
+    // Main-screen label: hidden when up, reason otherwise.
+    check("wifi: main label hidden when up",
+        WifiLinkStates.mainLabelJa(WifiLinkState.Up) == null)
+    check("wifi: main label connecting",
+        WifiLinkStates.mainLabelJa(
+            WifiLinkState.Connecting
+        ) == "接続中…")
+    check("wifi: main label reconnecting has reason",
+        WifiLinkStates.mainLabelJa(
+            WifiLinkState.Reconnecting(
+                3, 20, WifiFailureReason.DNS, 20_000
+            )
+        ) == "未接続（DNS失敗・再試行待ち）")
+    check("wifi: main label disconnected has reason",
+        WifiLinkStates.mainLabelJa(
+            WifiLinkState.Disconnected(WifiFailureReason.AUTH)
+        ) == "未接続（認証失敗）")
+    check("wifi: main label stopped is plain",
+        WifiLinkStates.mainLabelJa(
+            WifiLinkState.Disconnected(
+                WifiFailureReason.STOPPED
+            )
+        ) == "未接続")
+
+    // Auth / no-credentials exit: network return must not
+    // wake or start the supervisor (manual start only),
+    // whether it is still winding down or already gone.
+    check("net: manual-restart-only blocks wake",
+        W4Policy.networkAction(
+            available = true, setUp = true,
+            supervisorRunning = true, sessionUp = false,
+            manualRestartOnly = true
+        ) == W4Policy.NetworkAction.NONE)
+    check("net: manual-restart-only blocks start",
+        W4Policy.networkAction(
+            available = true, setUp = true,
+            supervisorRunning = false, sessionUp = false,
+            manualRestartOnly = true
+        ) == W4Policy.NetworkAction.NONE)
+    check("net: give-up still restarts on network return",
+        W4Policy.networkAction(
+            available = true, setUp = true,
+            supervisorRunning = false, sessionUp = false,
+            manualRestartOnly = false
+        ) == W4Policy.NetworkAction.START)
+}
+
+private fun bleLifecycleGateTests() {
+    // Record 83 #12: BLE lifecycle TOCTOU. The gate is
+    // the atomic started/serverOpen/generation state;
+    // GadgetRuntime inserts into its connection map only
+    // through register() and destroys it under gate.lock,
+    // modelled here with a plain map.
+    val gate = BleLifecycleGate()
+    val conns = mutableMapOf<String, String>()
+    fun connFor(addr: String, gen: Long? = null): String? =
+        gate.register(gen) { conns.getOrPut(addr) { "conn-$addr" } }
+    fun teardown() {
+        synchronized(gate.lock) {
+            gate.markServerClosed()
+            conns.clear()
+        }
+    }
+
+    // Before start: nothing opens, nothing registers.
+    check("ble gate: cannot open before start",
+        !gate.canOpenServer(serverPresent = false))
+    check("ble gate: no capture before start",
+        gate.captureGeneration() == null)
+    check("ble gate: register refused before start",
+        connFor("AA") == null && conns.isEmpty())
+    check("ble gate: stop before start is a no-op",
+        !gate.markStopped())
+
+    check("ble gate: first start wins", gate.markStarted())
+    check("ble gate: repeated start is a no-op",
+        !gate.markStarted())
+    // Started but server not open yet (adapter off /
+    // opening): registration still refused.
+    check("ble gate: register refused while server closed",
+        connFor("AA") == null && conns.isEmpty())
+    check("ble gate: can open once started, no server",
+        gate.canOpenServer(serverPresent = false))
+    check("ble gate: cannot open over a live server",
+        !gate.canOpenServer(serverPresent = true))
+
+    gate.markServerOpen()
+    val gen1 = gate.captureGeneration()
+    check("ble gate: capture while open", gen1 != null)
+    check("ble gate: register while open",
+        connFor("AA", gen1) == "conn-AA" && conns.size == 1)
+    check("ble gate: generation live while open",
+        gen1 != null && gate.isGenerationLive(gen1))
+
+    // Adapter-off teardown clears the map; a write task
+    // queued before it (stamped gen1) must not resurrect
+    // the connection afterwards — the zombie/WakeLock
+    // leak shape.
+    teardown()
+    check("ble gate: teardown clears conns", conns.isEmpty())
+    check("ble gate: queued task refused after teardown",
+        connFor("AA", gen1) == null && conns.isEmpty())
+    check("ble gate: unstamped register refused after teardown",
+        connFor("AA") == null && conns.isEmpty())
+    check("ble gate: old generation not live after teardown",
+        gen1 != null && !gate.isGenerationLive(gen1))
+    check("ble gate: no capture after teardown",
+        gate.captureGeneration() == null)
+
+    // Re-open (adapter back on): serverOpen is true
+    // again, but the dead run's stamp still must not
+    // register; fresh work in the new generation does.
+    gate.markServerOpen()
+    val gen2 = gate.captureGeneration()
+    check("ble gate: reopen bumps generation",
+        gen2 != null && gen2 != gen1)
+    check("ble gate: dead-run task refused after reopen",
+        connFor("AA", gen1) == null && conns.isEmpty())
+    check("ble gate: fresh register after reopen",
+        connFor("BB", gen2) == "conn-BB" && conns.size == 1)
+
+    // stop(): the gate closes atomically, so a queued
+    // retryBle/REOPEN cannot re-open and no task can
+    // register, even before stop()'s destroy runs.
+    check("ble gate: stop wins once", gate.markStopped())
+    check("ble gate: repeated stop is a no-op",
+        !gate.markStopped())
+    check("ble gate: cannot open after stop",
+        !gate.canOpenServer(serverPresent = false))
+    check("ble gate: register refused after stop",
+        connFor("CC", gen2) == null)
+    check("ble gate: capture refused after stop",
+        gate.captureGeneration() == null)
+    check("ble gate: generation dead after stop",
+        gen2 != null && !gate.isGenerationLive(gen2))
+    // markServerOpen after stop (a startBle that lost
+    // the race) must not resurrect serverOpen.
+    gate.markServerOpen()
+    check("ble gate: server stays closed after stop",
+        !gate.serverOpen)
+
+    // Race shape: registrations hammering while teardown
+    // runs under the lock. Whatever interleaving wins,
+    // once teardown has completed no registration may
+    // land in the cleared map afterwards.
+    val raceGate = BleLifecycleGate()
+    raceGate.markStarted()
+    raceGate.markServerOpen()
+    val raceGen = raceGate.captureGeneration()
+    val raceConns = mutableMapOf<String, Int>()
+    val stopFlag = java.util.concurrent.atomic.AtomicBoolean(false)
+    val workers = (1..4).map { n ->
+        Thread {
+            var i = 0
+            while (!stopFlag.get()) {
+                raceGate.register(raceGen) {
+                    synchronized(raceConns) {
+                        raceConns["w$n-${i++}"] = i
+                    }
+                }
+            }
+        }.apply { start() }
+    }
+    Thread.sleep(50)
+    synchronized(raceGate.lock) {
+        raceGate.markServerClosed()
+        synchronized(raceConns) { raceConns.clear() }
+    }
+    // Let the workers run against the closed gate, then
+    // stop them: the map must still be empty.
+    Thread.sleep(50)
+    stopFlag.set(true)
+    workers.forEach { it.join(2_000) }
+    check("ble gate: no zombie registration races teardown",
+        synchronized(raceConns) { raceConns.isEmpty() } &&
+            workers.none { it.isAlive })
 }
 
 fun main() {
@@ -256,6 +556,8 @@ fun main() {
     pttTests()
     tokenKeyTests()
     notifySignalTests()
+    wifiLinkStateTests()
+    bleLifecycleGateTests()
     println("W4Test: checks=$checks failures=$failures")
     if (failures > 0) exitProcess(1)
 }

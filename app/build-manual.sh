@@ -5,8 +5,13 @@
 # by the sandbox network policy ("other_tcp" denied), so Gradle cannot run at
 # all. This script performs the same steps directly:
 #   kotlinc -> d8 -> aapt2 link -> zipalign -> apksigner (debug key)
-# The Gradle project files are kept intact; on a machine where the Gradle
-# daemon can run, `./gradlew assembleDebug` should work as usual.
+# The Gradle project files are kept in sync as far as they go
+# (record 83 #24: version, lc3-kotlin sources, sanotts assets),
+# but there is no gradlew wrapper and no CMake/NDK config, so
+# Gradle cannot build libsanotts.so and is NOT a working
+# alternative build. This script is the canonical build;
+# keep --version-code/--version-name below in sync with
+# app/app/build.gradle.kts when bumping.
 set -euo pipefail
 
 export JAVA_HOME="${JAVA_HOME:-$HOME/tools/jdk-17.0.21.1+2}"
@@ -114,7 +119,7 @@ CLANG="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-cl
   --manifest "$APP_DIR/app/src/main/AndroidManifest.xml" \
   -A "$BUILD/assets" \
   --min-sdk-version 28 --target-sdk-version 28 \
-  --version-code 95 --version-name 0.18.21 \
+  --version-code 99 --version-name 0.18.25 \
   "$BUILD/res.zip"
 
 # 3) dex

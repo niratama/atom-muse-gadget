@@ -12,6 +12,7 @@ import android.content.pm.PackageManager
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelUuid
+import android.os.SystemClock
 
 /**
  * Android side of reon.tag.read (0.18.15, record 75).
@@ -44,7 +45,15 @@ import android.os.ParcelUuid
 class ReonTagMonitor(
     private val appContext: Context,
     private val log: (String) -> Unit,
-    private val isEnabled: () -> Boolean
+    private val isEnabled: () -> Boolean,
+    /**
+     * Steady-state duty-cycle lines (record 83 low):
+     * window start/stop and the per-cycle refusal
+     * reasons repeat every minute while monitoring and
+     * filled the 40-line in-app log ring in ~20 min, so
+     * they go to logcat (Log.d) only, not the ring.
+     */
+    private val debugLog: (String) -> Unit = {}
 ) {
     companion object {
         /** Scan window length per duty cycle. */
@@ -59,25 +68,43 @@ class ReonTagMonitor(
     }
 
     private val handler = Handler(Looper.getMainLooper())
+
+    // Every field below is guarded by this object's
+    // monitor (record 83 #18): refresh/stop/kick arrive
+    // on service/UI/invoke threads, scan results and
+    // failures on binder threads, windowEnd/cycleStart
+    // on the main looper. Unsynchronized, a windowEnd
+    // racing stop() could re-post cycleStart after the
+    // callbacks were removed (scan leak after monitoring
+    // off), kickFreshScan could double-schedule against
+    // windowEnd, and onParsed from the monitor and the
+    // diagnostic screen could interleave count/cache.
     private var scanner: BluetoothLeScanner? = null
     private var scanning = false
     private var cycling = false
     private var count = 0
     private var lastParsed: ReonTag.Parsed? = null
+    private var consecutiveFailures = 0
+    private val startLimiter = ReonTag.ScanStartLimiter()
 
     @Volatile
     var latest: ReonTag.Reading? = null
         private set
 
     private val windowEnd = Runnable {
-        stopScan("window end")
-        if (cycling) {
-            handler.postDelayed(cycleStart, PAUSE_MS)
+        synchronized(this@ReonTagMonitor) {
+            // Stop/disable may have landed while this
+            // was queued: end the window but never
+            // schedule another cycle (#18).
+            stopScanLocked("window end")
+            if (cycling) scheduleNextLocked(PAUSE_MS)
         }
     }
 
     private val cycleStart = Runnable {
-        if (cycling) startWindow("duty cycle")
+        synchronized(this@ReonTagMonitor) {
+            if (cycling) startWindowLocked("duty cycle")
+        }
     }
 
     private val callback = object : ScanCallback() {
@@ -94,9 +121,24 @@ class ReonTagMonitor(
         }
 
         override fun onScanFailed(errorCode: Int) {
-            log("reon: background scan failed code=$errorCode")
             synchronized(this@ReonTagMonitor) {
                 scanning = false
+                // Cancel the window timer too (#18): left
+                // armed, it fired later and scheduled a
+                // second cycleStart alongside the backoff
+                // retry below.
+                handler.removeCallbacks(windowEnd)
+                consecutiveFailures++
+                val backoff = ReonTag.scanFailureBackoffMs(
+                    consecutiveFailures
+                )
+                log(
+                    "reon: background scan failed " +
+                        "code=$errorCode " +
+                        "failures=$consecutiveFailures " +
+                        "retryIn=${backoff / 1000}s"
+                )
+                if (cycling) scheduleNextLocked(backoff)
             }
         }
     }
@@ -121,7 +163,7 @@ class ReonTagMonitor(
         log("reon: monitoring enabled (duty cycle " +
             "${WINDOW_MS / 1000}s scan / " +
             "${PAUSE_MS / 1000}s pause)")
-        startWindow("monitoring enabled")
+        startWindowLocked("monitoring enabled")
     }
 
     /** Service stop: end the cycle and any window. */
@@ -135,7 +177,7 @@ class ReonTagMonitor(
         cycling = false
         handler.removeCallbacks(windowEnd)
         handler.removeCallbacks(cycleStart)
-        stopScan(reason)
+        stopScanLocked(reason)
         log("reon: monitoring stopped ($reason)")
     }
 
@@ -155,44 +197,102 @@ class ReonTagMonitor(
         if (!cycling) {
             // Enabled after service start without a
             // refresh (should not happen; settings calls
-            // refresh), reconcile first.
+            // refresh), reconcile first. Report whether
+            // a window actually started (the rate
+            // limiter may have deferred it, #18).
             refresh()
-            return true
+            return scanning
         }
         if (scanning) return true
         handler.removeCallbacks(cycleStart)
-        startWindow("invoke kick")
-        return true
+        // False when the start-rate limiter deferred
+        // the window (#18): freshScan must not claim a
+        // scan that is not running.
+        return startWindowLocked("invoke kick")
     }
 
     /** Feed a reading heard elsewhere (diagnostic scan
-     *  screen) into the same cache. */
-    fun noteExternal(parsed: ReonTag.Parsed, rssi: Int) {
+     *  screen) into the same cache. Same service-UUID
+     *  requirement as the resident scan (record 83 #9):
+     *  the screen's filters are Sony-company-wide too,
+     *  so a foreign Sony packet seen there must not
+     *  enter the cache either. */
+    fun noteExternal(
+        parsed: ReonTag.Parsed, rssi: Int,
+        serviceUuidSeen: Boolean
+    ) {
+        if (!serviceUuidSeen) return
         onParsed(parsed, rssi, external = true)
     }
 
+    /**
+     * Bluetooth went off (record 83 #18): end the
+     * window now instead of leaving scanning=true for
+     * up to WINDOW_MS, during which kickFreshScan
+     * claimed a fresh scan that could never hear
+     * anything. The cycle stays armed; [onBluetoothOn]
+     * (or the pause retry) resumes it.
+     */
     @Synchronized
-    private fun startWindow(reason: String) {
-        if (scanning) return
+    fun onBluetoothOff() {
+        if (!scanning) return
+        handler.removeCallbacks(windowEnd)
+        stopScanLocked("bluetooth off")
+        if (cycling) scheduleNextLocked(PAUSE_MS)
+    }
+
+    /** Bluetooth back on: resume promptly (#18). */
+    @Synchronized
+    fun onBluetoothOn() {
+        if (!cycling || scanning) return
+        handler.removeCallbacks(cycleStart)
+        startWindowLocked("bluetooth on")
+    }
+
+    /**
+     * Open one scan window. Caller holds the monitor
+     * lock. Returns whether a scan actually started;
+     * every refusal path keeps the duty cycle alive
+     * via scheduleNextLocked (except when not cycling
+     * at all, which must never scan — #18: a queued
+     * cycleStart landing after stop/disable used to
+     * start a 20 s window on a dead monitor).
+     */
+    private fun startWindowLocked(reason: String): Boolean {
+        if (!cycling) return false
+        if (scanning) return true
         if (!permissionGranted()) {
-            log("reon: no location permission; not scanning")
-            scheduleNext()
-            return
+            debugLog("reon: no location permission; not scanning")
+            scheduleNextLocked(PAUSE_MS)
+            return false
         }
         val manager = appContext.getSystemService(
             Context.BLUETOOTH_SERVICE
         ) as? BluetoothManager
         val adapter = manager?.adapter
         if (adapter == null || !adapter.isEnabled) {
-            log("reon: bluetooth off/unavailable; not scanning")
-            scheduleNext()
-            return
+            debugLog("reon: bluetooth off/unavailable; not scanning")
+            scheduleNextLocked(PAUSE_MS)
+            return false
         }
         val leScanner = adapter.bluetoothLeScanner
         if (leScanner == null) {
-            log("reon: no LE scanner; not scanning")
-            scheduleNext()
-            return
+            debugLog("reon: no LE scanner; not scanning")
+            scheduleNextLocked(PAUSE_MS)
+            return false
+        }
+        // Stay under Android's 5-starts/30 s scan
+        // throttle (#18): kicks + toggles defer to when
+        // a slot frees instead of tripping it.
+        val nowMs = SystemClock.uptimeMillis()
+        if (!startLimiter.tryAcquire(nowMs)) {
+            val retryMs = startLimiter.retryAfterMs(nowMs)
+            debugLog(
+                "reon: scan start rate-limited; " +
+                    "retry in ${retryMs}ms ($reason)"
+            )
+            scheduleNextLocked(retryMs)
+            return false
         }
         val filters = listOf(
             ScanFilter.Builder()
@@ -217,24 +317,34 @@ class ReonTagMonitor(
             leScanner.startScan(filters, settings, callback)
             scanner = leScanner
             scanning = true
-            log("reon: scan window started ($reason)")
+            consecutiveFailures = 0
+            debugLog("reon: scan window started ($reason)")
         } catch (e: Exception) {
-            log("reon: startScan failed: ${e.message}")
-            scheduleNext()
-            return
+            consecutiveFailures++
+            val backoff = ReonTag.scanFailureBackoffMs(
+                consecutiveFailures
+            )
+            log(
+                "reon: startScan failed: ${e.message}; " +
+                    "retry in ${backoff / 1000}s"
+            )
+            scheduleNextLocked(backoff)
+            return false
         }
         handler.removeCallbacks(windowEnd)
         handler.postDelayed(windowEnd, WINDOW_MS)
+        return true
     }
 
-    private fun scheduleNext() {
+    /** Caller holds the monitor lock. */
+    private fun scheduleNextLocked(delayMs: Long) {
         if (!cycling) return
         handler.removeCallbacks(cycleStart)
-        handler.postDelayed(cycleStart, PAUSE_MS)
+        handler.postDelayed(cycleStart, delayMs)
     }
 
-    @Synchronized
-    private fun stopScan(reason: String) {
+    /** Caller holds the monitor lock. */
+    private fun stopScanLocked(reason: String) {
         if (!scanning) return
         try {
             scanner?.stopScan(callback)
@@ -242,25 +352,41 @@ class ReonTagMonitor(
             log("reon: stopScan failed: ${e.message}")
         }
         scanning = false
-        log("reon: scan window stopped ($reason)")
+        debugLog("reon: scan window stopped ($reason)")
     }
 
     /** Scan callback: binder thread, not the UI thread. */
     private fun onResult(result: ScanResult) {
         val record = result.scanRecord ?: return
+        // The two scan filters are ORed, so the Sony
+        // company-id filter alone admits any Sony BLE
+        // device (headphones, Xperia, TVs). Require
+        // the tag service UUID in the merged record
+        // (advertisement + scan response) before the
+        // payload can reach the cache (record 83 #9).
+        val uuidSeen = record.serviceUuids?.any {
+            it.toString().equals(ReonTag.SERVICE_UUID, true)
+        } == true
+        if (!uuidSeen) return
         val payload = record.getManufacturerSpecificData(
             ReonTag.COMPANY_ID
         ) ?: return
         onParsed(ReonTag.parse(payload), result.rssi)
     }
 
+    // Synchronized (#18): monitor binder threads and
+    // the diagnostic screen (noteExternal) feed the
+    // same count/lastParsed/latest cache.
+    @Synchronized
     private fun onParsed(
         parsed: ReonTag.Parsed,
         rssi: Int,
         external: Boolean = false
     ) {
-        // Only usable readings enter the cache: a foreign
-        // Sony payload must not evict a real reading.
+        // Only usable readings enter the cache (known
+        // format at full length, ReonTag.hasReading):
+        // a foreign Sony payload must not evict a real
+        // reading.
         if (!ReonTag.hasReading(parsed)) return
         val prev = lastParsed
         val changed = prev?.let {

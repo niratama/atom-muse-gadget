@@ -144,6 +144,18 @@ fun main() {
         !ScreensaverPolicy.shouldShow(
             AvatarState.WAKING, t0 + 300_000L, t0))
 
+    check("screensaver never while alarm ringing",
+        !ScreensaverPolicy.shouldShow(
+            AvatarState.IDLE, t0 + 300_000L, t0,
+            alarmRinging = true) &&
+        !ScreensaverPolicy.shouldShow(
+            AvatarState.DARK, t0 + 300_000L, t0,
+            alarmRinging = true))
+    check("screensaver after ringing ends",
+        ScreensaverPolicy.shouldShow(
+            AvatarState.IDLE, t0 + 300_000L, t0,
+            alarmRinging = false))
+
     // Waking override.
     check("waking overrides idle",
         WakingPolicy.effectiveState(AvatarState.IDLE, 100L, 3000L) ==
@@ -352,8 +364,19 @@ fun main() {
         check("choice voice missing falls to default",
             missing.single { it.selected }.value == "" &&
             missing.first().subtitle.contains("一覧にありません"))
-        check("choice voice unknown empty",
-            SettingChoiceRows.voice(null, emptyList()).isEmpty())
+        // Zero Japanese voices known (record 83 low):
+        // the default row alone, selected, so 「既定」
+        // stays choosable.
+        val noVoices = SettingChoiceRows.voice(null, emptyList())
+        check("choice voice zero voices default only",
+            noVoices.size == 1 && noVoices[0].value == "" &&
+                noVoices[0].title == "既定" &&
+                noVoices[0].selected)
+        val noVoicesStored =
+            SettingChoiceRows.voice("gone", emptyList())
+        check("choice voice zero voices stored falls back",
+            noVoicesStored.size == 1 &&
+                noVoicesStored[0].selected)
         val pitch = SettingChoiceRows.pitch(1.15f)
         check("choice pitch rows",
             pitch.size == SystemTtsPrefs.PITCH_STEPS.size &&
@@ -377,8 +400,13 @@ fun main() {
             svcOn.map { it.value } == listOf("start", "stop") &&
             svcOn.single { it.selected }.title == "開始" &&
             svcOff.single { it.selected }.title == "停止")
-        val wifiUp = SettingChoiceRows.wifiSession(true)
-        val wifiDown = SettingChoiceRows.wifiSession(false)
+        val wifiUp =
+            SettingChoiceRows.wifiSession(WifiLinkState.Up)
+        val wifiDown = SettingChoiceRows.wifiSession(
+            WifiLinkState.Disconnected(
+                WifiFailureReason.STOPPED
+            )
+        )
         check("choice wifi single action row",
             wifiUp.size == 1 && wifiDown.size == 1 &&
             wifiUp.single().value == "start" &&
@@ -390,6 +418,24 @@ fun main() {
         check("choice wifi down unchecked connect",
             !wifiDown.single().selected &&
             wifiDown.single().title == "接続する")
+        // Record 83 #6: the row subtitle is the structured
+        // summary — reconnecting shows attempt/reason/next,
+        // auth-disconnected shows why.
+        val wifiRetry = SettingChoiceRows.wifiSession(
+            WifiLinkState.Reconnecting(
+                3, 20, WifiFailureReason.DNS, 20_000
+            )
+        )
+        check("choice wifi reconnecting subtitle",
+            !wifiRetry.single().selected &&
+            wifiRetry.single().title == "接続する" &&
+            wifiRetry.single().subtitle.contains("DNS失敗") &&
+            wifiRetry.single().subtitle.contains("3/20"))
+        val wifiAuth = SettingChoiceRows.wifiSession(
+            WifiLinkState.Disconnected(WifiFailureReason.AUTH)
+        )
+        check("choice wifi auth subtitle",
+            wifiAuth.single().subtitle.contains("認証失敗"))
         check("connection token summary",
             ConnectionSettings.tokenSummary(null) == "未設定" &&
             ConnectionSettings.tokenSummary(0) == "未設定" &&
@@ -417,6 +463,15 @@ fun main() {
             SettingChoiceKind.TTS_RATE.stayOpen &&
             !SettingChoiceKind.REPLY_FONT_SIZE.stayOpen &&
             !SettingChoiceKind.TTS_ENGINE.stayOpen)
+        // Former tap-toggles (0.18.25, record 87): choice
+        // list like TTS on/off, apply and return.
+        check("choice former toggle kinds return",
+            !SettingChoiceKind.UPSIDE_ENABLED.stayOpen &&
+            !SettingChoiceKind.REON_MONITORING.stayOpen &&
+            SettingChoiceKind.UPSIDE_ENABLED.titleJa ==
+                "逆さ演出" &&
+            SettingChoiceKind.REON_MONITORING.titleJa ==
+                "温湿度の監視")
     }
 
     println("ui: $checks checks, failures=$failures")

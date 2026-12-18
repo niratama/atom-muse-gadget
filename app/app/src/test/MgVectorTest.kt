@@ -677,6 +677,96 @@ private fun linkModeSuite() {
     )
 }
 
+/**
+ * Record 83 #10: shared link.invoke dispatch. A
+ * missing/empty/non-string id drops the invoke
+ * without running the handler; a handler exception
+ * (or unserialisable payload) answers ok:false
+ * instead of escaping into the BLE/Wi-Fi read loop.
+ */
+private fun linkInvokeSuite() {
+    var handlerCalls = 0
+    val logs = mutableListOf<String>()
+    val handler: (String, Map<String, Any?>) -> Any? =
+        { name, params ->
+            handlerCalls++
+            when (name) {
+                "echo" -> linkedMapOf("got" to params["x"])
+                "boom" -> throw IllegalStateException(
+                    "secret detail must not leak")
+                "unserialisable" -> Object()
+                else -> null
+            }
+        }
+    fun invoke(msg: Map<String, Any?>): Map<String, Any?>? =
+        LinkInvoke.resultJson(msg, handler) { logs.add(it) }
+            ?.let { MiniJson.parseObject(it) }
+
+    val ok = invoke(linkedMapOf(
+        "method" to "link.invoke", "id" to "i1",
+        "command" to "echo",
+        "params" to linkedMapOf("x" to 7L)
+    ))
+    check("invoke ok", ok?.get("method") == "link.result" &&
+        ok["id"] == "i1" && ok["ok"] == true &&
+        (ok["payload"] as? Map<*, *>)?.get("got") == 7.0,
+        "got $ok")
+
+    val unknown = invoke(linkedMapOf(
+        "method" to "link.invoke", "id" to "i2",
+        "command" to "nope", "params" to emptyMap<String, Any?>()
+    ))
+    check("invoke unknown command", unknown?.get("ok") == false &&
+        unknown["error"] == "no command named nope",
+        "got $unknown")
+
+    val boom = invoke(linkedMapOf(
+        "method" to "link.invoke", "id" to "i3",
+        "command" to "boom", "params" to emptyMap<String, Any?>()
+    ))
+    check("invoke handler exception answered",
+        boom?.get("ok") == false && boom["id"] == "i3" &&
+            boom["error"] ==
+                "handler failed: IllegalStateException",
+        "got $boom")
+    check("invoke exception message not leaked",
+        logs.none { it.contains("secret detail") } &&
+            boom.toString().contains("secret detail").not())
+
+    val unserialisable = invoke(linkedMapOf(
+        "method" to "link.invoke", "id" to "i4",
+        "command" to "unserialisable",
+        "params" to emptyMap<String, Any?>()
+    ))
+    check("invoke unserialisable payload answered",
+        unserialisable?.get("ok") == false &&
+            unserialisable["error"] ==
+                "handler failed: IllegalArgumentException",
+        "got $unserialisable")
+
+    // Invalid ids: dropped, handler never runs.
+    val callsBefore = handlerCalls
+    for ((label, msg) in listOf(
+        "missing" to linkedMapOf<String, Any?>(
+            "method" to "link.invoke", "command" to "echo"),
+        "empty" to linkedMapOf<String, Any?>(
+            "method" to "link.invoke", "id" to "",
+            "command" to "echo"),
+        "null" to linkedMapOf<String, Any?>(
+            "method" to "link.invoke", "id" to null,
+            "command" to "echo"),
+        "numeric" to linkedMapOf<String, Any?>(
+            "method" to "link.invoke", "id" to 42L,
+            "command" to "echo")
+    )) {
+        check("invoke $label id dropped", invoke(msg) == null)
+    }
+    check("invoke invalid id handler not run",
+        handlerCalls == callsBefore,
+        "calls $callsBefore -> $handlerCalls")
+    println("link invoke suite done")
+}
+
 fun main(args: Array<String>) {
     val dir = args.getOrElse(0) { "muse-gadget-sdk/protocols/test-vectors" }
     tokenProofSuite(dir)
@@ -685,6 +775,7 @@ fun main(args: Array<String>) {
     statusSuite()
     batchSuite()
     linkModeSuite()
+    linkInvokeSuite()
     println("checks=$checks failures=$failures")
     if (failures > 0) kotlin.system.exitProcess(1)
 }

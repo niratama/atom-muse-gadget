@@ -98,24 +98,52 @@ fun main() {
     check("display out of range",
         CameraPhoto.displayDegreesFromOrientation(360) == null)
 
-    // Video hint (0.15.3): sensor - display, no front sign
-    // flip (unmirrored). Back sensor 90: portrait 90 (device
+    // Video hint (0.15.3, record 83 #22): same sign rule
+    // as stills — back sensor - display, front sensor +
+    // display. Back sensor 90: portrait 90 (device
     // evidence: upright), top-left 0 (was rotated right 90
     // with hint 90), top-right 180, upside down 270.
+    // Front sensor 270 sideways was 180 off before #22
+    // (top-left 180 / top-right 0); portrait and upside
+    // down coincidentally matched.
     check("hint back portrait",
-        CameraPhoto.videoOrientationHint(90, 0) == 90)
+        CameraPhoto.videoOrientationHint(90, 0, false) == 90)
     check("hint back top-left",
-        CameraPhoto.videoOrientationHint(90, 90) == 0)
+        CameraPhoto.videoOrientationHint(90, 90, false) == 0)
     check("hint back top-right",
-        CameraPhoto.videoOrientationHint(90, 270) == 180)
+        CameraPhoto.videoOrientationHint(90, 270, false) == 180)
     check("hint back upside down",
-        CameraPhoto.videoOrientationHint(90, 180) == 270)
+        CameraPhoto.videoOrientationHint(90, 180, false) == 270)
     check("hint front portrait",
-        CameraPhoto.videoOrientationHint(270, 0) == 270)
+        CameraPhoto.videoOrientationHint(270, 0, true) == 270)
     check("hint front top-left",
-        CameraPhoto.videoOrientationHint(270, 90) == 180)
+        CameraPhoto.videoOrientationHint(270, 90, true) == 0)
     check("hint front top-right",
-        CameraPhoto.videoOrientationHint(270, 270) == 0)
+        CameraPhoto.videoOrientationHint(270, 270, true) == 180)
+    check("hint front upside down",
+        CameraPhoto.videoOrientationHint(270, 180, true) == 90)
+    check("hint matches still rotation",
+        listOf(0, 90, 180, 270).all { d ->
+            CameraPhoto.videoOrientationHint(270, d, true) ==
+                CameraPhoto.rotationDegrees(270, d, true) &&
+                CameraPhoto.videoOrientationHint(90, d, false) ==
+                    CameraPhoto.rotationDegrees(90, d, false)
+        })
+
+    // Initial display degrees from Surface.ROTATION_*
+    // (record 83 #11): reverse portrait seeds 180.
+    check("surface rotation degrees",
+        CameraPhoto.displayDegreesFromSurfaceRotation(0) == 0 &&
+            CameraPhoto.displayDegreesFromSurfaceRotation(1) == 90 &&
+            CameraPhoto.displayDegreesFromSurfaceRotation(2) == 180 &&
+            CameraPhoto.displayDegreesFromSurfaceRotation(3) == 270)
+    // Preview transform: only reverse portrait rotates.
+    check("preview rotation reverse portrait",
+        CameraPhoto.previewRotationDegrees(180) == 180)
+    check("preview rotation portrait/sideways identity",
+        CameraPhoto.previewRotationDegrees(0) == 0 &&
+            CameraPhoto.previewRotationDegrees(90) == 0 &&
+            CameraPhoto.previewRotationDegrees(270) == 0)
 
     // Compress attempts: quality ladder first, then shrink,
     // terminates at the floor.

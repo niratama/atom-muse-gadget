@@ -46,6 +46,20 @@ fun main() {
     check("log hides uid", "04:A3" !in log && "A31F" !in log)
     check("log hides preview", "hello" !in log)
 
+    // Tag-controlled record type in the log (record 83
+    // low): control chars neutralized, length capped.
+    val evil = info.copy(records = listOf(
+        NfcTag.RecordInfo(1, "T\nforged: x\u0000" + "A".repeat(64), 3, null)
+    ))
+    val evilLog = NfcTag.logLine(evil, 1, null)
+    check("log type no newline forged",
+        "\n" !in evilLog && "forged" in evilLog)
+    check("log type capped",
+        evilLog.length < log.length + 80)
+    check("sanitize token",
+        NfcTag.sanitizeLogToken("a\tb\u007Fc") == "a?b?c" &&
+            NfcTag.sanitizeLogToken("x".repeat(40)).length == 32)
+
     // Screen text: full UID + preview for the owner.
     val screen = NfcTag.screenText(info, count = 2, sameAsPrev = true)
     check("screen has uid", "04:A3:1F:00:7E:FF:42" in screen)
@@ -74,17 +88,22 @@ fun main() {
     // Debounce: same UID inside the window is suppressed,
     // after the window it counts again (stability check),
     // a different UID always counts.
+    // Accepted carries count/sameAsPrev atomically
+    // (record 83 #19).
     val d = NfcTag.Debounce(windowMs = 2000L)
-    check("first accepted", d.accept(uid, 10_000L))
-    check("first count", d.count == 1)
-    check("first sameAsPrev null", d.sameAsPrev == null)
-    check("held tag suppressed", !d.accept(uid, 11_000L))
-    check("suppressed does not count", d.count == 1)
-    check("same uid after window", d.accept(uid, 12_000L))
-    check("same uid flagged", d.sameAsPrev == true)
-    check("different uid immediate", d.accept(other, 12_100L))
-    check("different uid flagged", d.sameAsPrev == false)
-    check("count total", d.count == 3)
+    val first = d.accept(uid, 10_000L)
+    check("first accepted", first != null)
+    check("first count", first?.count == 1)
+    check("first sameAsPrev null", first?.sameAsPrev == null)
+    check("held tag suppressed", d.accept(uid, 11_000L) == null)
+    val second = d.accept(uid, 12_000L)
+    check("same uid after window", second != null)
+    check("same uid flagged", second?.sameAsPrev == true)
+    check("suppressed did not count", second?.count == 2)
+    val third = d.accept(other, 12_100L)
+    check("different uid immediate", third != null)
+    check("different uid flagged", third?.sameAsPrev == false)
+    check("count total", third?.count == 3)
 
 
     // Registry (0.18.8): round-trip, escaping, malformed lines.
@@ -120,11 +139,30 @@ fun main() {
 
     // Registered debounce window is longer (10 s).
     val d2 = NfcTag.Debounce()
-    check("registered first", d2.accept(uid, 0L, NfcTag.REGISTERED_DEBOUNCE_MS))
+    check("registered first",
+        d2.accept(uid, 0L, NfcTag.REGISTERED_DEBOUNCE_MS) != null)
     check("registered suppressed at 5s",
-        !d2.accept(uid, 5_000L, NfcTag.REGISTERED_DEBOUNCE_MS))
+        d2.accept(uid, 5_000L, NfcTag.REGISTERED_DEBOUNCE_MS) == null)
     check("registered refires at 10s",
-        d2.accept(uid, 10_000L, NfcTag.REGISTERED_DEBOUNCE_MS))
+        d2.accept(uid, 10_000L, NfcTag.REGISTERED_DEBOUNCE_MS) != null)
+
+    // Tap gate (record 83 #19): evaluated before the
+    // debounce is consumed; alarm > dialog > recording.
+    check("gate proceed",
+        NfcTag.tapGate(true, false, false, false) ==
+            NfcTag.TapGate.PROCEED)
+    check("gate dialog",
+        NfcTag.tapGate(true, true, false, false) ==
+            NfcTag.TapGate.DIALOG_SHOWING)
+    check("gate alarm wins over dialog",
+        NfcTag.tapGate(true, true, true, true) ==
+            NfcTag.TapGate.ALARM_RINGING)
+    check("gate recording",
+        NfcTag.tapGate(true, false, false, true) ==
+            NfcTag.TapGate.RECORDING_OR_CAMERA)
+    check("gate not resumed",
+        NfcTag.tapGate(false, false, false, false) ==
+            NfcTag.TapGate.NOT_RESUMED)
 
     // Full-screen list subtitle (0.18.9): action + edit
     // affordance, never the UID.

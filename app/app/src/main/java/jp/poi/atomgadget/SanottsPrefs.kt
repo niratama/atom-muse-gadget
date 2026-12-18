@@ -25,6 +25,24 @@ object SanottsPrefs {
     fun labelFor(engine: String?): String =
         if (normalizeEngine(engine) == ENGINE_SANOTTS) "sanoTTS" else "システム"
 
+    /**
+     * Is the extracted copy of an asset still current
+     * (record 83 low)? Existence + non-empty was not
+     * enough: a future model/dictionary swap in a new
+     * APK would keep serving the old extraction. The
+     * stamp is the SHA-256 hex written next to the
+     * extracted file at extraction time; current means
+     * same length AND same hash as the bundled asset.
+     */
+    fun assetCurrent(
+        extractedLength: Long,
+        assetLength: Long,
+        stamp: String?,
+        assetHash: String
+    ): Boolean =
+        extractedLength > 0 && extractedLength == assetLength &&
+            stamp != null && stamp == assetHash
+
     /** Native input cap is 512 UTF-8 bytes; stay well under. */
     const val MAX_SEGMENT_CHARS = 60
 
@@ -68,7 +86,7 @@ object SanottsPrefs {
                     var j = i
                     while (j < text.length &&
                         (text[j] in 'A'..'Z' || text[j] in 'a'..'z' ||
-                            text[j] in '0'..'9')
+                            isDigit(text[j]))
                     ) j++
                     // Letter-first run may still be digit-led
                     // ("3D"); that case is handled below by
@@ -83,13 +101,21 @@ object SanottsPrefs {
                     var hasLetter = false
                     while (j < text.length &&
                         (text[j] in 'A'..'Z' || text[j] in 'a'..'z' ||
-                            text[j] in '0'..'9')
+                            isDigit(text[j]))
                     ) {
-                        if (text[j] !in '0'..'9') hasLetter = true
+                        if (!isDigit(text[j])) hasLetter = true
                         j++
                     }
-                    if (hasLetter && ch in '0'..'9') {
+                    if (hasLetter) {
                         for (k in i until j) sb.append(toFullwidth(text[k]))
+                        // Consume a pending currency unit
+                        // here too (record 83 #21): "$50kを
+                        // 3人で" used to leak ドル onto the
+                        // next pure number ("５０ｋを三ドル人
+                        // で") or the sentence end.
+                        pendingUnit?.let {
+                            sb.append(it); pendingUnit = null
+                        }
                         i = j
                     } else {
                         val (reading, next) = readNumber(text, i)
@@ -110,6 +136,11 @@ object SanottsPrefs {
                             while (j < text.length && isDigit(text[j])) {
                                 sb.append(fractionDigit(text[j])); j++
                             }
+                            // "$.5" pending unit lands after
+                            // the amount, not at sentence end.
+                            pendingUnit?.let {
+                                sb.append(it); pendingUnit = null
+                            }
                             i = j
                         }
                         // Version / decimal point after an
@@ -129,7 +160,13 @@ object SanottsPrefs {
                         '€' -> "ユーロ"
                         else -> "ポンド"
                     }
-                    if (i + 1 < text.length && isDigit(text[i + 1])) {
+                    if (i + 1 < text.length &&
+                        (isDigit(text[i + 1]) ||
+                            ((text[i + 1] == '.' ||
+                                text[i + 1] == '．') &&
+                                i + 2 < text.length &&
+                                isDigit(text[i + 2])))
+                    ) {
                         pendingUnit = unit
                     } else {
                         sb.append(unit)
@@ -149,6 +186,7 @@ object SanottsPrefs {
     private fun toFullwidth(c: Char): Char = when (c) {
         in 'A'..'Z' -> 'Ａ' + (c - 'A')
         in 'a'..'z' -> 'ａ' + (c - 'a')
+        in '０'..'９' -> c
         else -> '０' + (c - '0')
     }
 
@@ -222,24 +260,48 @@ object SanottsPrefs {
             val c = text[j]
             when {
                 isDigit(c) -> { intDigits.append('0' + digitValue(c)); j++ }
-                (c == ',' || c == '，') && j + 1 < text.length &&
-                    isDigit(text[j + 1]) && intDigits.isNotEmpty() -> j++
+                // Thousands separator only as an exact
+                // 3-digit group (record 83 #21): "1,2,3"
+                // is a list (一、二、三), not 百二十三,
+                // and "1,0000" is not a grouped number.
+                (c == ',' || c == '，') && intDigits.isNotEmpty() &&
+                    j + 3 < text.length &&
+                    isDigit(text[j + 1]) && isDigit(text[j + 2]) &&
+                    isDigit(text[j + 3]) &&
+                    (j + 4 >= text.length ||
+                        !isDigit(text[j + 4])) -> j++
                 else -> break
             }
         }
-        // Clock form: H:MM with two-digit minutes.
+        // Clock form: H:MM with two-digit minutes 00-59
+        // and a non-digit terminator (record 83 #21):
+        // "1:100" / "0:99" are not times and fall through
+        // to number + コロン + number instead of a bogus
+        // 一時十分ゼロ / ゼロ時九十九分.
         if (j < text.length && (text[j] == ':' || text[j] == '：') &&
             j + 2 < text.length && isDigit(text[j + 1]) &&
             isDigit(text[j + 2]) &&
-            (intDigits.toString().toIntOrNull() ?: 99) <= 23
+            (j + 3 >= text.length || !isDigit(text[j + 3])) &&
+            (intDigits.toString().toIntOrNull() ?: 99) <= 23 &&
+            digitValue(text[j + 1]) * 10 +
+                digitValue(text[j + 2]) <= 59
         ) {
             val minute = "${digitValue(text[j + 1])}${digitValue(text[j + 2])}"
             var next = j + 3
-            var reading = kanjiNumber(intDigits.toString()) + "時" +
+            // Zero-padded hour reads as the hour, not
+            // digit by digit: "08:30" is 八時三十分,
+            // not ゼロはち時三十分 (#21).
+            var reading = kanjiNumber(
+                intDigits.toString().trimStart('0').ifEmpty { "0" }
+            ) + "時" +
                 kanjiNumber(minute.trimStart('0').ifEmpty { "0" }) + "分"
             if (next + 2 < text.length &&
                 (text[next] == ':' || text[next] == '：') &&
-                isDigit(text[next + 1]) && isDigit(text[next + 2])
+                isDigit(text[next + 1]) && isDigit(text[next + 2]) &&
+                (next + 3 >= text.length ||
+                    !isDigit(text[next + 3])) &&
+                digitValue(text[next + 1]) * 10 +
+                    digitValue(text[next + 2]) <= 59
             ) {
                 val second =
                     "${digitValue(text[next + 1])}${digitValue(text[next + 2])}"
@@ -275,6 +337,11 @@ object SanottsPrefs {
             '-', '−' -> when {
                 isDigit(prev) && isDigit(next) -> "から"
                 isDigit(next) -> "マイナス"
+                // "-.5" keeps its sign (record 83 #21):
+                // it used to become "、ゼロ点五".
+                (next == '.' || next == '．') &&
+                    i + 2 < text.length &&
+                    isDigit(text[i + 2]) -> "マイナス"
                 prev in 'A'..'Z' || prev in 'a'..'z' -> "-"
                 else -> "、"
             }
@@ -332,8 +399,23 @@ object SanottsPrefs {
         for (seg in out) {
             var rest = seg
             while (rest.length > MAX_SEGMENT_CHARS) {
-                val cut = rest.lastIndexOf('、', MAX_SEGMENT_CHARS)
-                val at = if (cut > 0) cut + 1 else MAX_SEGMENT_CHARS
+                // lastIndexOf's bound is inclusive, so
+                // searching at MAX_SEGMENT_CHARS could
+                // yield a 61-char segment (record 83 #21).
+                val cut = rest.lastIndexOf(
+                    '、', MAX_SEGMENT_CHARS - 1
+                )
+                var at = if (cut > 0) cut + 1
+                    else MAX_SEGMENT_CHARS
+                // Never split a UTF-16 surrogate pair:
+                // a lone half would reach the native core
+                // as a broken character.
+                if (at < rest.length &&
+                    rest[at - 1].isHighSurrogate() &&
+                    rest[at].isLowSurrogate()
+                ) {
+                    at--
+                }
                 result.add(rest.substring(0, at).trim())
                 rest = rest.substring(at).trim()
             }

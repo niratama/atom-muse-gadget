@@ -20,12 +20,21 @@ import android.os.SystemClock
  * ACCESS_FINE_LOCATION is already declared and requested for
  * wifi_scan; no continuous tracking, single-shot only.
  *
+ * Lifecycle (record 83 #7): stopped until [start], and
+ * [stop] is terminal until the next [start] — a queued
+ * device.location invoke or location callback landing
+ * after stop() must not register a fresh single-shot fix
+ * on a dead service.
+ *
  * Logs carry accuracy and age only, never coordinates.
  */
 class LocationFetcher(
     private val appContext: Context,
     private val log: (String) -> Unit
 ) {
+    // Written under pendingLock in start()/stop(), read
+    // lock-free in current()/callbacks.
+    @Volatile private var stopped = true
     @Volatile private var cachedFix: DeviceLocation.Fix? = null
     // Null until the first kick: 0L would throttle the
     // first call within 20 s of boot (elapsedRealtime is
@@ -38,30 +47,72 @@ class LocationFetcher(
     // reference) could live indefinitely. A main-looper
     // timeout removes whatever is still pending; stop()
     // removes immediately.
+    //
+    // Record 83 #20: every state transition (kick,
+    // timeout, callback, stop) runs under pendingLock,
+    // and each kick bumps kickGeneration. The throttle
+    // (20 s) is shorter than the timeout (45 s), so a
+    // second kick can land while the first round is
+    // still pending: the generation check makes the old
+    // round's timeout a no-op even if it was already
+    // dequeued and waiting on the lock when the new
+    // round registered, and removeUpdates runs under
+    // the lock so a timeout/stop can never unregister
+    // a newer round that slipped in after it.
     private val pendingLock = Any()
     private val pendingProviders = mutableSetOf<String>()
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val kickTimeout = Runnable {
+    // Guarded by pendingLock.
+    private var kickGeneration = 0
+    private var activeTimeout: Runnable? = null
+
+    /** Timeout for one kick round; stale rounds no-op. */
+    private fun kickTimeout(generation: Int) = Runnable {
         val dropped = synchronized(pendingLock) {
-            val n = pendingProviders.size
-            pendingProviders.clear()
-            n
+            if (stopped || generation != kickGeneration) {
+                // stop() already removed updates, or a
+                // newer kick superseded this round: must
+                // not log or touch LocationManager.
+                0
+            } else {
+                val n = pendingProviders.size
+                pendingProviders.clear()
+                activeTimeout = null
+                if (n > 0) removeUpdatesQuietly()
+                n
+            }
         }
         if (dropped > 0) {
-            removeUpdatesQuietly()
             log("location: single-shot fix timed out, removed $dropped provider(s)")
         }
+    }
+
+    /** Cancel the posted timeout; caller holds pendingLock. */
+    private fun cancelTimeoutLocked() {
+        activeTimeout?.let { mainHandler.removeCallbacks(it) }
+        activeTimeout = null
     }
 
     private val listener = object : LocationListener {
         override fun onLocationChanged(location: Location) {
             val fix = location.toFix()
-            cachedFix = fix
-            val done = synchronized(pendingLock) {
+            synchronized(pendingLock) {
+                // Queued callback after stop(): ignore it
+                // whole, cache included (record 83 #7).
+                if (stopped) return
+                // Keep the better fix (record 83 #20): a
+                // coarse Network fix landing after a
+                // precise GPS one must not degrade the
+                // cache. bestFix scores age + accuracy.
+                cachedFix = DeviceLocation.bestFix(
+                    listOfNotNull(cachedFix, fix),
+                    System.currentTimeMillis()
+                )
                 pendingProviders.remove(location.provider)
-                pendingProviders.isEmpty()
+                if (pendingProviders.isEmpty()) {
+                    cancelTimeoutLocked()
+                }
             }
-            if (done) mainHandler.removeCallbacks(kickTimeout)
             log(
                 "location: fresh fix provider=${fix.provider} " +
                     "accuracy=${fix.accuracyM?.toInt()}m"
@@ -122,7 +173,7 @@ class LocationFetcher(
         val best = DeviceLocation.bestFix(candidates, nowMs)
 
         var kicked = false
-        if (lm != null && granted && locationEnabled &&
+        if (!stopped && lm != null && granted && locationEnabled &&
             (best == null || best.ageSeconds(nowMs) > STALE_AFTER_S)
         ) {
             kicked = kickSingleFix(lm, enabledProviders)
@@ -142,44 +193,98 @@ class LocationFetcher(
         )
     }
 
+    /** Service start: clear the stopped guard. */
+    fun start() {
+        synchronized(pendingLock) { stopped = false }
+    }
+
     /** Throttled single-shot fix on each enabled provider. */
     private fun kickSingleFix(
         lm: LocationManager,
         providers: List<String>
     ): Boolean {
-        val now = SystemClock.elapsedRealtime()
-        val last = lastKickElapsedMs
-        if (last != null && now - last < KICK_THROTTLE_MS) return false
-        lastKickElapsedMs = now
         var kicked = false
-        for (provider in providers) {
-            try {
-                @Suppress("DEPRECATION")
-                lm.requestSingleUpdate(
-                    provider, listener, Looper.getMainLooper()
-                )
-                synchronized(pendingLock) {
-                    pendingProviders.add(provider)
+        // Stopped check, throttle, registration and pending
+        // bookkeeping are one atomic step against stop()
+        // (record 83 #7): a kick that passed the check
+        // before stop() cannot register after stop() has
+        // removed updates, and vice versa. The listener
+        // callback only waits on this lock briefly.
+        synchronized(pendingLock) {
+            if (stopped) return false
+            val now = SystemClock.elapsedRealtime()
+            val last = lastKickElapsedMs
+            if (last != null &&
+                now - last < KICK_THROTTLE_MS
+            ) return false
+            lastKickElapsedMs = now
+            // Supersede the previous round before
+            // registering (record 83 #20): bumping the
+            // generation and cancelling its timeout here,
+            // under the lock, means an old timeout that
+            // fires mid-registration can no longer cancel
+            // this round.
+            val generation = ++kickGeneration
+            cancelTimeoutLocked()
+            for (provider in providers) {
+                // Pending bookkeeping BEFORE the request:
+                // an instant cached Network callback must
+                // find (and remove) its entry, not leave a
+                // stale one behind for a false timeout.
+                // The callback waits on pendingLock, so it
+                // also sees the timeout posted below.
+                pendingProviders.add(provider)
+                try {
+                    @Suppress("DEPRECATION")
+                    lm.requestSingleUpdate(
+                        provider, listener, Looper.getMainLooper()
+                    )
+                    kicked = true
+                } catch (e: SecurityException) {
+                    // Permission revoked; payload already says so.
+                    pendingProviders.remove(provider)
+                } catch (e: IllegalArgumentException) {
+                    // Provider vanished; skip it.
+                    pendingProviders.remove(provider)
                 }
-                kicked = true
-            } catch (e: SecurityException) {
-                // Permission revoked; payload already says so.
-            } catch (e: IllegalArgumentException) {
-                // Provider vanished; skip it.
             }
-        }
-        if (kicked) {
-            mainHandler.removeCallbacks(kickTimeout)
-            mainHandler.postDelayed(kickTimeout, KICK_TIMEOUT_MS)
+            if (pendingProviders.isNotEmpty()) {
+                // Also when this round registered nothing
+                // new but an older round is still pending:
+                // its timeout was just superseded, so post
+                // a fresh one for the same generation.
+                val timeout = kickTimeout(generation)
+                activeTimeout = timeout
+                mainHandler.postDelayed(timeout, KICK_TIMEOUT_MS)
+            } else if (!kicked) {
+                // Nothing pending and nothing registered:
+                // drop any listener registration a failed
+                // re-kick may have left behind.
+                removeUpdatesQuietly()
+            }
         }
         return kicked
     }
 
-    /** Remove any pending single-shot fix (service stop). */
+    /**
+     * Remove any pending single-shot fix (service stop)
+     * and suppress every later kick/callback until
+     * [start] (record 83 #7).
+     */
     fun stop() {
-        mainHandler.removeCallbacks(kickTimeout)
-        synchronized(pendingLock) { pendingProviders.clear() }
-        removeUpdatesQuietly()
+        // removeUpdates under the lock too (record 83
+        // #20): outside it, a start()+kick landing
+        // between the clear and the removal would have
+        // its fresh registration unregistered by this
+        // stop. The generation bump also neutralizes a
+        // timeout already dequeued and waiting.
+        synchronized(pendingLock) {
+            stopped = true
+            kickGeneration++
+            pendingProviders.clear()
+            cancelTimeoutLocked()
+            removeUpdatesQuietly()
+        }
     }
 
     private fun removeUpdatesQuietly() {

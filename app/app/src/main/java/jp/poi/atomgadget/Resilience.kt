@@ -100,10 +100,18 @@ object W4Policy {
         available: Boolean,
         setUp: Boolean,
         supervisorRunning: Boolean,
-        sessionUp: Boolean
+        sessionUp: Boolean,
+        // Record 83 #6: after an auth / no-credentials exit
+        // only a manual start respawns the supervisor; a
+        // network (re)appearing must not resurrect it (the
+        // credentials are dead/absent either way, and the
+        // wake()-returns-false fallback would otherwise
+        // start() it straight back up).
+        manualRestartOnly: Boolean = false
     ): NetworkAction = when {
         !available -> NetworkAction.MARK_DOWN
-        !setUp || sessionUp -> NetworkAction.NONE
+        !setUp || sessionUp || manualRestartOnly ->
+            NetworkAction.NONE
         supervisorRunning -> NetworkAction.WAKE
         else -> NetworkAction.START
     }
@@ -178,6 +186,141 @@ object WifiSessionPolicy {
 }
 
 /**
+ * Why a Wi-Fi session attempt ended (record 83 #6). The
+ * 2026-12-16 incident was a DNS failure that read as
+ * "connecting…" for ~17 minutes; the reason is now carried
+ * in the state and shown, instead of being dropped.
+ */
+enum class WifiFailureReason(val labelJa: String) {
+    DNS("DNS失敗"),
+    NETWORK("ネットワーク切断"),
+    TIMEOUT("タイムアウト"),
+    AUTH("認証失敗"),
+    NO_CREDENTIALS("認証情報なし"),
+    SERVER("サーバーエラー"),
+    UNKNOWN("接続失敗"),
+    STOPPED("停止中")
+}
+
+/**
+ * Structured Wi-Fi session state (record 83 #6), replacing
+ * the old (up, detail) pair whose detail was discarded.
+ * [Connecting] is only an attempt actually in flight;
+ * [Reconnecting] is the backoff wait between attempts, so
+ * the avatar's WORKING ("接続中…") face is never shown
+ * while merely waiting to retry or while the network is
+ * gone. [Disconnected] is terminal until a manual start
+ * (auth / no credentials / give-up / stop).
+ */
+sealed class WifiLinkState {
+    object Connecting : WifiLinkState()
+    object Up : WifiLinkState()
+    data class Reconnecting(
+        /** Consecutive failures so far (1-based). */
+        val attempt: Int,
+        val maxAttempts: Int,
+        val reason: WifiFailureReason,
+        /** Backoff before the next attempt; 0 = now. */
+        val nextRetryMs: Long
+    ) : WifiLinkState()
+    data class Disconnected(
+        val reason: WifiFailureReason
+    ) : WifiLinkState()
+}
+
+object WifiLinkStates {
+
+    /** WORKING face only while an attempt is in flight. */
+    fun isConnectingFace(state: WifiLinkState): Boolean =
+        state is WifiLinkState.Connecting
+
+    fun isUp(state: WifiLinkState): Boolean =
+        state is WifiLinkState.Up
+
+    /**
+     * Classify a transport exception (cause chain included:
+     * HttpURLConnection wraps some failures). Pure JVM —
+     * java.net types only, no Android.
+     */
+    fun classifyFailure(e: Throwable?): WifiFailureReason {
+        var cur: Throwable? = e
+        while (cur != null) {
+            when (cur) {
+                is java.net.UnknownHostException ->
+                    return WifiFailureReason.DNS
+                is java.net.SocketTimeoutException,
+                is java.io.InterruptedIOException ->
+                    return WifiFailureReason.TIMEOUT
+                is java.net.ConnectException,
+                is java.net.NoRouteToHostException,
+                is java.net.PortUnreachableException,
+                is java.io.EOFException ->
+                    return WifiFailureReason.NETWORK
+                // A bare SocketException mid-session is the
+                // socket dying under us (network lost, reset).
+                is java.net.SocketException ->
+                    return WifiFailureReason.NETWORK
+            }
+            cur = cur.cause
+        }
+        return WifiFailureReason.UNKNOWN
+    }
+
+    /** Classify an HTTP status (null / -1 = no response). */
+    fun classifyHttpStatus(status: Int?): WifiFailureReason =
+        when {
+            status == null || status < 0 ->
+                WifiFailureReason.NETWORK
+            status == 401 || status == 403 ->
+                WifiFailureReason.AUTH
+            status >= 500 -> WifiFailureReason.SERVER
+            else -> WifiFailureReason.UNKNOWN
+        }
+
+    /** Settings-row summary (設定＞接続＞Wi-Fiセッション). */
+    fun summaryJa(state: WifiLinkState): String = when (state) {
+        is WifiLinkState.Up -> "接続中（PTTはボイスメモ）"
+        is WifiLinkState.Connecting -> "接続中…（PTTはBLE）"
+        is WifiLinkState.Reconnecting -> {
+            val next = if (state.nextRetryMs <= 0L) {
+                "まもなく再試行"
+            } else {
+                "次回約${(state.nextRetryMs + 999) / 1000}秒後"
+            }
+            "切断中（${state.reason.labelJa}、" +
+                "失敗${state.attempt}/${state.maxAttempts}回、" +
+                "$next、PTTはBLE）"
+        }
+        is WifiLinkState.Disconnected -> when (state.reason) {
+            WifiFailureReason.STOPPED -> "未開始"
+            WifiFailureReason.AUTH ->
+                "切断中（認証失敗・再ペアリングが必要、PTTはBLE）"
+            WifiFailureReason.NO_CREDENTIALS ->
+                "切断中（認証情報なし・ペアリングが必要、PTTはBLE）"
+            else ->
+                "切断中（${state.reason.labelJa}、PTTはBLE）"
+        }
+    }
+
+    /**
+     * Main-screen label under the avatar; null hides it
+     * (connected = idle face, no label, as before).
+     */
+    fun mainLabelJa(state: WifiLinkState): String? = when (state) {
+        is WifiLinkState.Up -> null
+        is WifiLinkState.Connecting -> "接続中…"
+        is WifiLinkState.Reconnecting ->
+            "未接続（${state.reason.labelJa}・再試行待ち）"
+        is WifiLinkState.Disconnected ->
+            if (state.reason == WifiFailureReason.STOPPED) {
+                "未接続"
+            } else {
+                "未接続（${state.reason.labelJa}）"
+            }
+    }
+}
+
+/**
  * wifi_scan list shaping (0.10.1 user request): real SSIDs from
  * Android's cached scan results behind the mandatory
  * "Use current connection" dummy (25-REF-IOS-LINUX.md — an empty
@@ -222,6 +365,135 @@ object WifiScanPolicy {
 }
 
 /**
+ * BLE lifecycle gate (record 83 #12): the atomic
+ * started / server-open / generation state behind
+ * GadgetRuntime's bleLifecycleLock. Pure JVM so the
+ * transitions are unit tested in W4Test.kt; the runtime
+ * owns the Android objects (GATT server, connections,
+ * advertising sets) and mutates them under [lock].
+ *
+ * The TOCTOU this closes: a check-then-act split across
+ * threads let a queued retryBle / adapter REOPEN re-open
+ * the GATT server after stop() had closed it, and let a
+ * queued characteristic-write task re-insert a ConnState
+ * after adapter-off teardown had cleared the connection
+ * map — a zombie connection that kept isConnected()
+ * true forever and leaked the partial wake lock. So:
+ *  - [markStopped] flips started + serverOpen and bumps
+ *    [generation] atomically under [lock], before stop()
+ *    touches anything else; a startBle that loses the
+ *    race sees started=false inside the same lock it
+ *    would open the server under, and one that wins is
+ *    closed by stop()'s later destroy under that lock.
+ *  - [register] runs the connection-map insertion only
+ *    while started && serverOpen (and, for work queued
+ *    from a binder callback, only in the [generation]
+ *    captured at callback time), atomically against the
+ *    teardown that clears the map under [lock]. A task
+ *    that runs after teardown — or after teardown +
+ *    re-open, where serverOpen is true again — is
+ *    refused instead of resurrecting dead state.
+ *  - [markServerClosed] bumps [generation] on every
+ *    teardown/stop destroy, so captures from a dead run
+ *    never match a later run.
+ *
+ * Side effects (UI, status, wake lock) stay outside
+ * [lock] (record 52); callers re-validate with
+ * [isGenerationLive] after performing one whose ordering
+ * against teardown matters (the wake-lock acquire).
+ */
+class BleLifecycleGate {
+    /** The lifecycle lock itself; the runtime serializes
+     *  all BLE state destruction/creation on it. */
+    val lock = Any()
+
+    @Volatile var started = false
+        private set
+    /** True between openGattServer success and teardown/stop. */
+    @Volatile var serverOpen = false
+        private set
+    @Volatile var generation = 0L
+        private set
+
+    /** False if already started (repeated service starts). */
+    fun markStarted(): Boolean = synchronized(lock) {
+        if (started) false else {
+            started = true
+            true
+        }
+    }
+
+    /**
+     * Terminal stop gate, taken before any other stop()
+     * work. False if not started (repeated stop).
+     */
+    fun markStopped(): Boolean = synchronized(lock) {
+        if (!started) false else {
+            started = false
+            serverOpen = false
+            generation++
+            true
+        }
+    }
+
+    /**
+     * May startBle open a server now? Checked under [lock]
+     * by a caller already holding it (re-entrant), so the
+     * check and the open are atomic against [markStopped].
+     */
+    fun canOpenServer(serverPresent: Boolean): Boolean =
+        synchronized(lock) { started && !serverPresent }
+
+    /** openGattServer succeeded; caller holds [lock]. */
+    fun markServerOpen() {
+        synchronized(lock) { if (started) serverOpen = true }
+    }
+
+    /** Teardown/stop destroy; caller holds [lock]. */
+    fun markServerClosed() {
+        synchronized(lock) {
+            serverOpen = false
+            generation++
+        }
+    }
+
+    /**
+     * Generation to stamp on work queued from a binder
+     * callback, or null if the server is already closed
+     * (the callback is stale and its work must drop).
+     */
+    fun captureGeneration(): Long? = synchronized(lock) {
+        if (started && serverOpen) generation else null
+    }
+
+    /**
+     * Run [create] (a connection-map insertion) only if
+     * the run that queued it is still the live one.
+     * Returns null when refused: stopped, server closed,
+     * or [expectedGeneration] is from a dead run.
+     */
+    fun <T> register(
+        expectedGeneration: Long? = null,
+        create: () -> T
+    ): T? = synchronized(lock) {
+        if (!started || !serverOpen ||
+            (expectedGeneration != null &&
+                expectedGeneration != generation)
+        ) {
+            null
+        } else {
+            create()
+        }
+    }
+
+    /** Is [gen] still the live, open run? */
+    fun isGenerationLive(gen: Long): Boolean =
+        synchronized(lock) {
+            started && serverOpen && generation == gen
+        }
+}
+
+/**
  * Wait/notify signal for BLE notification pacing (0.16.3, Gemini
  * proposal 27 §3): replaces the 2-5 ms Thread.sleep polling in the
  * ack waits (notifyOne drain, capture sender quiet-link + ack wait,
@@ -257,6 +529,10 @@ class NotifySignal {
                 monitor.wait(timeoutMs.coerceAtLeast(1L))
                 true
             } catch (e: InterruptedException) {
+                // Restore the flag wait() cleared (record
+                // 83 low) so callers / executors up the
+                // stack still see the interrupt.
+                Thread.currentThread().interrupt()
                 false
             }
         }

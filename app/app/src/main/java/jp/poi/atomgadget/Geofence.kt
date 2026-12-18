@@ -46,8 +46,40 @@ object Geofence {
      * GPS wobble without the far false-fire.
      */
     const val MAX_CREDITED_ACCURACY_M = 100.0
+    /**
+     * Fixes coarser than this (record 83 #8) are too
+     * ambiguous to judge entry with: they neither count
+     * as entry candidates nor break a candidate run.
+     * Exit is exempt — it uses the uncapped accuracy, so
+     * a coarse fix only exits when its whole error circle
+     * is beyond radius + [EXIT_MARGIN_M].
+     */
+    const val MAX_FIX_ACCURACY_M = 300.0
+    /**
+     * Fixes older than this are stale cache (record 83
+     * #8), not a current position: the far cadence is
+     * 60 s, so a fix delivered more than 2 min after it
+     * was taken must not fire, reset, or exit.
+     */
+    const val MAX_FIX_AGE_MS = 120_000L
     /** Near/far split for the subscription interval. */
     const val NEAR_DISTANCE_M = 1000.0
+
+    /**
+     * True when a fix's accuracy is unusable for entry
+     * judgement: coarser than [MAX_FIX_ACCURACY_M], or
+     * invalid (negative / NaN / infinite). No accuracy
+     * reported (null) is not coarse; plain distance
+     * applies, as before.
+     */
+    fun isCoarseFix(accuracyM: Double?): Boolean =
+        accuracyM != null &&
+            (!accuracyM.isFinite() || accuracyM < 0.0 ||
+                accuracyM > MAX_FIX_ACCURACY_M)
+
+    /** True when a fix is older than [MAX_FIX_AGE_MS]. */
+    fun isStaleFix(ageMs: Long): Boolean =
+        ageMs > MAX_FIX_AGE_MS
 
     data class Entry(
         /** Stable local id (timestamp/random hex). */
@@ -463,13 +495,26 @@ object Geofence {
 
     /**
      * One fix against one entry (plan): entry candidate when
-     * `distance - creditedAccuracy <= radius`, confirmed
-     * after [CONFIRM_FIXES] consecutive candidates; exit
-     * (re-arm) only beyond radius + [EXIT_MARGIN_M] on the
-     * same credited measure, so boundary jitter neither
-     * re-fires nor drops the inside state. A non-candidate
-     * fix inside the hysteresis band breaks the consecutive
-     * run but keeps `inside`.
+     * `distance - creditedAccuracy <= radius` (credit capped
+     * at [MAX_CREDITED_ACCURACY_M]), confirmed after
+     * [CONFIRM_FIXES] consecutive candidates.
+     *
+     * The cap is entry-only (record 83 #8). Exit and
+     * candidate-run reset use the uncapped accuracy: exit
+     * (re-arm) only when `distance - accuracy` is beyond
+     * radius + [EXIT_MARGIN_M], i.e. the whole error circle
+     * is outside, and a candidate run breaks only when the
+     * whole error circle is beyond the radius. Applying the
+     * cap to exit let a coarse network fix (distance 450 m,
+     * accuracy 500 m, true position inside) exit in one shot
+     * and re-fire a repeat reminder on the next GPS fixes,
+     * and reset candidate runs the same way. A coarse fix
+     * ([isCoarseFix]) is ignored for entry judgement
+     * entirely — no candidate, no reset — but may still
+     * exit on the uncapped certainty above, so leaving an
+     * area on coarse fixes alone cannot stick `inside`.
+     * An invalid accuracy (negative / NaN / infinite) is
+     * treated as unbounded: it never exits or resets.
      *
      * On FIRE the returned entry is already inside=true and,
      * for once entries, enabled=false. The caller sends the
@@ -481,14 +526,20 @@ object Geofence {
         entry: Entry, distanceM: Double, accuracyM: Double?
     ): Outcome {
         if (!entry.enabled) return Outcome(entry, Decision.NONE)
-        val credited = min(
-            (accuracyM ?: 0.0).coerceAtLeast(0.0),
-            MAX_CREDITED_ACCURACY_M
-        )
-        val effective = distanceM - credited
+        // Uncapped accuracy for exit/reset certainty; no
+        // accuracy reported = plain distance (0), invalid
+        // accuracy = unbounded (never certain).
+        val accuracy = when {
+            accuracyM == null -> 0.0
+            accuracyM.isFinite() && accuracyM >= 0.0 -> accuracyM
+            else -> Double.POSITIVE_INFINITY
+        }
+        val credited = min(accuracy, MAX_CREDITED_ACCURACY_M)
         return when {
             entry.inside -> {
-                if (effective > entry.radiusM + EXIT_MARGIN_M) {
+                if (distanceM - accuracy >
+                    entry.radiusM + EXIT_MARGIN_M
+                ) {
                     Outcome(
                         entry.copy(inside = false, candidateCount = 0),
                         Decision.EXIT
@@ -497,7 +548,9 @@ object Geofence {
                     Outcome(entry, Decision.NONE)
                 }
             }
-            effective <= entry.radiusM -> {
+            isCoarseFix(accuracyM) ->
+                Outcome(entry, Decision.NONE)
+            distanceM - credited <= entry.radiusM -> {
                 val count = entry.candidateCount + 1
                 if (count >= CONFIRM_FIXES) {
                     Outcome(
@@ -516,7 +569,8 @@ object Geofence {
                     )
                 }
             }
-            entry.candidateCount > 0 -> Outcome(
+            entry.candidateCount > 0 &&
+                distanceM - accuracy > entry.radiusM -> Outcome(
                 entry.copy(candidateCount = 0), Decision.NONE
             )
             else -> Outcome(entry, Decision.NONE)
@@ -528,14 +582,77 @@ object Geofence {
         entry.copy(enabled = true, inside = false, candidateCount = 0)
 
     /**
+     * Re-arm entries whose queued fire send was dropped
+     * before posting (record 83 #17): the fire had been
+     * accepted into the send queue behind an in-flight
+     * turn, so a once entry was already stored
+     * enabled=false/inside=true; when Wi-Fi then died
+     * and the queue was discarded, nothing re-armed it
+     * and the one-shot reminder was lost for good.
+     * Only entries still in exactly that fired state
+     * are touched — an entry the owner edited,
+     * re-enabled or deleted meanwhile is left alone,
+     * as is a repeat (once=false) entry, which stays
+     * enabled and re-fires on the next entry anyway.
+     * Returns the updated registry and how many were
+     * re-armed.
+     */
+    fun rearmDropped(
+        entries: List<Entry>, droppedIds: Collection<String>
+    ): Pair<List<Entry>, Int> {
+        if (droppedIds.isEmpty()) return entries to 0
+        val ids = droppedIds.toSet()
+        var rearmed = 0
+        val updated = entries.map { entry ->
+            if (entry.id in ids && entry.once &&
+                !entry.enabled && entry.inside
+            ) {
+                rearmed++
+                rearmAfterRefused(entry)
+            } else {
+                entry
+            }
+        }
+        return updated to rearmed
+    }
+
+    /**
+     * Leave the near band only beyond this distance
+     * (record 83 low): with a single 1 km threshold,
+     * GPS/network fixes alternating around the boundary
+     * flipped the band on every fix and the monitor
+     * re-subscribed each time.
+     */
+    const val NEAR_EXIT_DISTANCE_M = 1200.0
+
+    /**
+     * Near-band membership with hysteresis: enter at
+     * [NEAR_DISTANCE_M], leave only beyond
+     * [NEAR_EXIT_DISTANCE_M]. [wasNear] is the band the
+     * current subscription runs at (null = none yet,
+     * judged by the enter threshold). No fix yet = far.
+     */
+    fun cadenceNear(
+        nearestDistanceM: Double?, wasNear: Boolean?
+    ): Boolean {
+        val d = nearestDistanceM ?: return false
+        return if (wasNear == true) {
+            d <= NEAR_EXIT_DISTANCE_M
+        } else {
+            d <= NEAR_DISTANCE_M
+        }
+    }
+
+    /**
      * Subscription cadence by nearest enabled area (plan):
      * far (>1 km, or no fix yet) 60 s / 100 m, near
      * 15 s / 25 m. Returns (minTimeMs, minDistanceM).
+     * [wasNear] applies the [cadenceNear] hysteresis.
      */
-    fun cadence(nearestDistanceM: Double?): Pair<Long, Float> =
-        if (nearestDistanceM != null &&
-            nearestDistanceM <= NEAR_DISTANCE_M
-        ) {
+    fun cadence(
+        nearestDistanceM: Double?, wasNear: Boolean? = null
+    ): Pair<Long, Float> =
+        if (cadenceNear(nearestDistanceM, wasNear)) {
             15_000L to 25f
         } else {
             60_000L to 100f
