@@ -52,7 +52,31 @@ class WifiSession(
     // (reply text, own-turn user utterance or null) — the
     // utterance pairs into chat history (0.13.2); out-of-turn
     // replies ([to_atom], or all when speak-all is on) pass null.
-    private val onReply: (String, String?) -> Unit,
+    // Own-turn final presentation also passes the spoken
+    // diff (record 91): intermediate replies already shown
+    // early via [onEarlyReply] are not read aloud, so the
+    // spoken text can be a subset of the displayed text.
+    // Out-of-turn replies pass null (speak the full text).
+    private val onReply: (String, String?, String?) -> Unit,
+    // Intermediate reply early display (record 91): a
+    // reply that finished while the agent is still busy
+    // (e.g. waiting_for_subagents) is shown in the bubble
+    // at once, cumulative across intermediates, without
+    // TTS or history. The final [onReply] still fires at
+    // turn end with the full text.
+    private val onEarlyReply: (String) -> Unit = {},
+    // Transcript early display: fired during a turn as soon
+    // as tracker.userText changes to a non-empty value (the
+    // message.user row landing, incl. held pre-ack rows
+    // replayed by acknowledge), well before the reply is
+    // presented. A later row replacing the capture fires
+    // again with the new text. Content is never logged
+    // (length only).
+    private val onTranscript: (String) -> Unit = {},
+    // Server activity (record 93): agent.status
+    // activity_code/text, in or out of turn, for the
+    // main-screen state label. Null clears it.
+    private val onActivity: (String?, String?) -> Unit = { _, _ -> },
     // 0.10.1 (review #2): fired exactly once per posted voice
     // turn, on every ending (reply presented, empty, ack
     // timeout/non-2xx/unparseable/unbound, send failure, session
@@ -144,6 +168,15 @@ class WifiSession(
     @Volatile private var turnPresented = true
     /** Guarded by trackerLock: onTurnEnded still owed for this turn. */
     private var turnCallbackPending = false
+    /**
+     * Serializes reply presentation callbacks (early,
+     * final, out-of-turn) so a ticker-driven final
+     * presentation cannot overtake an early display
+     * claimed just before it (record 91), and vice
+     * versa. Claims happen under trackerLock; callbacks
+     * run under this lock only, never both.
+     */
+    private val presentationLock = Any()
 
     fun isUp(): Boolean = up
     fun isRunning(): Boolean = supervisorRunning
@@ -946,13 +979,19 @@ class WifiSession(
                 }
                 continue
             }
+            captureActivity(event)
             val marked: String?
             val decision: String
             val state: String
             val wasActive: Boolean
+            val transcript: String?
             synchronized(trackerLock) {
                 wasActive = tracker.isActive
+                val userTextBefore = tracker.userText
                 marked = tracker.feed(event)
+                transcript = transcriptChange(
+                    wasActive, userTextBefore, tracker.userText
+                )
                 decision = tracker.lastDecision
                 state = tracker.debugState()
             }
@@ -982,15 +1021,84 @@ class WifiSession(
                         "decision=$decision $state"
                 )
             }
+            // Early display, outside trackerLock like onReply.
+            if (transcript != null) fireTranscript(transcript)
             if (marked != null) {
                 log(
                     "wifi-session: out-of-turn reply presented " +
                         "(len=${marked.length}, decision=$decision)"
                 )
-                onReply(marked, null)
+                synchronized(presentationLock) {
+                    onReply(marked, null, null)
+                }
             }
+            // Intermediate reply done while busy: bubble
+            // now, TTS at final presentation (record 91).
+            checkEarlyReply()
         }
         checkTurnComplete()
+    }
+
+    /**
+     * Forward agent.status activity for the state label
+     * (record 93), regardless of turn state, so Web- or
+     * schedule-started work shows too. Session guard:
+     * main chat accepts is_thread != true; a side-chat
+     * subscription accepts its own session id (or an
+     * is_thread status with no session id, which the
+     * targeted subscription already scoped).
+     */
+    private fun captureActivity(event: Map<String, Any?>) {
+        if (event["event"] != "agent.status") return
+        @Suppress("UNCHECKED_CAST")
+        val payload = event["payload"] as? Map<String, Any?> ?: return
+        val code = payload["activity_code"] as? String ?: return
+        val target = chatSessionId()
+        val session = (payload["session_id"] as? String)
+            ?: (event["session_id"] as? String)
+        val isThread = payload["is_thread"] == true
+        val accept = if (target.isEmpty()) {
+            !isThread
+        } else {
+            session == target || (session == null && isThread)
+        }
+        if (!accept) return
+        try {
+            onActivity(code, payload["activity_text"] as? String)
+        } catch (e: Exception) {
+            log("wifi-session: activity callback failed (${e.javaClass.simpleName})")
+        }
+    }
+
+    /**
+     * The transcript to early-display, or null: only an
+     * in-turn change of tracker.userText to a non-empty
+     * value counts (a replaced capture re-fires). Caller
+     * holds trackerLock; firing happens outside it.
+     */
+    private fun transcriptChange(
+        wasActive: Boolean, before: String?, after: String?
+    ): String? =
+        if (wasActive && !after.isNullOrEmpty() && after != before) {
+            after
+        } else {
+            null
+        }
+
+    /** Fire [onTranscript]; length-only log, callback guarded
+     *  so a UI failure cannot kill the read loop / send. */
+    private fun fireTranscript(text: String) {
+        log("wifi-session: transcript captured (len=${text.length})")
+        try {
+            onTranscript(text)
+        } catch (e: Exception) {
+            // Class name only: an exception message must not
+            // become a transcript-content leak.
+            log(
+                "wifi-session: onTranscript threw " +
+                    e.javaClass.simpleName
+            )
+        }
     }
 
     /**
@@ -1021,9 +1129,43 @@ class WifiSession(
         }
     }
 
+    /**
+     * Early-display a finished intermediate reply while
+     * the agent is still busy (record 91). Claim under
+     * trackerLock (turnPresented already claimed by the
+     * final path means the full text is on its way, so
+     * nothing is claimed early); callback under
+     * presentationLock, outside trackerLock, guarded so
+     * a UI failure cannot kill the read loop. The turn
+     * itself stays open: memoTurnInFlight / thinking
+     * face and the final presentation are unchanged.
+     */
+    private fun checkEarlyReply() {
+        val text = synchronized(trackerLock) {
+            if (turnPresented) return
+            tracker.claimEarlyReplyText()
+        } ?: return
+        log(
+            "wifi-session: intermediate reply early-displayed " +
+                "(len=${text.length})"
+        )
+        synchronized(presentationLock) {
+            try {
+                onEarlyReply(text)
+            } catch (e: Exception) {
+                // Class name only, like fireTranscript.
+                log(
+                    "wifi-session: onEarlyReply threw " +
+                        e.javaClass.simpleName
+                )
+            }
+        }
+    }
+
     private fun checkTurnComplete() {
         val text: String?
         val userText: String?
+        val spokenText: String
         val reason: String
         synchronized(trackerLock) {
             if (turnPresented) return
@@ -1038,6 +1180,11 @@ class WifiSession(
             // onReply) fires onTurnEnded exactly once.
             turnPresented = true
             text = tracker.replyText()
+            // Spoken diff (record 91): early-shown
+            // intermediates are display-only; speech is
+            // the final diff (or the last early reply
+            // when no diff followed).
+            spokenText = tracker.finalSpokenText()
             userText = tracker.userText
             log(
                 "wifi-session: voice turn ending reason=$reason " +
@@ -1050,9 +1197,12 @@ class WifiSession(
             } else {
                 log(
                     "wifi-session: voice reply presented (len=${text.length}, " +
+                        "spokenLen=${spokenText.length}, " +
                         "userTextLen=${userText?.length ?: -1}, $reason)"
                 )
-                onReply(text, userText)
+                synchronized(presentationLock) {
+                    onReply(text, userText, spokenText)
+                }
             }
         } finally {
             finishTurn()
@@ -1066,6 +1216,7 @@ class WifiSession(
             } catch (_: InterruptedException) {
                 return
             }
+            checkEarlyReply()
             checkTurnComplete()
         }
     }
@@ -1310,7 +1461,19 @@ class WifiSession(
                 finishTurn()
                 return
             }
-            val bound = synchronized(trackerLock) { tracker.acknowledge(response) }
+            // acknowledge replays held pre-ack events, which
+            // can capture the transcript right here.
+            var ackTranscript: String? = null
+            val bound = synchronized(trackerLock) {
+                val wasActive = tracker.isActive
+                val userTextBefore = tracker.userText
+                val acknowledged = tracker.acknowledge(response)
+                ackTranscript = transcriptChange(
+                    wasActive, userTextBefore, tracker.userText
+                )
+                acknowledged
+            }
+            ackTranscript?.let { fireTranscript(it) }
             @Suppress("UNCHECKED_CAST")
             val ackResult = (response["result"] as? Map<String, Any?>) ?: response
             fun ackIdLen(key: String) =
@@ -1332,6 +1495,9 @@ class WifiSession(
                 log("wifi-session: reopening chat subscribe after send")
                 openSubscribe(client, tp)
             }
+            // Held pre-ack events may already carry a
+            // finished intermediate reply (record 91).
+            checkEarlyReply()
             checkTurnComplete()
         } catch (e: Exception) {
             log(
@@ -1773,7 +1939,7 @@ class WifiSession(
         private const val HISTORY_TIMEOUT_MS = 30_000L
         // Kept in step with GadgetRuntime.VERSION by hand (this
         // file stays Android-free for the JVM tests).
-        private const val USER_AGENT = "atomgadget/0.18.23 (Unihertz Atom; Android 9)"
+        private const val USER_AGENT = "atomgadget/0.19.3 (Unihertz Atom; Android 9)"
         private const val PING_INTERVAL_MS = 20_000L
         private const val MAX_REDIRECTS = 5
         private const val MAX_CONTROL_MESSAGE_BYTES = 256 * 1024

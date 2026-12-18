@@ -203,6 +203,14 @@ fun main() {
     check("upside cancel cooldown", !up.onOrientation(180, 14500L, false, true))
     check("upside finish flat keeps current", UpsideDownPolicy().finish(-1, 0L, true))
 
+    // 0.19.3: server activity label (record 93).
+    check("activity online/idle", ActivityLabel.labelFor("online", "online") == "待機中" && ActivityLabel.labelFor("idle", null) == "待機中")
+    check("activity known codes", ActivityLabel.labelFor("working", null) == "作業中" && ActivityLabel.labelFor("responding", null) == "返信中" && ActivityLabel.labelFor("making_something", null) == "作成中" && ActivityLabel.labelFor("waiting_for_subagents", null) == "サブエージェント待ち" && ActivityLabel.labelFor("needs_approval", null) == "承認待ち" && ActivityLabel.labelFor("out_of_credits", null) == "クレジット不足")
+    check("activity server text wins", ActivityLabel.labelFor("working", "天気を調べています") == "天気を調べています")
+    check("activity unknown busy", ActivityLabel.labelFor("brand_new", null) == "作業中")
+    check("activity empty null", ActivityLabel.labelFor(null, "x") == null && ActivityLabel.labelFor("", null) == null)
+    check("activity text sanitized", ActivityLabel.labelFor("working", " a\n b ") == "a b")
+
     println("avatar: $checks checks, failures=$failures")
     if (failures > 0) kotlin.system.exitProcess(1)
 }

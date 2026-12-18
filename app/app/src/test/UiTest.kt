@@ -472,6 +472,37 @@ fun main() {
                 "逆さ演出" &&
             SettingChoiceKind.REON_MONITORING.titleJa ==
                 "温湿度の監視")
+        // Main-screen redesign (0.19.0, record 88/89).
+        check("bubble timeout normalize/label",
+            BubbleTimeout.normalize(10) == 10 &&
+            BubbleTimeout.normalize(7) == 10 &&
+            BubbleTimeout.normalize(0) == 0 &&
+            BubbleTimeout.labelJa(0) == "消さない" &&
+            BubbleTimeout.labelJa(20) == "20秒")
+        check("bubble timeout hide policy",
+            BubbleTimeout.shouldHide(10, true, true, 20_000, 10_000) &&
+            !BubbleTimeout.shouldHide(10, true, true, 19_999, 10_000) &&
+            !BubbleTimeout.shouldHide(10, false, true, 99_000, 0) &&
+            !BubbleTimeout.shouldHide(0, true, true, 99_000, 0) &&
+            !BubbleTimeout.shouldHide(10, true, false, 99_000, 0))
+        check("bubble timeout rows",
+            SettingChoiceRows.bubbleTimeout(10)
+                .count { it.selected } == 1 &&
+            SettingChoiceRows.bubbleTimeout(10)
+                .first { it.selected }.value == "10" &&
+            !SettingChoiceKind.BUBBLE_TIMEOUT.stayOpen)
+        check("main screen centered mode",
+            MainScreenMode.centered(AvatarState.IDLE, false, false) &&
+            MainScreenMode.centered(AvatarState.DARK, false, false) &&
+            !MainScreenMode.centered(AvatarState.IDLE, true, false) &&
+            // Recording stays centered (0.19.1); bubbles
+            // showing mid-recording still move it up.
+            MainScreenMode.centered(AvatarState.RECORDING, false, false) &&
+            !MainScreenMode.centered(AvatarState.RECORDING, true, false) &&
+            !MainScreenMode.centered(AvatarState.SPEAKING, false, false) &&
+            !MainScreenMode.centered(AvatarState.IDLE, false, true) &&
+            MainScreenMode.cameraLarge(true) &&
+            !MainScreenMode.cameraLarge(false))
     }
 
     println("ui: $checks checks, failures=$failures")

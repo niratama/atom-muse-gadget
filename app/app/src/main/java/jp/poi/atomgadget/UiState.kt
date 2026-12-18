@@ -568,7 +568,9 @@ enum class SettingChoiceKind(
     // found OFF with no memory of changing it, record
     // 86), so they open the same choice list as TTS on/off.
     UPSIDE_ENABLED("逆さ演出", false),
-    REON_MONITORING("温湿度の監視", false)
+    REON_MONITORING("温湿度の監視", false),
+    // Bubble auto-hide delay (0.19.0, record 88/89).
+    BUBBLE_TIMEOUT("フキダシ表示時間", false)
 }
 
 /** One row of a settings selection list (0.18.10). */
@@ -699,6 +701,20 @@ object SettingChoiceRows {
         }
     }
 
+    fun bubbleTimeout(currentSec: Int): List<SettingChoiceRow> =
+        BubbleTimeout.CHOICES_SEC.map { sec ->
+            SettingChoiceRow(
+                if (sec == 0) "消さない" else "${sec}秒",
+                when {
+                    sec == BubbleTimeout.DEFAULT_SEC -> "既定"
+                    sec == 0 -> "次のターンまで表示"
+                    else -> "操作がなくなってから"
+                },
+                sec == BubbleTimeout.normalize(currentSec),
+                sec.toString()
+            )
+        }
+
     fun pitch(current: Float): List<SettingChoiceRow> {
         val cur = SystemTtsPrefs.normalizePitch(current)
         return SystemTtsPrefs.PITCH_STEPS.map { step ->
@@ -792,4 +808,50 @@ object PagerPolicy {
 
     /** Reply arrived off-main: stay, show badge (owner choice). */
     fun badgeOnReply(current: UiPage): Boolean = current != UiPage.MAIN
+}
+
+/**
+ * Main-screen bubbles (0.19.0, record 88): idle centers the
+ * avatar; a transcript / reply (or an active state) moves it
+ * up and shows separate user/reply bubbles. Bubbles hide
+ * after [DEFAULT_SEC] without interaction (configurable,
+ * 0 = never), returning the avatar to center.
+ */
+object BubbleTimeout {
+    const val DEFAULT_SEC = 10
+    val CHOICES_SEC = listOf(5, 10, 20, 30, 60, 0)
+    fun normalize(sec: Int): Int =
+        if (sec in CHOICES_SEC) sec else DEFAULT_SEC
+    fun labelJa(sec: Int): String =
+        if (normalize(sec) == 0) "消さない" else "${normalize(sec)}秒"
+    /** Hide when idle, bubbles up, and the delay elapsed. */
+    fun shouldHide(
+        timeoutSec: Int, idle: Boolean, bubblesShowing: Boolean,
+        nowMs: Long, lastActivityMs: Long
+    ): Boolean {
+        val sec = normalize(timeoutSec)
+        return sec > 0 && idle && bubblesShowing &&
+            nowMs - lastActivityMs >= sec * 1000L
+    }
+}
+
+object MainScreenMode {
+    /**
+     * Centered avatar while quiet with no bubbles, and
+     * while recording (0.19.1, owner request: starting a
+     * recording from idle must not move the avatar up;
+     * voice start clears the bubbles, so nothing is
+     * hidden). Bubbles showing still wins, so a reply
+     * arriving mid-recording moves it up as before.
+     */
+    fun centered(
+        runtimeState: AvatarState, bubblesShowing: Boolean,
+        pairingConfirm: Boolean
+    ): Boolean = !bubblesShowing && !pairingConfirm &&
+        (runtimeState == AvatarState.IDLE ||
+            runtimeState == AvatarState.DARK ||
+            runtimeState == AvatarState.WORKING ||
+            runtimeState == AvatarState.RECORDING)
+    /** Camera button large only in the centered layout. */
+    fun cameraLarge(centered: Boolean): Boolean = centered
 }

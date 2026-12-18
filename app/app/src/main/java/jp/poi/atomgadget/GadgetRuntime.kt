@@ -237,7 +237,7 @@ class GadgetRuntime(private val appContext: Context) {
         private const val CHUNK_MAGIC = 0xFE
         private const val CHUNK_HEADER_BYTES = 3
         private const val MAX_NOTIFY_CHUNK = 160
-        const val VERSION = "0.18.25"
+        const val VERSION = "0.19.3"
         const val SIDE_CHAT_LIST_WAIT_MS = 180_000L
         // Linux network.py CURRENT_CONNECTION_LABEL: the dummy
         // wifi_scan entry offered when already online.
@@ -346,6 +346,14 @@ class GadgetRuntime(private val appContext: Context) {
         fun onBluetoothOff()
         fun onWifiState(text: String)
         fun onReply(text: String)
+        /**
+         * Own-turn transcript captured (early display):
+         * arrives during the turn, before onReply; also
+         * re-sent from presentReply when capture was late.
+         * Cleared together with the reply bubble
+         * (onReplyCleared).
+         */
+        fun onTranscript(text: String)
         /** Reply bubble cleared (0.16.2): voice start / chat switch. */
         fun onReplyCleared()
         fun onPttState(text: String)
@@ -357,6 +365,8 @@ class GadgetRuntime(private val appContext: Context) {
         fun onRecordingLevel(active: Boolean, fraction: Float, elapsedMs: Long)
         /** Avatar display (0.12.0): state-driven face. */
         fun onAvatarState(state: AvatarState)
+        /** Server activity label changed (record 93). */
+        fun onActivityLabel(label: String?)
         /** Headset plug state (0.13.0): top-left icon. */
         fun onHeadsetPlugged(plugged: Boolean)
         /** Chat history store changed (0.13.2 fetch). */
@@ -392,6 +402,10 @@ class GadgetRuntime(private val appContext: Context) {
         private set
     @Volatile var lastReplyText: String = ""
         private set
+    /** Latest own-turn transcript for early display;
+     *  bind-time copy, cleared with the reply bubble. */
+    @Volatile var lastTranscriptText: String = ""
+        private set
     @Volatile var pttStateText: String = ""
         private set
     @Volatile var headsetStateText: String = "イヤホンボタン: 未受信"
@@ -404,6 +418,9 @@ class GadgetRuntime(private val appContext: Context) {
         private set
     private val a11yPromptNotifier = AccessibilityPromptNotifier()
     /** Avatar display (0.12.0): inputs + current face. */
+    /** Server activity label (record 93); null = none. */
+    @Volatile var activityLabel: String? = null
+        private set
     @Volatile var avatarState: AvatarState = AvatarState.DARK
         private set
     @Volatile private var avatarWifiUp = false
@@ -3063,7 +3080,12 @@ class GadgetRuntime(private val appContext: Context) {
         onState = { state ->
             applyWifiState(state, fetchHistory = true)
         },
-        onReply = { text, userText -> presentReply(text, userText) },
+        onReply = { text, userText, spokenText ->
+            presentReply(text, userText, spokenText)
+        },
+        onEarlyReply = { text -> presentEarlyReply(text) },
+        onTranscript = { text -> applyTranscript(text) },
+        onActivity = { code, text -> applyActivity(code, text) },
         onTurnEnded = {
             // Every memo-turn ending lands here exactly once
             // (review #2); the delayed, re-checked release lets
@@ -3105,6 +3127,21 @@ class GadgetRuntime(private val appContext: Context) {
     // state is applied last.
     private val wifiDisplayLock = Any()
 
+    /** Server activity -> state label (record 93). */
+    private fun applyActivity(code: String?, text: String?) {
+        val label = ActivityLabel.labelFor(code, text)
+        if (label == activityLabel) return
+        activityLabel = label
+        log("activity: code=$code labelLen=${label?.length ?: -1}")
+        uiListener?.onActivityLabel(label)
+    }
+
+    private fun clearActivity() {
+        if (activityLabel == null) return
+        activityLabel = null
+        uiListener?.onActivityLabel(null)
+    }
+
     private fun applyWifiState(
         state: WifiLinkState, fetchHistory: Boolean
     ) {
@@ -3116,6 +3153,7 @@ class GadgetRuntime(private val appContext: Context) {
             wifiMainLabelText =
                 WifiLinkStates.mainLabelJa(state)
             refreshAvatar()
+            if (state !is WifiLinkState.Up) clearActivity()
             uiListener?.onWifiState(wifiStateText)
             if (fetchHistory && state is WifiLinkState.Up) {
                 refreshChatHistory("session up")
@@ -4022,14 +4060,77 @@ class GadgetRuntime(private val appContext: Context) {
      * empty, so repeated presses stay quiet.
      */
     private fun clearReplyBubble(reason: String) {
-        if (lastReplyText.isEmpty()) return
+        // The transcript clears with the bubble, even when
+        // no reply has landed yet (early display only).
+        if (lastReplyText.isEmpty() &&
+            lastTranscriptText.isEmpty()
+        ) return
         lastReplyText = ""
+        lastTranscriptText = ""
         log("ui: reply bubble cleared ($reason)")
         uiListener?.onReplyCleared()
     }
 
-    /** Reply presentation: bounded screen text + Android TTS. */
-    private fun presentReply(text: String, userText: String? = null) {
+    /**
+     * Store + publish the own-turn transcript (early
+     * display). Deduped: the in-turn capture and the
+     * presentReply late cover carry the same text.
+     * Length-only log, never the content.
+     */
+    private fun applyTranscript(text: String) {
+        if (text.isEmpty() || text == lastTranscriptText) return
+        lastTranscriptText = text
+        log("ui: transcript updated (len=${text.length})")
+        uiListener?.onTranscript(text)
+    }
+
+    /**
+     * Intermediate reply early display (record 91): the
+     * bubble only — no TTS, no history (the final
+     * presentation records the full turn and speaks the
+     * diff). Cumulative text replaces the bubble, like
+     * a final reply; the thinking face stays because
+     * the turn is still in flight. The side-chat list
+     * window suppresses it: that reply is JSON machinery
+     * and must not flash on screen before the import
+     * summary replaces it.
+     */
+    private fun presentEarlyReply(text: String) {
+        if (sideChatListPendingUntilMs > 0L &&
+            System.currentTimeMillis() <= sideChatListPendingUntilMs
+        ) {
+            log(
+                "chat: intermediate reply early display " +
+                    "suppressed in list window (len=${text.length})"
+            )
+            return
+        }
+        val display = SpokenText.displayText(text)
+        if (display.isEmpty() || display == lastReplyText) return
+        lastReplyText = display
+        log("ui: intermediate reply displayed (len=${display.length})")
+        uiListener?.onReply(display)
+        wakeScreenBriefly()
+    }
+
+    /**
+     * Reply presentation: bounded screen text + Android
+     * TTS. [spokenText] is the final-presentation speech
+     * diff (record 91): null speaks the full display
+     * text (out-of-turn), otherwise only the diff is
+     * spoken while the bubble and history keep the full
+     * turn text.
+     */
+    private fun presentReply(
+        text: String, userText: String? = null,
+        spokenText: String? = null
+    ) {
+        // Late-capture cover: if the transcript only became
+        // known with the reply (no in-turn onTranscript),
+        // publish it now, ahead of the reply. Deduped in
+        // applyTranscript when it already arrived early.
+        // UiListener.onReply keeps its single-text signature.
+        userText?.let { applyTranscript(it) }
         // Side-chat list import (0.14.4): the reply to our
         // list request is JSON machinery, not conversation —
         // store it, present a one-line summary, skip history
@@ -4082,7 +4183,16 @@ class GadgetRuntime(private val appContext: Context) {
         uiListener?.onReply(display)
         updateStatus("返信受信")
         wakeScreenBriefly()
-        speakReply(display)
+        // TTS only the final diff (record 91): early-shown
+        // intermediates stay display-only. A diff that
+        // shapes to nothing (embed token only) is silent.
+        val toSpeak = spokenText
+            ?.let { SpokenText.displayText(it) } ?: display
+        if (toSpeak.isEmpty()) {
+            log("memo: final spoken diff empty; reply shown only")
+        } else {
+            speakReply(toSpeak)
+        }
         // Wake lock release is owned by WifiSession.onTurnEnded
         // (fires right after this on the turn path, re-checked
         // against live connection/capture/turn state). Scheduling

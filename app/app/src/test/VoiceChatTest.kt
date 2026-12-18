@@ -942,6 +942,135 @@ fun sendQueueTests() {
         geo.clearItems().isEmpty())
 }
 
+
+private fun earlyReplyTests() {
+    // Record 91: intermediate reply done while busy is
+    // claimed for early bubble display; TTS at final
+    // presentation is the diff only.
+    var now = 2_000_000L
+    val t = ChatTurnTracker { now }
+    t.beginTurn()
+    t.acknowledge(mapOf("result" to mapOf(
+        "message_id" to "u1", "session_id" to "chat-1")))
+    t.feed(event("message.user",
+        mapOf("message_id" to "u1", "session_id" to "chat-1"), seq = 1))
+    t.feed(event("agent.status", mapOf(
+        "activity_code" to "waiting_for_subagents",
+        "session_id" to "chat-1"), seq = 2))
+    // Partial (not done) reply is never claimed early.
+    t.feed(event("delta.text_append", mapOf(
+        "message_id" to "r1", "parent_message_id" to "u1",
+        "session_id" to "chat-1", "text" to "実装"), seq = 3))
+    check("early: partial not claimed", t.claimEarlyReplyText() == null)
+    t.feed(event("delta.message_done", mapOf(
+        "message_id" to "r1", "parent_message_id" to "u1",
+        "session_id" to "chat-1", "display_text" to "実装してるよ"), seq = 4))
+    check("early: intermediate claimed while busy",
+        t.claimEarlyReplyText() == "実装してるよ")
+    check("early: second claim empty", t.claimEarlyReplyText() == null)
+    check("early: turn not complete while busy", !t.complete())
+    // Second intermediate: cumulative bubble text.
+    t.feed(event("message.assistant", mapOf(
+        "message_id" to "r2", "parent_message_id" to "u1",
+        "session_id" to "chat-1", "display_text" to "もう少し待って"), seq = 5))
+    check("early: cumulative intermediates",
+        t.claimEarlyReplyText() == "実装してるよ\n\nもう少し待って")
+    // Final reply lands after idle: not claimed early,
+    // and it alone is the spoken diff.
+    t.feed(event("agent.status", mapOf(
+        "activity_code" to "idle", "session_id" to "chat-1"), seq = 6))
+    t.feed(event("message.assistant", mapOf(
+        "message_id" to "r3", "parent_message_id" to "u1",
+        "session_id" to "chat-1", "display_text" to "完了したよ"), seq = 7))
+    check("early: final after idle not claimed",
+        t.claimEarlyReplyText() == null)
+    check("early: spoken diff is final only",
+        t.finalSpokenText() == "完了したよ")
+    check("early: full reply text kept",
+        t.replyText() == "実装してるよ\n\nもう少し待って\n\n完了したよ")
+    now += 3_000
+    check("early: turn still completes normally", t.complete())
+    t.endTurn()
+
+    // No final follows: the last early reply is spoken
+    // at final presentation instead of silence.
+    t.beginTurn()
+    t.acknowledge(mapOf("result" to mapOf(
+        "message_id" to "u2", "session_id" to "chat-1")))
+    t.feed(event("message.user",
+        mapOf("message_id" to "u2", "session_id" to "chat-1"), seq = 8))
+    t.feed(event("agent.status", mapOf(
+        "activity_code" to "thinking",
+        "session_id" to "chat-1"), seq = 9))
+    t.feed(event("message.assistant", mapOf(
+        "message_id" to "r4", "parent_message_id" to "u2",
+        "session_id" to "chat-1", "display_text" to "答えだよ"), seq = 10))
+    check("early: sole reply claimed while busy",
+        t.claimEarlyReplyText() == "答えだよ")
+    t.feed(event("agent.status", mapOf(
+        "activity_code" to "idle", "session_id" to "chat-1"), seq = 11))
+    check("early: sole early reply spoken at final",
+        t.finalSpokenText() == "答えだよ")
+    t.endTurn()
+
+    // Not busy: no early claim, full text spoken (the
+    // pre-record-91 behavior for ordinary turns).
+    t.beginTurn()
+    t.acknowledge(mapOf("result" to mapOf(
+        "message_id" to "u3", "session_id" to "chat-1")))
+    t.feed(event("message.user",
+        mapOf("message_id" to "u3", "session_id" to "chat-1"), seq = 12))
+    t.feed(event("message.assistant", mapOf(
+        "message_id" to "r5", "parent_message_id" to "u3",
+        "session_id" to "chat-1", "display_text" to "通常の返信"), seq = 13))
+    check("early: idle reply not claimed",
+        t.claimEarlyReplyText() == null)
+    check("early: idle reply spoken in full",
+        t.finalSpokenText() == "通常の返信")
+    t.endTurn()
+
+    // Text replaced after early display re-fires the
+    // cumulative bubble and the updated text is spoken.
+    t.beginTurn()
+    t.acknowledge(mapOf("result" to mapOf(
+        "message_id" to "u4", "session_id" to "chat-1")))
+    t.feed(event("message.user",
+        mapOf("message_id" to "u4", "session_id" to "chat-1"), seq = 14))
+    t.feed(event("agent.status", mapOf(
+        "activity_code" to "waiting_for_subagents",
+        "session_id" to "chat-1"), seq = 15))
+    t.feed(event("delta.message_done", mapOf(
+        "message_id" to "r6", "parent_message_id" to "u4",
+        "session_id" to "chat-1", "display_text" to "途中"), seq = 16))
+    check("early: first snapshot claimed",
+        t.claimEarlyReplyText() == "途中")
+    t.feed(event("message.assistant", mapOf(
+        "message_id" to "r6", "parent_message_id" to "u4",
+        "session_id" to "chat-1", "display_text" to "途中の更新"), seq = 17))
+    check("early: replaced text re-claimed",
+        t.claimEarlyReplyText() == "途中の更新")
+    check("early: replaced text spoken at final",
+        t.finalSpokenText() == "途中の更新")
+    t.endTurn()
+
+    // beginTurn resets early state: same ids in a new
+    // turn claim and speak afresh.
+    t.beginTurn()
+    t.acknowledge(mapOf("result" to mapOf(
+        "message_id" to "u5", "session_id" to "chat-1")))
+    t.feed(event("message.user",
+        mapOf("message_id" to "u5", "session_id" to "chat-1"), seq = 18))
+    t.feed(event("agent.status", mapOf(
+        "activity_code" to "thinking",
+        "session_id" to "chat-1"), seq = 19))
+    t.feed(event("message.assistant", mapOf(
+        "message_id" to "r6", "parent_message_id" to "u5",
+        "session_id" to "chat-1", "display_text" to "途中の更新"), seq = 20))
+    check("early: reset per turn",
+        t.claimEarlyReplyText() == "途中の更新")
+    t.endTurn()
+}
+
 fun main() {
     wavTests()
     levelTests()
@@ -949,6 +1078,7 @@ fun main() {
     stripControlsTests()
     payloadTests()
     trackerTests()
+    earlyReplyTests()
     speakAllTests()
     spokenTextTests()
     speechQueueTests()

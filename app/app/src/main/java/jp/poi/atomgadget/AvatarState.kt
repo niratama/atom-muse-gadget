@@ -71,6 +71,37 @@ enum class AvatarState(val asset: String, val videoAsset: String?) {
 }
 
 /**
+ * Server activity label (record 93): agent.status
+ * activity_code/text shown as-is under the avatar,
+ * without changing the face (owner choice). Known
+ * codes get a Japanese label; the server's
+ * activity_text (owner's language) wins when present,
+ * except idle/online which always read 待機中.
+ * Unknown busy codes fall back to 作業中.
+ */
+object ActivityLabel {
+    fun labelFor(code: String?, text: String?): String? {
+        val c = code?.trim()?.lowercase().orEmpty()
+        if (c.isEmpty()) return null
+        if (c == "online" || c == "idle") return "待機中"
+        val server = text?.replace(Regex("[\\s\\p{Cc}]+"), " ")
+            ?.trim()?.take(40)?.trim()
+        if (!server.isNullOrEmpty()) return server
+        return when (c) {
+            "working" -> "作業中"
+            "responding" -> "返信中"
+            "making_something" -> "作成中"
+            "waiting_for_subagents" -> "サブエージェント待ち"
+            "needs_approval" -> "承認待ち"
+            "out_of_credits" -> "クレジット不足"
+            "thinking" -> "考え中"
+            "researching" -> "調査中"
+            else -> "作業中"
+        }
+    }
+}
+
+/**
  * Avatar zoom while recording (0.12.2, reframed 0.12.3).
  * Legacy since 0.14.0: the recording video is already a face
  * close-up, so MainActivity no longer applies zoom/bob/nod

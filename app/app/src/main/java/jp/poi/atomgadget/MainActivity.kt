@@ -260,6 +260,19 @@ class MainActivity : Activity() {
     private lateinit var stateLabelView: TextView
     private lateinit var replyBubble: LinearLayout
     private lateinit var replyView: TextView
+    // Main-screen redesign (0.19.0, record 88/89)
+    private lateinit var mainColumn: LinearLayout
+    private lateinit var topSpacer: View
+    private lateinit var bottomSpacer: View
+    private lateinit var bubbleScroll: ScrollView
+    private lateinit var userBubble: LinearLayout
+    private lateinit var userView: TextView
+    private lateinit var cameraButtonCol: LinearLayout
+    private lateinit var cameraButtonCircle: FrameLayout
+    private lateinit var bubbleTimeoutView: TextView
+    private var bubblesShowing = false
+    private var bubbleLastActivityMs = 0L
+    private var mainCentered: Boolean? = null
     private lateinit var meterRow: LinearLayout
     private lateinit var recordingView: TextView
     private lateinit var levelBar: ProgressBar
@@ -526,7 +539,9 @@ class MainActivity : Activity() {
             }
             setA11yPrompt(rt.headsetA11yPrompt)
             setHeadsetPlugged(rt.headsetPlugged)
-            replyView.text = ReplyBubble.displayText(rt.lastReplyText)
+            showBubbles(rt.lastTranscriptText,
+                ReplyBubble.displayText(rt.lastReplyText),
+                scrollToBottom = false)
             sendQueueCount = rt.sendQueueCount()
             setAvatar(rt.avatarState)
             setConfirmEnabled(rt.confirmEnabled)
@@ -584,9 +599,14 @@ class MainActivity : Activity() {
                 rebuildSettingChoice(scrollToSelected = false)
             }
         }
+        override fun onTranscript(text: String) = runOnUiThread {
+            showBubbles(text, replyView.text.toString())
+            noteInteraction()
+            hideScreensaver()
+        }
         override fun onReply(text: String) = runOnUiThread {
             if (upsideActive) cancelUpside("reply")
-            replyView.text = text
+            showBubbles(userView.text.toString(), text)
             // 0.18.0: reply while on menu/settings stays put
             // and badges the main dot (owner choice).
             if (PagerPolicy.badgeOnReply(pageOf(screen))) {
@@ -603,7 +623,8 @@ class MainActivity : Activity() {
             // No interaction/screensaver side effects: voice
             // start wakes via the recording meter, and a
             // chat switch is already a UI interaction.
-            replyView.text = ReplyBubble.PLACEHOLDER
+            showBubbles("", ReplyBubble.PLACEHOLDER,
+                scrollToBottom = false)
         }
         override fun onPttState(text: String) = runOnUiThread { pttStateView.text = text }
         override fun onHeadsetState(text: String) =
@@ -614,6 +635,8 @@ class MainActivity : Activity() {
             runOnUiThread { setA11yPrompt(show) }
         override fun onAvatarState(state: AvatarState) =
             runOnUiThread { setAvatar(state) }
+        override fun onActivityLabel(label: String?) =
+            runOnUiThread { updateStateLabel(avatarState) }
         override fun onHeadsetPlugged(plugged: Boolean) =
             runOnUiThread { setHeadsetPlugged(plugged) }
         override fun onHistoryUpdated() = runOnUiThread {
@@ -2205,6 +2228,8 @@ class MainActivity : Activity() {
                         "温湿度を保持",
                     "監視しない"
                 )
+            SettingChoiceKind.BUBBLE_TIMEOUT ->
+                SettingChoiceRows.bubbleTimeout(bubbleTimeoutSec())
         }
         for (row in rows) {
             settingChoiceList.addView(listRow(
@@ -2296,6 +2321,17 @@ class MainActivity : Activity() {
                 setUpsideEnabled(row.value == "on")
             SettingChoiceKind.REON_MONITORING ->
                 setReonMonitoring(row.value == "on")
+            SettingChoiceKind.BUBBLE_TIMEOUT -> {
+                uiPrefs().edit().putInt(
+                    "bubble_timeout_sec",
+                    BubbleTimeout.normalize(
+                        row.value.toIntOrNull()
+                            ?: BubbleTimeout.DEFAULT_SEC)
+                ).apply()
+                refreshBubbleTimeoutSummary()
+                bubbleLastActivityMs =
+                    SystemClock.uptimeMillis()
+            }
         }
         if (kind.stayOpen) {
             // Move the check in place; the sample preview
@@ -2833,8 +2869,11 @@ class MainActivity : Activity() {
         if (!::ttsButtonIcon.isInitialized) return
         val on = ttsEnabled()
         setIcon(ttsIconView, if (on) "ic_volume_up" else "ic_volume_off")
-        ttsButtonIcon.background = circleBg(
-            if (on) COLOR_ACCENT else COLOR_MUTED, filled = false
+        ttsButtonIcon.background = filledCircleBg(
+            if (on) COLOR_BUTTON else COLOR_BUTTON_OFF
+        )
+        ttsIconView.imageTintList = ColorStateList.valueOf(
+            if (on) Color.BLACK else COLOR_TEXT
         )
         ttsButtonIcon.contentDescription =
             if (on) "読み上げ ON（タップでOFF）" else "読み上げ OFF（タップでON）"
@@ -3438,12 +3477,28 @@ class MainActivity : Activity() {
                 )
             }
         }
+        // Non-idle (0.19.0, record 88): follow 180-degree
+        // flips by rotating only, no演出. Camera / alarm /
+        // dialog / pairing stay blocked; auto-rotation OFF
+        // or the演出 setting OFF maintains orientation.
+        val canAlign = !canFire && !upsideBlocked() &&
+            autoRotationOn() && upsideEnabled()
         if (upsidePolicy.onOrientation(
                 lastOrientationDeg, now,
-                currentReverse(), canFire
+                currentReverse(), canFire || canAlign
             )
         ) {
-            startUpside(manual = false)
+            if (canFire) {
+                startUpside(manual = false)
+            } else {
+                val target =
+                    upsidePolicy.classify(lastOrientationDeg)
+                if (target != null) {
+                    applyScreenOrientation(
+                        target, "align-nonidle")
+                    upsidePolicy.cancel(now)
+                }
+            }
         }
     }
 
@@ -3572,6 +3627,7 @@ class MainActivity : Activity() {
             hideScreensaver()
         }
         applyEffectiveAvatar()
+        updateMainLayoutMode()
     }
 
     /** Wake-from-sleep: waking face for ~3 s (0.13.0). */
@@ -3629,12 +3685,15 @@ class MainActivity : Activity() {
         // the Wi-Fi summary (reason included), not a bare
         // 未接続 / 接続中… that hid why. Other faces keep
         // their own label.
-        val base = if (state == AvatarState.DARK ||
-            state == AvatarState.WORKING
-        ) {
-            runtime?.wifiMainLabelText ?: state.labelJa
-        } else {
-            state.labelJa
+        val base = when (state) {
+            AvatarState.DARK, AvatarState.WORKING ->
+                runtime?.wifiMainLabelText ?: state.labelJa
+            // Server activity (record 93): label only,
+            // face unchanged. Recording/speaking/pairing
+            // keep their own label below.
+            AvatarState.WAITING, AvatarState.IDLE ->
+                runtime?.activityLabel ?: state.labelJa
+            else -> state.labelJa
         }
         // Queued sends (0.15.4) ride the state label:
         // 「考え中…・送信待ち2件」.
@@ -3679,6 +3738,15 @@ class MainActivity : Activity() {
                 applyEffectiveAvatar()
             }
             updateScreensaver(now)
+            if (BubbleTimeout.shouldHide(
+                    bubbleTimeoutSec(),
+                    runtimeAvatarState == AvatarState.IDLE,
+                    bubblesShowing, now, bubbleLastActivityMs
+                )
+            ) {
+                Log.i("AtomGadget", "ui: bubbles auto-hide")
+                showBubbles("", "", scrollToBottom = false)
+            }
             evaluateUpside()
             // No per-frame avatar transforms since 0.14.0 (the
             // video clips move on their own), so the ticker
@@ -3813,6 +3881,7 @@ class MainActivity : Activity() {
             if (screen != Screen.MAIN) showScreen(Screen.MAIN)
         }
         applyEffectiveAvatar()
+        updateMainLayoutMode()
     }
 
     /** Long-press copy (0.13.4): clipboard + toast, log length only. */
@@ -4484,6 +4553,13 @@ class MainActivity : Activity() {
             setStroke(dp(2), strokeColor)
         }
 
+    /** Material filled round button (0.19.0, record 88). */
+    private fun filledCircleBg(color: Int): GradientDrawable =
+        GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(color)
+        }
+
     private fun darkButton(text: String, onClick: () -> Unit): Button =
         Button(this).apply {
             this.text = text
@@ -4805,7 +4881,9 @@ class MainActivity : Activity() {
             alpha = if (enabled) 1f else 0.35f
         }
         val circle = FrameLayout(this).apply {
-            background = circleBg(COLOR_MUTED, filled = true)
+            background = filledCircleBg(
+                if (enabled) COLOR_BUTTON else COLOR_BUTTON_OFF
+            )
             contentDescription = caption
             isEnabled = enabled
             if (enabled) {
@@ -4815,7 +4893,11 @@ class MainActivity : Activity() {
             }
         }
         // Icon about half the circle, like the old emoji.
-        circle.addView(iconView(icon, sizeDp * 55 / 100))
+        circle.addView(iconView(icon, sizeDp * 55 / 100).apply {
+            imageTintList = ColorStateList.valueOf(
+                if (enabled) Color.BLACK else COLOR_MUTED
+            )
+        })
         col.addView(circle, LinearLayout.LayoutParams(dp(sizeDp), dp(sizeDp)))
         // No visible caption since 0.18.1 on the main page
         // (owner: labels unnecessary); the left menu shows
@@ -5007,7 +5089,15 @@ class MainActivity : Activity() {
         val frame = FrameLayout(this)
         val main = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            // Avatar glides center<->top (0.19.0).
+            layoutTransition = android.animation.LayoutTransition()
         }
+        mainColumn = main
+        // Top spacer centers the avatar while idle; it
+        // collapses when bubbles / active states show.
+        topSpacer = View(this)
+        main.addView(topSpacer, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
 
         // Avatar: original square, full width (0.18.3).
         avatarView = ImageView(this).apply {
@@ -5163,28 +5253,49 @@ class MainActivity : Activity() {
         }
         main.addView(confirmButton)
 
-        // Reply bubble; long-press copies (0.18.1: history
-        // moved to its own bottom-left button).
+        // Bubbles (0.19.0, record 88): user transcript and
+        // reply as separate history-colored bubbles in one
+        // flick-scrollable area; long-press copies.
+        userView = TextView(this).apply { setTextColor(COLOR_TEXT) }
         replyView = TextView(this).apply {
             text = ReplyBubble.PLACEHOLDER
             setTextColor(COLOR_TEXT)
         }
-        val replyScroll = ScrollView(this)
-        replyScroll.addView(replyView)
-        // 0.13.1: the ScrollView (and its TextView) consumed
-        // every tap inside the bubble. Detect a long press
-        // (small move, held) on the scroll surface itself;
-        // real scroll drags still scroll. Short taps do
-        // nothing since 0.18.1 (history has its own button).
+        fun bubbleOf(view: TextView, color: Int, desc: String) =
+            LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = roundedBg(color, 18f)
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                contentDescription = desc
+                addView(view)
+            }
+        userBubble = bubbleOf(
+            userView, COLOR_BUBBLE_MINE, "認識テキスト（長押しでコピー）")
+        replyBubble = bubbleOf(
+            replyView, COLOR_BUBBLE, "返信（長押しでコピー）")
+        val bubbleColumn = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(
+                dp(MainLayout.REPLY_SIDE_MARGIN_DP), dp(6),
+                dp(MainLayout.REPLY_SIDE_MARGIN_DP),
+                dp(MainLayout.REPLY_BOTTOM_PADDING_DP))
+            addView(userBubble, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(6) })
+            addView(replyBubble, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT))
+        }
+        bubbleScroll = ScrollView(this).apply {
+            visibility = View.GONE
+            addView(bubbleColumn)
+        }
         var downX = 0f; var downY = 0f; var downAt = 0L
-        // Registered on the ScrollView only, in raw (screen)
-        // coordinates (0.13.10): the old dual registration on
-        // scroll + child mixed two coordinate systems once
-        // scrolled, and could see one gesture twice. The
-        // TextView is not clickable, so touches fall through
-        // to the ScrollView's listener; returning false keeps
-        // real scroll drags scrolling.
-        val longPressCopy = View.OnTouchListener { _, ev ->
+        bubbleScroll.setOnTouchListener { _, ev ->
+            // Any touch/scroll counts as interaction for
+            // the auto-hide timer.
+            bubbleLastActivityMs = SystemClock.uptimeMillis()
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     downX = ev.rawX; downY = ev.rawY
@@ -5193,15 +5304,26 @@ class MainActivity : Activity() {
                 MotionEvent.ACTION_UP -> {
                     if (downAt != 0L) {
                         val moved = kotlin.math.hypot(
-                            ev.rawX - downX, ev.rawY - downY
-                        )
+                            ev.rawX - downX, ev.rawY - downY)
                         val heldMs =
                             SystemClock.uptimeMillis() - downAt
                         if (moved < dp(12) && heldMs >= 500) {
-                            // Long-press copies the reply
-                            // (0.13.4). Empty bubble: copyText
-                            // no-ops.
-                            copyText(replyView.text.toString())
+                            // Copy the bubble under the finger
+                            // (approx: upper half = user when
+                            // both show); empty no-ops.
+                            val userShown =
+                                userBubble.visibility == View.VISIBLE
+                            val replyShown =
+                                replyBubble.visibility == View.VISIBLE
+                            val yInScroll = ev.y + bubbleScroll.scrollY
+                            copyText(when {
+                                userShown && replyShown &&
+                                    yInScroll < userBubble.bottom ->
+                                    userView.text.toString()
+                                replyShown -> replyView.text.toString()
+                                userShown -> userView.text.toString()
+                                else -> ""
+                            })
                         }
                     }
                     downAt = 0L
@@ -5210,38 +5332,11 @@ class MainActivity : Activity() {
             }
             false
         }
-        replyScroll.setOnTouchListener(longPressCopy)
-        replyBubble = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = roundedBg(COLOR_BUBBLE, 18f)
-            // Bottom padding keeps text above the overlaid
-            // bottom buttons while the bubble background
-            // extends behind them to the screen bottom.
-            setPadding(
-                dp(12), dp(10), dp(12),
-                dp(MainLayout.REPLY_BOTTOM_PADDING_DP)
-            )
-            contentDescription = "返信（長押しでコピー）"
-        }
-        replyBubble.addView(
-            replyScroll,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.MATCH_PARENT
-            )
-        )
-        main.addView(
-            replyBubble,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
-            ).apply {
-                // Minimal margins on all sides (0.18.4).
-                leftMargin = dp(MainLayout.REPLY_SIDE_MARGIN_DP)
-                rightMargin = dp(MainLayout.REPLY_SIDE_MARGIN_DP)
-                topMargin = dp(MainLayout.AVATAR_REPLY_GAP_DP)
-                bottomMargin = 0
-            }
-        )
+        main.addView(bubbleScroll, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+        bottomSpacer = View(this)
+        main.addView(bottomSpacer, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
         applyReplyFontSize()
 
         // Bottom (0.18.0): large camera centered, TTS right.
@@ -5257,9 +5352,11 @@ class MainActivity : Activity() {
             Log.i("AtomGadget", "ui: history open")
             showScreen(Screen.HISTORY)
         }
-        val (cameraBtn, _) = roundButton("ic_photo_camera", "カメラ", true, 72) {
-            openCameraScreen()
-        }
+        val (cameraBtn, cameraCircle) = roundButton(
+            "ic_photo_camera", "カメラ", true, 72
+        ) { openCameraScreen() }
+        cameraButtonCol = cameraBtn
+        cameraButtonCircle = cameraCircle
         val (ttsBtn, ttsCircle) = roundButton("ic_volume_up", "読み上げ", true) {
             setTtsEnabled(!ttsEnabled())
         }
@@ -5315,10 +5412,74 @@ class MainActivity : Activity() {
         return frame
     }
 
+    private fun bubbleTimeoutSec(): Int = BubbleTimeout.normalize(
+        uiPrefs().getInt(
+            "bubble_timeout_sec", BubbleTimeout.DEFAULT_SEC))
+
+    private fun refreshBubbleTimeoutSummary() {
+        if (::bubbleTimeoutView.isInitialized) {
+            bubbleTimeoutView.text =
+                BubbleTimeout.labelJa(bubbleTimeoutSec())
+        }
+    }
+
+    /** Show/hide transcript+reply bubbles (0.19.0). */
+    private fun showBubbles(
+        userText: String, replyText: String,
+        scrollToBottom: Boolean = true
+    ) {
+        if (!::bubbleScroll.isInitialized) return
+        userView.text = userText
+        replyView.text = replyText
+        userBubble.visibility =
+            if (userText.isEmpty()) View.GONE else View.VISIBLE
+        replyBubble.visibility =
+            if (replyText.isEmpty()) View.GONE else View.VISIBLE
+        bubblesShowing =
+            userText.isNotEmpty() || replyText.isNotEmpty()
+        if (bubblesShowing) {
+            bubbleLastActivityMs = SystemClock.uptimeMillis()
+        }
+        updateMainLayoutMode()
+        if (bubblesShowing && scrollToBottom) {
+            bubbleScroll.post {
+                bubbleScroll.fullScroll(View.FOCUS_DOWN)
+            }
+        }
+    }
+
+    /** Centered idle vs avatar-top layout (0.19.0). */
+    private fun updateMainLayoutMode() {
+        if (!::topSpacer.isInitialized) return
+        val centered = MainScreenMode.centered(
+            runtimeAvatarState, bubblesShowing, pairingConfirm)
+        if (mainCentered == centered) return
+        mainCentered = centered
+        topSpacer.visibility =
+            if (centered) View.VISIBLE else View.GONE
+        bottomSpacer.visibility =
+            if (centered) View.VISIBLE else View.GONE
+        bubbleScroll.visibility =
+            if (centered) View.GONE else View.VISIBLE
+        // Camera large only while centered; same size as
+        // the others otherwise, freeing bubble area.
+        val camDp = if (MainScreenMode.cameraLarge(centered)) 72 else 52
+        cameraButtonCircle.layoutParams =
+            LinearLayout.LayoutParams(dp(camDp), dp(camDp))
+        (cameraButtonCircle.getChildAt(0) as? ImageView)
+            ?.layoutParams = FrameLayout.LayoutParams(
+                dp(camDp * 55 / 100), dp(camDp * 55 / 100),
+                Gravity.CENTER)
+        Log.i("AtomGadget",
+            "ui: main layout centered=$centered " +
+                "bubbles=$bubblesShowing")
+    }
+
     private fun applyReplyFontSize() {
         if (!::replyBubble.isInitialized) return
         val size = replyFontSize()
         replyView.textSize = size.textSp
+        if (::userView.isInitialized) userView.textSize = size.textSp
         // Frame height adapts to the space under the square
         // avatar (0.18.3, weight 1 in buildMainView); only
         // the font size is selectable.
@@ -5640,6 +5801,12 @@ class MainActivity : Activity() {
         ) {
             showSettingChoice(SettingChoiceKind.REPLY_FONT_SIZE)
         }
+        bubbleTimeoutView = settingRow(
+            list, "フキダシ表示時間",
+            BubbleTimeout.labelJa(bubbleTimeoutSec())
+        ) {
+            showSettingChoice(SettingChoiceKind.BUBBLE_TIMEOUT)
+        }
         ttsStateView = settingRow(list, "読み上げ（TTS）", "ON") {
             showSettingChoice(SettingChoiceKind.TTS_ENABLED)
         }
@@ -5893,6 +6060,8 @@ class MainActivity : Activity() {
         private val COLOR_ACCENT = Color.rgb(0x4D, 0xD0, 0xC4)
         private val COLOR_RECORDING = Color.rgb(0xFF, 0x40, 0x40)
         private val COLOR_WARN = Color.rgb(0xFF, 0xC1, 0x07)
+        private val COLOR_BUTTON = Color.rgb(0x4D, 0xD0, 0xC4)
+        private val COLOR_BUTTON_OFF = Color.rgb(0x37, 0x47, 0x4F)
         private val COLOR_DIVIDER = Color.rgb(0x26, 0x30, 0x3A)
 
         /** Survives Activity recreation within the process, so
