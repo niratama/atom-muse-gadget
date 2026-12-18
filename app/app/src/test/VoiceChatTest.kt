@@ -944,9 +944,10 @@ fun sendQueueTests() {
 
 
 private fun earlyReplyTests() {
-    // Record 91: intermediate reply done while busy is
-    // claimed for early bubble display; TTS at final
-    // presentation is the diff only.
+    // Records 91/95: intermediate reply done while busy
+    // is claimed for early bubble display and spoken at
+    // once (spokenText = newly claimed diff only); TTS
+    // at final presentation is the remaining diff only.
     var now = 2_000_000L
     val t = ChatTurnTracker { now }
     t.beginTurn()
@@ -965,16 +966,22 @@ private fun earlyReplyTests() {
     t.feed(event("delta.message_done", mapOf(
         "message_id" to "r1", "parent_message_id" to "u1",
         "session_id" to "chat-1", "display_text" to "実装してるよ"), seq = 4))
+    val firstEarly = t.claimEarlyReply()
     check("early: intermediate claimed while busy",
-        t.claimEarlyReplyText() == "実装してるよ")
+        firstEarly?.displayText == "実装してるよ")
+    check("early: intermediate spoken at claim",
+        firstEarly?.spokenText == "実装してるよ")
     check("early: second claim empty", t.claimEarlyReplyText() == null)
     check("early: turn not complete while busy", !t.complete())
     // Second intermediate: cumulative bubble text.
     t.feed(event("message.assistant", mapOf(
         "message_id" to "r2", "parent_message_id" to "u1",
         "session_id" to "chat-1", "display_text" to "もう少し待って"), seq = 5))
+    val secondEarly = t.claimEarlyReply()
     check("early: cumulative intermediates",
-        t.claimEarlyReplyText() == "実装してるよ\n\nもう少し待って")
+        secondEarly?.displayText == "実装してるよ\n\nもう少し待って")
+    check("early: only new intermediate spoken",
+        secondEarly?.spokenText == "もう少し待って")
     // Final reply lands after idle: not claimed early,
     // and it alone is the spoken diff.
     t.feed(event("agent.status", mapOf(
@@ -992,8 +999,9 @@ private fun earlyReplyTests() {
     check("early: turn still completes normally", t.complete())
     t.endTurn()
 
-    // No final follows: the last early reply is spoken
-    // at final presentation instead of silence.
+    // No final follows: the early reply was already
+    // spoken at claim, so final presentation is silent
+    // (no double-read of the last intermediate).
     t.beginTurn()
     t.acknowledge(mapOf("result" to mapOf(
         "message_id" to "u2", "session_id" to "chat-1")))
@@ -1009,8 +1017,8 @@ private fun earlyReplyTests() {
         t.claimEarlyReplyText() == "答えだよ")
     t.feed(event("agent.status", mapOf(
         "activity_code" to "idle", "session_id" to "chat-1"), seq = 11))
-    check("early: sole early reply spoken at final",
-        t.finalSpokenText() == "答えだよ")
+    check("early: sole early reply not re-spoken at final",
+        t.finalSpokenText() == "")
     t.endTurn()
 
     // Not busy: no early claim, full text spoken (the
@@ -1030,7 +1038,8 @@ private fun earlyReplyTests() {
     t.endTurn()
 
     // Text replaced after early display re-fires the
-    // cumulative bubble and the updated text is spoken.
+    // cumulative bubble and the updated text is spoken
+    // at re-claim; final presentation stays silent.
     t.beginTurn()
     t.acknowledge(mapOf("result" to mapOf(
         "message_id" to "u4", "session_id" to "chat-1")))
@@ -1047,10 +1056,13 @@ private fun earlyReplyTests() {
     t.feed(event("message.assistant", mapOf(
         "message_id" to "r6", "parent_message_id" to "u4",
         "session_id" to "chat-1", "display_text" to "途中の更新"), seq = 17))
+    val replacedEarly = t.claimEarlyReply()
     check("early: replaced text re-claimed",
-        t.claimEarlyReplyText() == "途中の更新")
-    check("early: replaced text spoken at final",
-        t.finalSpokenText() == "途中の更新")
+        replacedEarly?.displayText == "途中の更新")
+    check("early: replaced text spoken at re-claim",
+        replacedEarly?.spokenText == "途中の更新")
+    check("early: replaced text not re-spoken at final",
+        t.finalSpokenText() == "")
     t.endTurn()
 
     // beginTurn resets early state: same ids in a new

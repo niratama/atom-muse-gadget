@@ -53,18 +53,20 @@ class WifiSession(
     // utterance pairs into chat history (0.13.2); out-of-turn
     // replies ([to_atom], or all when speak-all is on) pass null.
     // Own-turn final presentation also passes the spoken
-    // diff (record 91): intermediate replies already shown
-    // early via [onEarlyReply] are not read aloud, so the
-    // spoken text can be a subset of the displayed text.
+    // diff (record 91): intermediate replies already
+    // presented early via [onEarlyReply] were read aloud
+    // then (record 95), so the final spoken text can be
+    // a subset of the displayed text.
     // Out-of-turn replies pass null (speak the full text).
     private val onReply: (String, String?, String?) -> Unit,
     // Intermediate reply early display (record 91): a
     // reply that finished while the agent is still busy
     // (e.g. waiting_for_subagents) is shown in the bubble
-    // at once, cumulative across intermediates, without
-    // TTS or history. The final [onReply] still fires at
-    // turn end with the full text.
-    private val onEarlyReply: (String) -> Unit = {},
+    // at once, cumulative across intermediates for the
+    // bubble plus the newly claimed diff for TTS
+    // (record 95), without history. The final [onReply]
+    // still fires at turn end with the full text.
+    private val onEarlyReply: (String, String) -> Unit = { _, _ -> },
     // Transcript early display: fired during a turn as soon
     // as tracker.userText changes to a non-empty value (the
     // message.user row landing, incl. held pre-ack rows
@@ -1130,8 +1132,8 @@ class WifiSession(
     }
 
     /**
-     * Early-display a finished intermediate reply while
-     * the agent is still busy (record 91). Claim under
+     * Early-present a finished intermediate reply while
+     * the agent is still busy (records 91/95). Claim under
      * trackerLock (turnPresented already claimed by the
      * final path means the full text is on its way, so
      * nothing is claimed early); callback under
@@ -1141,17 +1143,18 @@ class WifiSession(
      * face and the final presentation are unchanged.
      */
     private fun checkEarlyReply() {
-        val text = synchronized(trackerLock) {
+        val early = synchronized(trackerLock) {
             if (turnPresented) return
-            tracker.claimEarlyReplyText()
+            tracker.claimEarlyReply()
         } ?: return
         log(
             "wifi-session: intermediate reply early-displayed " +
-                "(len=${text.length})"
+                "(len=${early.displayText.length}, " +
+                "spokenLen=${early.spokenText.length})"
         )
         synchronized(presentationLock) {
             try {
-                onEarlyReply(text)
+                onEarlyReply(early.displayText, early.spokenText)
             } catch (e: Exception) {
                 // Class name only, like fireTranscript.
                 log(
@@ -1180,10 +1183,9 @@ class WifiSession(
             // onReply) fires onTurnEnded exactly once.
             turnPresented = true
             text = tracker.replyText()
-            // Spoken diff (record 91): early-shown
-            // intermediates are display-only; speech is
-            // the final diff (or the last early reply
-            // when no diff followed).
+            // Spoken diff (records 91/95): intermediates
+            // were spoken when claimed early; speech here
+            // is only what has not been spoken yet.
             spokenText = tracker.finalSpokenText()
             userText = tracker.userText
             log(
@@ -1939,7 +1941,7 @@ class WifiSession(
         private const val HISTORY_TIMEOUT_MS = 30_000L
         // Kept in step with GadgetRuntime.VERSION by hand (this
         // file stays Android-free for the JVM tests).
-        private const val USER_AGENT = "atomgadget/0.19.4 (Unihertz Atom; Android 9)"
+        private const val USER_AGENT = "atomgadget/0.19.5 (Unihertz Atom; Android 9)"
         private const val PING_INTERVAL_MS = 20_000L
         private const val MAX_REDIRECTS = 5
         private const val MAX_CONTROL_MESSAGE_BYTES = 256 * 1024

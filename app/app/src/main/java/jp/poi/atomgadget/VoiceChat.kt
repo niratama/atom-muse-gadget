@@ -651,9 +651,10 @@ class ChatTurnTracker(
      * to the trimmed text snapshot that was displayed.
      * A done reply landing while the agent is still busy
      * (e.g. waiting_for_subagents) is an intermediate
-     * reply; it goes to the bubble at once, without TTS,
-     * and the final presentation speaks only the diff
-     * (see [finalSpokenText]).
+     * reply; it goes to the bubble and TTS at once
+     * (record 95: display-only until turn end read as a
+     * TTS delay), and the final presentation speaks
+     * only the diff (see [finalSpokenText]).
      */
     private val earlyDisplayed = LinkedHashMap<String, String>()
     private val ignored = LinkedHashSet<String>()
@@ -1040,66 +1041,69 @@ class ChatTurnTracker(
         replies.values.map { it.text.trim() }.filter { it.isNotEmpty() }
             .joinToString("\n\n")
 
+    /** Early claim: cumulative bubble text + newly spoken diff. */
+    data class EarlyReply(val displayText: String, val spokenText: String)
+
     /**
-     * Claim newly done replies for early bubble display
-     * (record 91, owner choice 2026-12-18: show the
-     * intermediate reply, TTS only the final). Only
-     * while busy: a reply that lands after the agent
-     * went idle is the final one and keeps the existing
-     * presentation path (quiet grace, then display +
-     * TTS together). Returns the cumulative early text
-     * (all early-shown replies joined, so the bubble
-     * replaces rather than appends), or null when there
-     * is nothing new. A done reply whose text is later
-     * replaced (message.assistant row after
-     * delta.message_done) re-fires with the updated
-     * cumulative text. Claiming records the snapshot;
+     * Claim newly done replies for early presentation
+     * (record 91; record 95 speaks them at once too).
+     * Only while busy: a reply that lands after the
+     * agent went idle is the final one and keeps the
+     * existing presentation path (quiet grace, then
+     * display + TTS together). [EarlyReply.displayText]
+     * is cumulative (all early-shown replies joined, so
+     * the bubble replaces rather than appends);
+     * [EarlyReply.spokenText] is only the replies that
+     * changed since the last claim, so each intermediate
+     * is read aloud once, when it lands, instead of
+     * waiting for the whole turn to end. A done reply
+     * whose text is later replaced (message.assistant
+     * row after delta.message_done) re-fires with the
+     * updated cumulative text and speaks the updated
+     * text. Claiming records the snapshot;
      * [finalSpokenText] then excludes unchanged early
-     * replies from speech. Turn-end conditions are
-     * untouched.
+     * replies. Turn-end conditions are untouched.
      */
-    fun claimEarlyReplyText(): String? {
+    fun claimEarlyReply(): EarlyReply? {
         if (!active || !acknowledged || !busy || timedOut()) return null
-        var changed = false
+        val changed = mutableListOf<String>()
         for ((id, reply) in replies) {
             if (!reply.done) continue
             val text = reply.text.trim()
             if (text.isEmpty()) continue
             if (earlyDisplayed[id] != text) {
                 earlyDisplayed[id] = text
-                changed = true
+                changed += text
             }
         }
-        if (!changed) return null
-        return replies.keys.mapNotNull { earlyDisplayed[it] }
+        if (changed.isEmpty()) return null
+        val display = replies.keys.mapNotNull { earlyDisplayed[it] }
             .joinToString("\n\n")
-            .takeIf { it.isNotEmpty() }
+        if (display.isEmpty()) return null
+        return EarlyReply(display, changed.joinToString("\n\n"))
     }
+
+    /** Cumulative early bubble text only (tests/compat). */
+    fun claimEarlyReplyText(): String? = claimEarlyReply()?.displayText
 
     /**
      * Text to speak at final presentation: the diff
-     * since early display (replies never shown early,
-     * plus early replies whose text changed after the
-     * snapshot), so intermediate replies are not read
-     * aloud. When there is no diff — the early-shown
-     * reply turned out to be the turn's last word (no
-     * final reply followed, or the turn timed out) —
-     * the last early reply is spoken instead, so a
-     * turn never ends silent just because its only
-     * reply was shown early. "" when there is no reply
-     * text at all.
+     * since early presentation (replies never shown
+     * early, plus early replies whose text changed
+     * after the snapshot). Early replies were already
+     * spoken when claimed (record 95), so no diff
+     * means silence here — re-speaking the last
+     * intermediate at turn end was the old record-92
+     * fallback and would now double-read it. "" when
+     * there is nothing new to speak.
      */
-    fun finalSpokenText(): String {
-        val diff = replies.entries
+    fun finalSpokenText(): String =
+        replies.entries
             .map { (id, reply) -> id to reply.text.trim() }
             .filter { (id, text) ->
                 text.isNotEmpty() && earlyDisplayed[id] != text
             }
-            .map { it.second }
-        if (diff.isNotEmpty()) return diff.joinToString("\n\n")
-        return replies.keys.mapNotNull { earlyDisplayed[it] }
-            .lastOrNull() ?: ""
-    }
+            .joinToString("\n\n") { it.second }
 
     /**
      * Out-of-turn presentation: [to_atom]-marked assistant text

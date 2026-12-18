@@ -237,7 +237,7 @@ class GadgetRuntime(private val appContext: Context) {
         private const val CHUNK_MAGIC = 0xFE
         private const val CHUNK_HEADER_BYTES = 3
         private const val MAX_NOTIFY_CHUNK = 160
-        const val VERSION = "0.19.4"
+        const val VERSION = "0.19.5"
         const val SIDE_CHAT_LIST_WAIT_MS = 180_000L
         // Linux network.py CURRENT_CONNECTION_LABEL: the dummy
         // wifi_scan entry offered when already online.
@@ -3083,7 +3083,7 @@ class GadgetRuntime(private val appContext: Context) {
         onReply = { text, userText, spokenText ->
             presentReply(text, userText, spokenText)
         },
-        onEarlyReply = { text -> presentEarlyReply(text) },
+        onEarlyReply = { text, spoken -> presentEarlyReply(text, spoken) },
         onTranscript = { text -> applyTranscript(text) },
         onActivity = { code, text -> applyActivity(code, text) },
         onTurnEnded = {
@@ -4085,32 +4085,41 @@ class GadgetRuntime(private val appContext: Context) {
     }
 
     /**
-     * Intermediate reply early display (record 91): the
-     * bubble only — no TTS, no history (the final
-     * presentation records the full turn and speaks the
-     * diff). Cumulative text replaces the bubble, like
-     * a final reply; the thinking face stays because
-     * the turn is still in flight. The side-chat list
-     * window suppresses it: that reply is JSON machinery
-     * and must not flash on screen before the import
-     * summary replaces it.
+     * Intermediate reply early presentation (records
+     * 91/95): bubble + TTS at once. [text] is the
+     * cumulative bubble text; [spokenText] is only the
+     * newly claimed intermediate(s), read aloud now
+     * instead of at turn end (display-only until then
+     * read as a TTS delay, owner report 2026-12-19).
+     * History still waits for the final presentation,
+     * which speaks only the remaining diff. The
+     * side-chat list window suppresses both: that
+     * reply is JSON machinery and must not flash on
+     * screen or be read before the import summary
+     * replaces it.
      */
-    private fun presentEarlyReply(text: String) {
+    private fun presentEarlyReply(text: String, spokenText: String) {
         if (sideChatListPendingUntilMs > 0L &&
             System.currentTimeMillis() <= sideChatListPendingUntilMs
         ) {
             log(
-                "chat: intermediate reply early display " +
+                "chat: intermediate reply early presentation " +
                     "suppressed in list window (len=${text.length})"
             )
             return
         }
         val display = SpokenText.displayText(text)
-        if (display.isEmpty() || display == lastReplyText) return
-        lastReplyText = display
-        log("ui: intermediate reply displayed (len=${display.length})")
-        uiListener?.onReply(display)
-        wakeScreenBriefly()
+        if (display.isNotEmpty() && display != lastReplyText) {
+            lastReplyText = display
+            log("ui: intermediate reply displayed (len=${display.length})")
+            uiListener?.onReply(display)
+            wakeScreenBriefly()
+        }
+        // Speak even when the bubble deduped (same text
+        // re-claimed after a replacement) or shaped to
+        // nothing displayable; embed tokens shape away.
+        val toSpeak = SpokenText.displayText(spokenText)
+        if (toSpeak.isNotEmpty()) speakReply(toSpeak)
     }
 
     /**
@@ -4183,8 +4192,9 @@ class GadgetRuntime(private val appContext: Context) {
         uiListener?.onReply(display)
         updateStatus("返信受信")
         wakeScreenBriefly()
-        // TTS only the final diff (record 91): early-shown
-        // intermediates stay display-only. A diff that
+        // TTS only the final diff (records 91/95):
+        // intermediates were spoken when claimed early.
+        // A diff that
         // shapes to nothing (embed token only) is silent.
         val toSpeak = spokenText
             ?.let { SpokenText.displayText(it) } ?: display
