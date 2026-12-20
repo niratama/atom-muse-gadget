@@ -22,6 +22,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.database.ContentObserver
 import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioRecord
@@ -237,7 +238,7 @@ class GadgetRuntime(private val appContext: Context) {
         private const val CHUNK_MAGIC = 0xFE
         private const val CHUNK_HEADER_BYTES = 3
         private const val MAX_NOTIFY_CHUNK = 160
-        const val VERSION = "0.19.5"
+        const val VERSION = "0.20.10"
         const val SIDE_CHAT_LIST_WAIT_MS = 180_000L
         // Linux network.py CURRENT_CONNECTION_LABEL: the dummy
         // wifi_scan entry offered when already online.
@@ -771,6 +772,11 @@ class GadgetRuntime(private val appContext: Context) {
         // sleeping out its backoff, and is marked down at once
         // when the network goes away.
         registerNetworkCallback()
+        // Issue #1: follow preferred-TTS-engine switches
+        // for the whole service lifetime, not just while
+        // the Activity is resumed: replies can be spoken
+        // screen-off, and a switch then must rebind too.
+        registerTtsSynthObserver()
         startHeadset()
         log("app started; identity suffix=$suffix name=$deviceName node=$nodeId")
         log("device identity: device_id=$deviceId mac=$macAddress")
@@ -848,6 +854,10 @@ class GadgetRuntime(private val appContext: Context) {
         // destroy. The worker/advScheduler shutdown at the
         // end is then just executor cleanup, not the guard.
         if (!bleGate.markStopped()) return
+        // Before the TTS shutdown below, so a synth-change
+        // callback cannot rebind (recreate) an engine on a
+        // stopping runtime (issue #1).
+        unregisterTtsSynthObserver()
         stopCapture(flush = false)
         stopMemoCapture(send = false)
         // Drop queued sends and any pending single-shot
@@ -893,6 +903,8 @@ class GadgetRuntime(private val appContext: Context) {
             speechQueue.clear()
             speechWatchdog?.let { avatarHandler.removeCallbacks(it) }
             speechWatchdog = null
+            cancelTtsInitWatchdogLocked()
+            ttsFallbackFor = null
             try { tts?.shutdown() } catch (e: Exception) { /* ignore */ }
             sanottsEngine?.stop()
             tts = null
@@ -3108,6 +3120,77 @@ class GadgetRuntime(private val appContext: Context) {
     /** True while the Wi-Fi Noise session is up (settings). */
     fun wifiSessionUp(): Boolean = wifiSession.isUp()
 
+    /**
+     * VM image fetch spike (record 97): fetch [path] via
+     * GET /fs/raw on a worker thread; [onDone] runs on
+     * that thread with the result (null on failure), so
+     * the caller hops to the UI thread itself. Path rules
+     * and caps are WifiSession/VmFileFetch's.
+     */
+    fun fetchVmFileAsync(
+        path: String, onDone: (VmFileResult?) -> Unit
+    ) {
+        Thread({
+            val result = try {
+                wifiSession.fetchVmFile(path)
+            } catch (e: Exception) {
+                log(
+                    "vm-file: fetch failed " +
+                        "(${e.javaClass.simpleName}: ${e.message})"
+                )
+                null
+            }
+            onDone(result)
+        }, "vm-file-fetch").also {
+            it.isDaemon = true
+            it.start()
+        }
+    }
+
+    /**
+     * Media tap fetch (record 98): stream [path] to the
+     * temp cache file [dest] on a worker thread. Callbacks
+     * run on that thread (progress too); the caller hops
+     * to the UI thread and owns rename/delete of [dest].
+     * [isCancelled] is the viewer's generation check.
+     * Logs kind/status/bytes only (WifiSession's line).
+     */
+    fun fetchMediaAsync(
+        kind: MediaKind,
+        path: String,
+        dest: java.io.File,
+        isCancelled: () -> Boolean,
+        onProgress: (Long, Long?) -> Unit,
+        onDone: (VmFetchOutcome) -> Unit
+    ) {
+        Thread({
+            val result = try {
+                wifiSession.fetchVmFileToFile(
+                    kind, path, dest, isCancelled, onProgress
+                )
+            } catch (e: Exception) {
+                log(
+                    "media: fetch failed kind=$kind " +
+                        "(${e.javaClass.simpleName})"
+                )
+                VmFetchOutcome(VmFetchStatus.IO_ERROR)
+            }
+            onDone(result)
+        }, "media-fetch").also {
+            it.isDaemon = true
+            it.start()
+        }
+    }
+
+    /**
+     * Media playback start (record 98): stop reply TTS so
+     * the clip and the voice do not overlap. Drops the
+     * active + queued speech, like a user interrupt.
+     */
+    fun stopSpeechForMedia() {
+        flushSpeechQueue("media playback")
+    }
+
     /** Structured Wi-Fi state (settings choice list). */
     fun wifiLinkState(): WifiLinkState = wifiSession.state()
 
@@ -3282,6 +3365,39 @@ class GadgetRuntime(private val appContext: Context) {
     private val ttsLock = Any()
     private var tts: TextToSpeech? = null
     private var ttsReady = false
+    /**
+     * Preferred system-TTS engine tracking (issue #1):
+     * [defaultSynthTracker] dedupes observer callbacks
+     * and the lazy re-checks in speakReply /
+     * ttsVoiceOptions; both only touch it under
+     * [ttsLock]. The observer lives for the service
+     * lifetime (registered in start(), removed first
+     * thing in stop()).
+     */
+    private val defaultSynthTracker =
+        SystemTtsPrefs.DefaultSynthTracker()
+    private var ttsSynthObserverRegistered = false
+    private val ttsSynthObserver =
+        object : ContentObserver(avatarHandler) {
+            override fun onChange(selfChange: Boolean) {
+                synchronized(ttsLock) {
+                    checkDefaultSynthChangedLocked("observer")
+                }
+            }
+        }
+    /**
+     * Init watchdog + fallback state (record 110): a
+     * force-stopped preferred engine never calls onInit,
+     * so creation arms [ttsInitWatchdog]; on timeout the
+     * queue is kept and another installed engine is bound
+     * explicitly. [ttsFallbackFor] names the preferred
+     * package we fell back from ("" when unset) so the
+     * fallback is attempted once per preferred value and
+     * a synth switch / rebind / stop retries preferred.
+     * Guarded by ttsLock like the fields above.
+     */
+    private var ttsInitWatchdog: Runnable? = null
+    private var ttsFallbackFor: String? = null
     /** Sequential reply speech (0.13.7); see SpeechQueue. */
     private val speechQueue = SpeechQueue()
     private val speechSeq = java.util.concurrent.atomic.AtomicLong(0)
@@ -3810,13 +3926,46 @@ class GadgetRuntime(private val appContext: Context) {
 
     private fun recordHistory(text: String, userText: String? = null) {
         synchronized(historyLock) {
-            val turns = ChatHistory.append(
-                ChatHistory.decode(uiPrefs().getString("chat_history", null)),
-                ChatTurn(
-                    System.currentTimeMillis(), text,
-                    userText?.takeIf { it.isNotEmpty() }
+            val existing = ChatHistory.decode(
+                uiPrefs().getString("chat_history", null))
+            // Updated row re-presentation (record 112): the
+            // same reply arriving again with media refs the
+            // shown version lacked replaces the last turn
+            // instead of duplicating it in local history.
+            val last = existing.lastOrNull()
+            val lastParsed = last?.let { MediaRefs.parse(it.reply) }
+            val newParsed = MediaRefs.parse(text)
+            // Markdown links leave their label in the prose,
+            // so prose equality allows label-only additions.
+            val labels = newParsed.refs
+                .flatMap { listOfNotNull(it.label, it.basename) }
+                .toSet()
+            val proseMatches = lastParsed != null &&
+                newParsed.text.trim().removePrefix(
+                    lastParsed.text.trim())
+                    .lines().map { it.trim() }
+                    .all { it.isEmpty() || it in labels } &&
+                newParsed.text.trim().startsWith(
+                    lastParsed.text.trim())
+            val isMediaUpdate = last != null &&
+                lastParsed != null &&
+                userText.isNullOrEmpty() &&
+                proseMatches &&
+                newParsed.refs.map { it.path }.toSet()
+                    .containsAll(
+                        lastParsed.refs.map { it.path }.toSet()) &&
+                newParsed.refs.size > lastParsed.refs.size
+            val turns = if (isMediaUpdate && last != null) {
+                existing.dropLast(1) + last.copy(reply = text)
+            } else {
+                ChatHistory.append(
+                    existing,
+                    ChatTurn(
+                        System.currentTimeMillis(), text,
+                        userText?.takeIf { it.isNotEmpty() }
+                    )
                 )
-            )
+            }
             uiPrefs().edit()
                 .putString("chat_history", ChatHistory.encode(turns))
                 .apply()
@@ -3893,6 +4042,13 @@ class GadgetRuntime(private val appContext: Context) {
      * the init log) has the list.
      */
     fun ttsVoiceOptions(): List<String>? {
+        // Lazy synth-change check (issue #1): if the
+        // observer registration failed or a callback was
+        // missed, opening the voice list still rebinds
+        // instead of showing the old engine's voices.
+        synchronized(ttsLock) {
+            checkDefaultSynthChangedLocked("voice options")
+        }
         if (!jaVoicesKnown) {
             log("memo: TTS voice list: voices not known yet, " +
                 "initializing system engine")
@@ -4266,6 +4422,14 @@ class GadgetRuntime(private val appContext: Context) {
                 "memo: TTS queued (len=${spoken.length}, " +
                     "waiting=${speechQueue.waitingCount()})"
             )
+            // Lazy synth-change check (issue #1), same
+            // reason as in ttsVoiceOptions. Runs after the
+            // enqueue so a rebind that initializes
+            // synchronously pumps this item too; the pump
+            // below is then a no-op. With sanoTTS selected
+            // this only drops a stale bound system engine
+            // (the active sano utterance is untouched).
+            checkDefaultSynthChangedLocked("speak")
             if (ttsEngine() == SanottsPrefs.ENGINE_SANOTTS || tts != null) {
                 // Ready: pump now. Still initializing: onInit
                 // pumps, so early replies are not shown-only.
@@ -4273,6 +4437,218 @@ class GadgetRuntime(private val appContext: Context) {
                 return
             }
             ensureSystemTtsLocked()
+        }
+    }
+
+    // --------------------------------- system TTS rebind (issue #1)
+    //
+    // The bound TextToSpeech instance used to live until
+    // service stop: switching the Android preferred
+    // engine (Google TTS <-> chibi-tts) kept speaking
+    // with the old engine and its cached voice list, and
+    // an engine app updated in place (adb install -r)
+    // left a dead Binder that stayed silent until the
+    // service was restarted. Two recovery paths now:
+    // (1) a ContentObserver on tts_default_synth (plus a
+    // lazy re-check on speak / voice-list open in case
+    // registration failed) shuts the old engine down and
+    // re-initializes, re-acquiring jaVoiceNames and
+    // restarting the active utterance on the new
+    // engine; (2) speak() returning ERROR or an
+    // utterance onError rebinds once and retries that
+    // utterance (SpeechQueue.Item.retried caps it at
+    // one retry, so a persistently failing engine drops
+    // the utterance instead of looping).
+
+    /** Current preferred-engine package, null when unset. */
+    private fun readDefaultSynth(): String? = try {
+        Settings.Secure.getString(
+            appContext.contentResolver, "tts_default_synth"
+        )?.takeIf { it.isNotEmpty() }
+    } catch (e: Exception) {
+        log("memo: TTS default synth read failed: ${e.message}")
+        null
+    }
+
+    /** Register the synth observer; baseline first. */
+    private fun registerTtsSynthObserver() {
+        synchronized(ttsLock) {
+            // Baseline only: an engine created later binds
+            // whatever is preferred at that point, so the
+            // value at service start is not a "change".
+            defaultSynthTracker.observe(readDefaultSynth())
+            if (ttsSynthObserverRegistered) return
+            try {
+                appContext.contentResolver.registerContentObserver(
+                    Settings.Secure.getUriFor("tts_default_synth"),
+                    false, ttsSynthObserver
+                )
+                ttsSynthObserverRegistered = true
+                log("memo: TTS default synth observer registered")
+            } catch (e: Exception) {
+                // The lazy checks in speakReply /
+                // ttsVoiceOptions still catch a switch.
+                log(
+                    "memo: TTS default synth observer failed: " +
+                        "${e.message}; lazy check only"
+                )
+            }
+        }
+    }
+
+    private fun unregisterTtsSynthObserver() {
+        synchronized(ttsLock) {
+            if (ttsSynthObserverRegistered) {
+                try {
+                    appContext.contentResolver
+                        .unregisterContentObserver(ttsSynthObserver)
+                } catch (e: Exception) { /* ignore */ }
+                ttsSynthObserverRegistered = false
+            }
+            defaultSynthTracker.reset()
+        }
+    }
+
+    /**
+     * Rebind when the preferred engine changed since the
+     * last observation. Caller holds ttsLock. Duplicate
+     * callbacks and unchanged lazy checks are no-ops;
+     * a stopped runtime never recreates an engine here
+     * (stop() unregisters first, and this re-checks
+     * under the same lock stop() shuts TTS down under).
+     */
+    private fun checkDefaultSynthChangedLocked(source: String) {
+        if (!bleGate.started) return
+        val current = readDefaultSynth()
+        if (!defaultSynthTracker.observe(current)) return
+        log(
+            "memo: TTS default synth changed to " +
+                "${current ?: "(unset)"} ($source); " +
+                "rebinding system engine"
+        )
+        rebindSystemTtsLocked(
+            "default synth changed", restartActive = true
+        )
+    }
+
+    /**
+     * Shut the bound system engine down and, when it is
+     * the selected engine and there is speech bound for
+     * it (or it was bound at all, so the voice list
+     * refreshes), initialize a fresh one against the
+     * current preferred engine. Caller holds ttsLock.
+     *
+     * [restartActive] requeues the active utterance at
+     * the head (engine switch: it restarts from the
+     * beginning on the new engine, retry budget reset).
+     * The failure paths pass false because they already
+     * requeued the failed item with its retry spent.
+     * With sanoTTS selected the active utterance is
+     * sano's: it is never requeued or watchdog-cancelled
+     * here, the stale system engine is just dropped and
+     * no new one is created until system TTS is used.
+     * With no engine bound and nothing waiting, creation
+     * is deferred to the next speak / voice-list open,
+     * which binds the new preferred engine then.
+     */
+    private fun rebindSystemTtsLocked(
+        reason: String, restartActive: Boolean
+    ) {
+        val old = tts
+        val systemSelected =
+            ttsEngine() == SanottsPrefs.ENGINE_SYSTEM
+        var requeued: SpeechQueue.Item? = null
+        if (restartActive && systemSelected) {
+            speechQueue.activeId()?.let { activeId ->
+                requeued = speechQueue.requeueActive(
+                    activeId, resetRetry = true
+                )
+            }
+            if (requeued != null) {
+                speechWatchdog?.let {
+                    avatarHandler.removeCallbacks(it)
+                }
+                speechWatchdog = null
+            }
+        }
+        val create = systemSelected && (old != null ||
+            requeued != null || speechQueue.waitingCount() > 0)
+        // A rebind (synth switch or speak error) retries
+        // the preferred engine from scratch (record 110):
+        // any init watchdog on the old instance and any
+        // fallback state are void.
+        cancelTtsInitWatchdogLocked()
+        ttsFallbackFor = null
+        try { old?.shutdown() } catch (e: Exception) { /* ignore */ }
+        tts = null
+        ttsReady = false
+        jaVoiceNames = emptyList()
+        jaVoicesKnown = false
+        val oldName = systemTtsEngineName
+        systemTtsEngineName = null
+        log(
+            "memo: TTS system engine rebind ($reason, " +
+                "old=${oldName ?: "none"}, " +
+                "requeuedLen=${requeued?.text?.length ?: 0}, " +
+                "waiting=${speechQueue.waitingCount()}, " +
+                "create=$create)"
+        )
+        if (create) ensureSystemTtsLocked()
+        updateSpeakingFace()
+    }
+
+    /**
+     * Utterance error on [engine] (issue #1): a dead
+     * Binder after an engine update surfaces here (or
+     * as speak() ERROR in the pump). Rebind once and
+     * retry the utterance; a second error drops it and
+     * advances on the new engine. Errors from a stale
+     * (already rebound/shut down) engine and for
+     * non-active ids (flushed utterance reporting late)
+     * never tear down the current engine.
+     */
+    private fun onSpeechError(
+        engine: TextToSpeech, utteranceId: String?,
+        errorCode: Int?
+    ) {
+        if (utteranceId == null) return
+        synchronized(ttsLock) {
+            if (tts !== engine) {
+                log(
+                    "memo: TTS error from stale engine ignored " +
+                        "(code=${errorCode ?: "?"})"
+                )
+                return
+            }
+            if (speechQueue.activeId() != utteranceId) {
+                log(
+                    "memo: TTS error for non-active utterance " +
+                        "ignored (code=${errorCode ?: "?"})"
+                )
+                return
+            }
+            speechWatchdog?.let {
+                avatarHandler.removeCallbacks(it)
+            }
+            speechWatchdog = null
+            val requeued = speechQueue.requeueActive(utteranceId)
+            if (requeued == null) {
+                log(
+                    "memo: TTS utterance error after retry " +
+                        "(code=${errorCode ?: "?"}); dropping it"
+                )
+                finishSpeechLocked(utteranceId)
+                return
+            }
+            log(
+                "memo: TTS utterance error " +
+                    "(code=${errorCode ?: "?"}, " +
+                    "len=${requeued.text.length}); " +
+                    "rebinding and retrying once"
+            )
+            rebindSystemTtsLocked(
+                "utterance error", restartActive = false
+            )
         }
     }
 
@@ -4290,27 +4666,140 @@ class GadgetRuntime(private val appContext: Context) {
      * thread re-enters the lock before createdRef is set, so
      * its status is parked and replayed below.
      */
-    private fun ensureSystemTtsLocked() {
+    private fun ensureSystemTtsLocked(
+        engineOverride: String? = null
+    ) {
         if (tts != null) return
         var createdRef: TextToSpeech? = null
         var pendingInitStatus: Int? = null
-        val created = TextToSpeech(appContext) { status ->
+        val listener = TextToSpeech.OnInitListener { status ->
             synchronized(ttsLock) {
                 val engine = createdRef
                 if (engine == null) {
                     pendingInitStatus = status
                 } else {
-                    onTtsInitLocked(engine, status)
+                    onTtsInitLocked(engine, status, engineOverride)
                 }
             }
         }
+        val created = if (engineOverride != null) {
+            // Explicit fallback engine (record 110): the
+            // preferred one did not initialize.
+            TextToSpeech(appContext, listener, engineOverride)
+        } else {
+            TextToSpeech(appContext, listener)
+        }
         createdRef = created
         tts = created
-        pendingInitStatus?.let { onTtsInitLocked(created, it) }
+        ttsReady = false
+        if (pendingInitStatus != null) {
+            onTtsInitLocked(created, pendingInitStatus!!, engineOverride)
+        } else {
+            armTtsInitWatchdogLocked(created, engineOverride)
+        }
+    }
+
+    /** Caller holds ttsLock. */
+    private fun cancelTtsInitWatchdogLocked() {
+        ttsInitWatchdog?.let { avatarHandler.removeCallbacks(it) }
+        ttsInitWatchdog = null
+    }
+
+    /**
+     * Bound the wait for onInit (record 110). A
+     * force-stopped preferred engine (chibi-tts observed
+     * stopped=true, no process) never calls back, and
+     * speakReply's "still initializing: onInit pumps"
+     * path then queues replies forever with no log past
+     * "TTS queued". On timeout the instance is shut down
+     * and [fallbackFromInitFailureLocked] binds another
+     * installed engine, keeping the queue.
+     */
+    private fun armTtsInitWatchdogLocked(
+        created: TextToSpeech, engineOverride: String?
+    ) {
+        cancelTtsInitWatchdogLocked()
+        val r = Runnable {
+            synchronized(ttsLock) {
+                if (tts !== created || ttsReady) return@Runnable
+                ttsInitWatchdog = null
+                log(
+                    "memo: TTS init timed out after " +
+                        "${SystemTtsPrefs.INIT_TIMEOUT_MS}ms " +
+                        "(engine=${engineOverride ?: readDefaultSynth() ?: "(unset)"}, " +
+                        "waiting=${speechQueue.waitingCount()})"
+                )
+                try { created.shutdown() } catch (e: Exception) { /* ignore */ }
+                tts = null
+                ttsReady = false
+                fallbackFromInitFailureLocked(engineOverride)
+            }
+        }
+        ttsInitWatchdog = r
+        avatarHandler.postDelayed(r, SystemTtsPrefs.INIT_TIMEOUT_MS)
+    }
+
+    /**
+     * Preferred-engine init failed or timed out: bind
+     * another installed engine once, keeping queued
+     * speech so replies are late rather than silent.
+     * When the fallback itself fails (or none exists),
+     * drop the queue like the old init-failure path and
+     * clear the fallback mark so the next reply retries
+     * the preferred engine. Caller holds ttsLock and has
+     * already nulled [tts].
+     */
+    private fun fallbackFromInitFailureLocked(
+        failedOverride: String?
+    ) {
+        jaVoiceNames = emptyList()
+        jaVoicesKnown = false
+        systemTtsEngineName = null
+        if (failedOverride == null) {
+            val preferred = readDefaultSynth()
+            if (ttsFallbackFor != (preferred ?: "")) {
+                val fallback = SystemTtsPrefs.pickFallbackEngine(
+                    installedTtsEngines(), preferred
+                )
+                if (fallback != null) {
+                    ttsFallbackFor = preferred ?: ""
+                    log(
+                        "memo: TTS preferred engine unreachable; " +
+                            "falling back to $fallback " +
+                            "(waiting=${speechQueue.waitingCount()})"
+                    )
+                    ensureSystemTtsLocked(engineOverride = fallback)
+                    updateSpeakingFace()
+                    return
+                }
+            }
+        }
+        val n = speechQueue.clear()
+        ttsFallbackFor = null
+        log(
+            "memo: TTS init failed with no fallback; " +
+                "dropped $n queued, will retry on next reply"
+        )
+        updateSpeakingFace()
+    }
+
+    /** Installed TTS engine packages, for the fallback pick. */
+    private fun installedTtsEngines(): List<String> = try {
+        appContext.packageManager.queryIntentServices(
+            android.content.Intent(
+                "android.intent.action.TTS_SERVICE"
+            ), 0
+        ).mapNotNull { it.serviceInfo?.packageName }
+    } catch (e: Exception) {
+        log("memo: TTS engine query failed: ${e.message}")
+        emptyList()
     }
 
     /** onInit, caller holds ttsLock. */
-    private fun onTtsInitLocked(created: TextToSpeech, status: Int) {
+    private fun onTtsInitLocked(
+        created: TextToSpeech, status: Int,
+        engineOverride: String? = null
+    ) {
         if (tts !== created) {
             // Stale engine (stopped/replaced while initializing):
             // never install readiness or pump through it.
@@ -4318,20 +4807,28 @@ class GadgetRuntime(private val appContext: Context) {
             try { created.shutdown() } catch (e: Exception) { /* ignore */ }
             return
         }
+        cancelTtsInitWatchdogLocked()
         if (status != TextToSpeech.SUCCESS) {
-            val n = speechQueue.clear()
-            log(
-                "memo: TTS init failed (status=$status); " +
-                    "dropped $n queued, will retry on next reply"
-            )
+            log("memo: TTS init failed (status=$status)")
             try { created.shutdown() } catch (e: Exception) { /* ignore */ }
             tts = null
             ttsReady = false
-            jaVoicesKnown = false
-            updateSpeakingFace()
+            fallbackFromInitFailureLocked(engineOverride)
             return
         }
+        if (engineOverride == null) {
+            // Preferred engine works again; any earlier
+            // fallback mark is void.
+            ttsFallbackFor = null
+        }
         val lang = created.setLanguage(Locale.JAPANESE)
+        // Listener bound to this instance (issue #1): a
+        // shut-down predecessor reporting onDone/onError
+        // late must not finish or rebind over the engine
+        // that replaced it.
+        created.setOnUtteranceProgressListener(
+            speechListenerFor(created)
+        )
         ttsReady = true
         systemTtsEngineName = created.defaultEngine
         // Cache Japanese voices for settings cycling and log
@@ -4350,7 +4847,9 @@ class GadgetRuntime(private val appContext: Context) {
         jaVoicesKnown = true
         val tuning = applySystemTtsTuningLocked(created)
         log(
-            "memo: TTS ready (engine=${created.defaultEngine}, " +
+            "memo: TTS ready (engine=${created.defaultEngine}" +
+                (if (engineOverride != null) ", fallback" else "") +
+                ", " +
                 "ja setLanguage=$lang, $tuning, " +
                 "jaVoices=${jaVoiceNames.joinToString(",")})"
         )
@@ -4420,13 +4919,13 @@ class GadgetRuntime(private val appContext: Context) {
         val engine = tts
         if (engine == null || !ttsReady) return
         // Nothing waiting (record 83 low): skip the
-        // listener install + tuning Binder IPC that an
-        // empty pump used to run on every queue drain.
+        // tuning Binder IPC that an empty pump used to
+        // run on every queue drain. (The utterance
+        // listener is bound per engine at init, issue #1.)
         if (speechQueue.waitingCount() == 0) {
             updateSpeakingFace()
             return
         }
-        engine.setOnUtteranceProgressListener(speechListener)
         // Re-apply tuning per utterance (0.17.1): settings
         // changes land on the next reply, and the log line
         // below always names the voice actually used.
@@ -4446,9 +4945,16 @@ class GadgetRuntime(private val appContext: Context) {
             } else {
                 null
             }
-            val r = engine.speak(
-                item.text, TextToSpeech.QUEUE_ADD, params, item.id
-            )
+            val r = try {
+                engine.speak(
+                    item.text, TextToSpeech.QUEUE_ADD, params, item.id
+                )
+            } catch (e: Exception) {
+                // A dead Binder usually reports ERROR, but
+                // treat a throw the same way (issue #1).
+                log("memo: TTS speak threw: ${e.message}")
+                TextToSpeech.ERROR
+            }
             log(
                 "memo: TTS speak submitted (len=${item.text.length}, " +
                     "waiting=${speechQueue.waitingCount()}, result=$r, " +
@@ -4458,24 +4964,64 @@ class GadgetRuntime(private val appContext: Context) {
                 armSpeechWatchdogLocked(item)
                 break
             }
-            // Submission refused: drop it and try the next one
-            // instead of stalling the queue behind it.
+            // Submission refused (issue #1): the usual
+            // cause is a dead Binder after the engine app
+            // was updated in place. Rebind once and retry
+            // this utterance on the fresh engine (onInit
+            // pumps it from the head) instead of dropping
+            // it and every following one against the same
+            // dead engine. Already retried: drop it and
+            // try the next one on the new engine, as
+            // before, instead of stalling the queue.
+            val requeued = speechQueue.requeueActive(item.id)
+            if (requeued != null) {
+                log(
+                    "memo: TTS speak refused; rebinding and " +
+                        "retrying once (len=${item.text.length})"
+                )
+                rebindSystemTtsLocked(
+                    "speak error", restartActive = false
+                )
+                break
+            }
+            log(
+                "memo: TTS speak refused after retry; " +
+                    "dropping utterance (len=${item.text.length})"
+            )
             speechQueue.finish(item.id)
         }
         updateSpeakingFace()
     }
 
-    private val speechListener = object : UtteranceProgressListener() {
+    /**
+     * Utterance callbacks bound to one engine instance
+     * (issue #1): after a rebind the predecessor can
+     * still report late, and its onDone must not finish
+     * the requeued utterance now active on the new
+     * engine (same id), nor its onError rebind again.
+     * Identity is re-checked under ttsLock, atomic
+     * against the rebind that replaced the engine.
+     */
+    private fun speechListenerFor(
+        engine: TextToSpeech
+    ) = object : UtteranceProgressListener() {
         override fun onStart(utteranceId: String?) { /* face via pump */ }
         override fun onDone(utteranceId: String?) {
-            finishSpeech(utteranceId)
+            if (utteranceId == null) return
+            synchronized(ttsLock) {
+                if (tts !== engine) {
+                    log("memo: TTS done from stale engine ignored")
+                    return
+                }
+                finishSpeechLocked(utteranceId)
+            }
         }
         @Deprecated("deprecated in API 21")
         override fun onError(utteranceId: String?) {
-            finishSpeech(utteranceId)
+            onSpeechError(engine, utteranceId, null)
         }
         override fun onError(utteranceId: String?, errorCode: Int) {
-            finishSpeech(utteranceId)
+            onSpeechError(engine, utteranceId, errorCode)
         }
     }
 

@@ -54,8 +54,8 @@ android {
         applicationId = "jp.poi.atomgadget"
         minSdk = 28
         targetSdk = 28
-        versionCode = 105
-        versionName = "0.19.5"
+        versionCode = 117
+        versionName = "0.20.10"
     }
 
     sourceSets {

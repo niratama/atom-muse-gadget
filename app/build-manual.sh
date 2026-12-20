@@ -79,6 +79,9 @@ CLANG="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-cl
   "$APP_DIR/app/src/main/java/jp/poi/atomgadget/NoiseProto.kt" \
   "$APP_DIR/app/src/main/java/jp/poi/atomgadget/WebSocketClient.kt" \
   "$APP_DIR/app/src/main/java/jp/poi/atomgadget/WifiSession.kt" \
+  "$APP_DIR/app/src/main/java/jp/poi/atomgadget/VmFile.kt" \
+  "$APP_DIR/app/src/main/java/jp/poi/atomgadget/MediaRef.kt" \
+  "$APP_DIR/app/src/main/java/jp/poi/atomgadget/MarkdownLite.kt" \
   "$APP_DIR/app/src/main/java/jp/poi/atomgadget/VoiceChat.kt" \
   "$APP_DIR/app/src/main/java/jp/poi/atomgadget/AudioLevel.kt" \
   "$APP_DIR/app/src/main/java/jp/poi/atomgadget/BeepTone.kt" \
@@ -119,7 +122,7 @@ CLANG="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-cl
   --manifest "$APP_DIR/app/src/main/AndroidManifest.xml" \
   -A "$BUILD/assets" \
   --min-sdk-version 28 --target-sdk-version 28 \
-  --version-code 105 --version-name 0.19.5 \
+  --version-code 117 --version-name 0.20.10 \
   "$BUILD/res.zip"
 
 # 3) dex

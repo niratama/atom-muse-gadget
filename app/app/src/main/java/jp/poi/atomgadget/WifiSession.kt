@@ -1,6 +1,8 @@
 package jp.poi.atomgadget
 
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
 import java.net.URL
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -958,6 +960,36 @@ class WifiSession(
         }
     }
 
+    /** Assistant payload shapes already logged (record 109). */
+    private val assistantShapesLogged = LinkedHashSet<String>()
+
+    /**
+     * Shape-only log for assistant completion events,
+     * in or out of turn (record 109): the old diagnostic
+     * only ran during an own turn, so Web-started replies
+     * left no shape at all and label-only display_text
+     * could not be told apart from a client-side strip.
+     * Deduped by shape; no text/labels/paths/ids.
+     */
+    private fun logAssistantShape(event: Map<String, Any?>) {
+        val name = event["event"] as? String ?: return
+        if (name != "message.assistant" &&
+            name != "delta.message_done") return
+        @Suppress("UNCHECKED_CAST")
+        val payload = event["payload"] as? Map<String, Any?>
+        if (payload?.get("role") == "user") return
+        val shape = "wifi-session: assistant shape event=$name " +
+            assistantPayloadShape(payload)
+        synchronized(assistantShapesLogged) {
+            if (!assistantShapesLogged.add(shape)) return
+            while (assistantShapesLogged.size > 32) {
+                assistantShapesLogged.remove(
+                    assistantShapesLogged.first())
+            }
+        }
+        log(shape)
+    }
+
     private fun onChatBytes(ndjson: NdjsonDecoder, data: ByteArray) {
         val lines = try {
             ndjson.feed(data)
@@ -982,7 +1014,8 @@ class WifiSession(
                 continue
             }
             captureActivity(event)
-            val marked: String?
+            logAssistantShape(event)
+            val marked: ChatTurnTracker.OutOfTurnPresentation?
             val decision: String
             val state: String
             val wasActive: Boolean
@@ -990,7 +1023,7 @@ class WifiSession(
             synchronized(trackerLock) {
                 wasActive = tracker.isActive
                 val userTextBefore = tracker.userText
-                marked = tracker.feed(event)
+                marked = tracker.feedPresentation(event)
                 transcript = transcriptChange(
                     wasActive, userTextBefore, tracker.userText
                 )
@@ -1028,10 +1061,16 @@ class WifiSession(
             if (marked != null) {
                 log(
                     "wifi-session: out-of-turn reply presented " +
-                        "(len=${marked.length}, decision=$decision)"
+                        "(len=${marked.text.length}, " +
+                        "spokenLen=${marked.spokenText.length}, " +
+                        "updated=${marked.updated}, " +
+                        "decision=$decision)"
                 )
                 synchronized(presentationLock) {
-                    onReply(marked, null, null)
+                    // Spoken diff (record 112): an updated
+                    // row that only adds media refs shows
+                    // the chip without re-reading the reply.
+                    onReply(marked.text, null, marked.spokenText)
                 }
             }
             // Intermediate reply done while busy: bubble
@@ -1369,7 +1408,13 @@ class WifiSession(
                 )
                 continue
             }
-            val turns = ChatHistoryFetch.parseTurns(response)
+            val donors = synchronized(trackerLock) {
+                tracker.mediaDonorsSnapshot()
+            }
+            val turns = ChatHistoryFetch.parseTurns(response, donors)
+            log(
+                "wifi-session: chat history shape " +
+                    ChatHistoryFetch.assistantShapeSummary(response))
             log(
                 "wifi-session: chat history OK limit=$limit " +
                     "body=${body.length} chars " +
@@ -1381,6 +1426,339 @@ class WifiSession(
         }
         log("wifi-session: chat history failed at every limit")
         return null
+    }
+
+    /**
+     * GET /fs/raw/<path> in Range parts (record 97 spike,
+     * record 98 media tap): fetch one VM file over the
+     * Noise session, mirroring the ESP32 reference
+     * semantics (image_fetch.c vm_next_range): a 206 body
+     * is the requested range, a 200 at offset 0 is the
+     * whole file (Range ignored), a 416 means the offset
+     * is at EOF, and a short range ends the file.
+     * Blocking: call from a worker thread, never the read
+     * loop / invoke handler (response frames arrive on
+     * the read loop). Path rules, caps and chunk sizes
+     * live in [VmFileFetch]; only kind/status/bytes/
+     * elapsed are logged, never the path or the bytes.
+     *
+     * [sink] receives body bytes as frames arrive (on the
+     * read-loop thread: keep it to a file write). The
+     * caller owns the destination: on a non-OK outcome
+     * whatever was written is a partial temp file to
+     * discard. [isCancelled] is polled while waiting and
+     * between ranges; [onProgress] reports written bytes
+     * and the Content-Range total when known.
+     */
+    private fun fetchVmFileCore(
+        kind: MediaKind,
+        path: String,
+        limitBytes: Long,
+        sink: (ByteArray) -> Unit,
+        isCancelled: () -> Boolean = { false },
+        onProgress: (Long, Long?) -> Unit = { _, _ -> }
+    ): VmFetchOutcome {
+        val startedMs = System.currentTimeMillis()
+        fun outcome(
+            status: VmFetchStatus, http: Int = -1,
+            bytes: Long = 0, total: Long? = null,
+            chunks: Int = 0, type: String? = null
+        ): VmFetchOutcome {
+            val elapsed = System.currentTimeMillis() - startedMs
+            log(
+                "wifi-session: vm file kind=$kind " +
+                    "status=$status http=$http bytes=$bytes " +
+                    "chunks=$chunks in ${elapsed}ms"
+            )
+            return VmFetchOutcome(
+                status, http, bytes, total, chunks, elapsed, type
+            )
+        }
+        if (!VmFileFetch.isAllowedPath(kind, path)) {
+            return outcome(VmFetchStatus.REFUSED)
+        }
+        val tp = transport
+        val client = ws
+        if (!up || tp == null || client == null) {
+            return outcome(VmFetchStatus.OFFLINE)
+        }
+        val chunkBytes = VmFileFetch.chunkBytes(kind)
+        val accept = when (kind) {
+            MediaKind.IMAGE -> "image/*"
+            MediaKind.AUDIO -> "audio/*"
+            MediaKind.VIDEO -> "video/*"
+            else -> "text/plain, text/markdown"
+        }
+        var offset = 0L
+        var written = 0L
+        var chunks = 0
+        var http = -1
+        var contentType: String? = null
+        var totalBytes: Long? = null
+        while (true) {
+            if (isCancelled()) {
+                return outcome(
+                    VmFetchStatus.CANCELLED, http, written,
+                    totalBytes, chunks, contentType
+                )
+            }
+            // Cap this response at the remaining allowance
+            // (+1 so crossing the limit reads as overflow,
+            // i.e. TOO_LARGE, not a silent truncation).
+            val remaining = limitBytes - offset
+            val pending = PendingRequest(
+                capBytes = (remaining + 1)
+                    .coerceIn(1, Int.MAX_VALUE.toLong()).toInt(),
+                sink = { status, data ->
+                    if (status == 200 || status == 206) {
+                        sink(data)
+                        written += data.size
+                    }
+                }
+            )
+            val streamId = try {
+                sendWithHandler(client, pending::onFrame) {
+                    tp.encryptHttpRequest(
+                        "GET",
+                        VmFileFetch.requestPath(path),
+                        headers = httpHeaders(
+                            listOf(
+                                NoiseEnvelope.Header(
+                                    "Range",
+                                    VmFileFetch.rangeHeader(
+                                        offset, chunkBytes
+                                    )
+                                ),
+                                NoiseEnvelope.Header(
+                                    "Accept", accept
+                                )
+                            )
+                        )
+                    )
+                }.streamId
+            } catch (e: Exception) {
+                log(
+                    "wifi-session: vm file send failed " +
+                        "(${e.javaClass.simpleName})"
+                )
+                return outcome(
+                    VmFetchStatus.IO_ERROR, http, written,
+                    totalBytes, chunks, contentType
+                )
+            }
+            // Wait in slices so a viewer back-press cancels
+            // promptly instead of at the chunk timeout.
+            val deadline = System.currentTimeMillis() +
+                VM_FILE_TIMEOUT_MS
+            var done = false
+            while (!done) {
+                done = pending.await(200)
+                if (!done && isCancelled()) {
+                    handlers.remove(streamId)
+                    resetStreamQuietly(
+                        client, tp, streamId, "vm file cancel"
+                    )
+                    return outcome(
+                        VmFetchStatus.CANCELLED, http, written,
+                        totalBytes, chunks, contentType
+                    )
+                }
+                if (!done &&
+                    System.currentTimeMillis() >= deadline
+                ) {
+                    break
+                }
+            }
+            handlers.remove(streamId)
+            if (!done) {
+                resetStreamQuietly(
+                    client, tp, streamId, "vm file timeout"
+                )
+                return outcome(
+                    VmFetchStatus.TIMEOUT, http, written,
+                    totalBytes, chunks, contentType
+                )
+            }
+            if (pending.sinkFailed) {
+                resetStreamQuietly(
+                    client, tp, streamId, "vm file sink"
+                )
+                return outcome(
+                    VmFetchStatus.IO_ERROR, http, written,
+                    totalBytes, chunks, contentType
+                )
+            }
+            if (pending.overflow) {
+                resetStreamQuietly(
+                    client, tp, streamId, "vm file overflow"
+                )
+                return outcome(
+                    VmFetchStatus.TOO_LARGE, pending.status,
+                    written, totalBytes, chunks, contentType
+                )
+            }
+            http = pending.status
+            val bodyBytes = pending.receivedBytes
+            val range = VmFileFetch.parseContentRange(
+                VmFileFetch.header(
+                    pending.headers, "Content-Range"
+                )
+            )
+            if (range?.total != null) totalBytes = range.total
+            if (contentType == null) {
+                contentType = VmFileFetch.header(
+                    pending.headers, "Content-Type"
+                )
+                if (!VmFileFetch.contentTypeCompatible(
+                        kind, contentType
+                    )
+                ) {
+                    return outcome(
+                        VmFetchStatus.TYPE_MISMATCH, http,
+                        written, totalBytes, chunks, contentType
+                    )
+                }
+            }
+            if (totalBytes != null && totalBytes > limitBytes) {
+                return outcome(
+                    VmFetchStatus.TOO_LARGE, http, written,
+                    totalBytes, chunks, contentType
+                )
+            }
+            chunks++
+            if (written > limitBytes) {
+                return outcome(
+                    VmFetchStatus.TOO_LARGE, http, written,
+                    totalBytes, chunks, contentType
+                )
+            }
+            when {
+                // Offset at EOF: empty file, or the last
+                // range was exactly full (ESP32 semantics).
+                http == 416 -> {
+                    val total = totalBytes
+                    return if (offset > 0 ||
+                        total == null || total == 0L
+                    ) {
+                        outcome(
+                            VmFetchStatus.OK, http, written,
+                            totalBytes, chunks, contentType
+                        )
+                    } else {
+                        outcome(
+                            VmFetchStatus.HTTP_ERROR, http,
+                            written, totalBytes, chunks,
+                            contentType
+                        )
+                    }
+                }
+                http == 200 && offset == 0L -> {
+                    onProgress(written, totalBytes ?: written)
+                    return outcome(
+                        VmFetchStatus.OK, http, written,
+                        totalBytes ?: written, chunks,
+                        contentType
+                    )
+                }
+                http == 206 -> {
+                    if (range?.start != null &&
+                        range.start != offset
+                    ) {
+                        return outcome(
+                            VmFetchStatus.HTTP_ERROR, http,
+                            written, totalBytes, chunks,
+                            contentType
+                        )
+                    }
+                    offset += bodyBytes
+                    onProgress(written, totalBytes)
+                    val total = totalBytes
+                    when {
+                        total != null && offset >= total ->
+                            return outcome(
+                                VmFetchStatus.OK, http, written,
+                                totalBytes, chunks, contentType
+                            )
+                        bodyBytes == 0L ->
+                            // No progress and no EOF signal:
+                            // do not spin on empty ranges.
+                            return outcome(
+                                if (total == null) {
+                                    VmFetchStatus.OK
+                                } else {
+                                    VmFetchStatus.HTTP_ERROR
+                                },
+                                http, written, totalBytes,
+                                chunks, contentType
+                            )
+                        bodyBytes < chunkBytes ->
+                            return outcome(
+                                VmFetchStatus.OK, http, written,
+                                totalBytes, chunks, contentType
+                            )
+                    }
+                }
+                else -> return outcome(
+                    VmFetchStatus.HTTP_ERROR, http, written,
+                    totalBytes, chunks, contentType
+                )
+            }
+        }
+    }
+
+    /**
+     * Stream one VM media/document file to [dest] (a temp
+     * file in the private media cache; the caller renames
+     * on OK, deletes otherwise). Cap and chunk size come
+     * from [kind] ([VmFileFetch.maxBytes]).
+     */
+    fun fetchVmFileToFile(
+        kind: MediaKind,
+        path: String,
+        dest: File,
+        isCancelled: () -> Boolean = { false },
+        onProgress: (Long, Long?) -> Unit = { _, _ -> }
+    ): VmFetchOutcome {
+        val out = try {
+            FileOutputStream(dest)
+        } catch (e: Exception) {
+            log(
+                "wifi-session: vm file open failed " +
+                    "(${e.javaClass.simpleName})"
+            )
+            return VmFetchOutcome(VmFetchStatus.IO_ERROR)
+        }
+        try {
+            return fetchVmFileCore(
+                kind, path, VmFileFetch.maxBytes(kind),
+                sink = { data -> out.write(data) },
+                isCancelled = isCancelled,
+                onProgress = onProgress
+            )
+        } finally {
+            try { out.close() } catch (e: Exception) { }
+        }
+    }
+
+    /**
+     * Record 97 spike form: one VM image into memory,
+     * capped at [VmFileFetch.MAX_BYTES]. Kept for the
+     * debug screen; the media viewer uses
+     * [fetchVmFileToFile].
+     */
+    fun fetchVmFile(path: String): VmFileResult? {
+        val out = ByteArrayOutputStream()
+        val result = fetchVmFileCore(
+            MediaKind.IMAGE, path,
+            VmFileFetch.MAX_BYTES.toLong(),
+            sink = { data -> out.write(data) }
+        )
+        if (result.status != VmFetchStatus.OK) return null
+        return VmFileResult(
+            out.toByteArray(), result.httpStatus,
+            result.contentType, result.totalBytes,
+            result.chunks, result.elapsedMs
+        )
     }
 
     private fun sendChatTurn(
@@ -1516,23 +1894,57 @@ class WifiSession(
      * request completes as overflow instead of OOMing on a
      * pathological response.
      */
-    internal class PendingRequest {
+    internal class PendingRequest(
+        private val capBytes: Int = MAX_PENDING_BODY_BYTES,
+        /**
+         * Streaming sink (record 98): when set, body bytes
+         * go to the sink (with the response status) as
+         * frames arrive instead of being buffered, so a
+         * multi-MiB media file never sits in memory. Runs
+         * on the read-loop thread; a sink exception sets
+         * [sinkFailed] and completes the request.
+         */
+        private val sink: ((Int, ByteArray) -> Unit)? = null
+    ) {
         private val latch = CountDownLatch(1)
         @Volatile var status: Int = -1
             private set
+        /** Response headers (record 97: Content-Range /
+         *  Content-Type for /fs/raw); empty until the
+         *  Response frame lands. */
+        @Volatile var headers: List<NoiseEnvelope.Header> =
+            emptyList()
+            private set
         @Volatile var overflow: Boolean = false
+            private set
+        /** Sink threw (e.g. cache write failed). */
+        @Volatile var sinkFailed: Boolean = false
+            private set
+        /** Body bytes accepted so far (sink or buffered). */
+        @Volatile var receivedBytes: Long = 0
             private set
         private val body = ByteArrayOutputStream()
 
         private fun append(data: ByteArray) {
             synchronized(body) {
-                if (overflow) return
-                if (body.size() + data.size > MAX_PENDING_BODY_BYTES) {
+                if (overflow || sinkFailed) return
+                if (receivedBytes + data.size > capBytes) {
                     overflow = true
                     latch.countDown()
                     return
                 }
-                body.write(data)
+                receivedBytes += data.size
+                val target = sink
+                if (target != null) {
+                    try {
+                        target(status, data)
+                    } catch (e: Exception) {
+                        sinkFailed = true
+                        latch.countDown()
+                    }
+                } else {
+                    body.write(data)
+                }
             }
         }
 
@@ -1540,6 +1952,7 @@ class WifiSession(
             when (frame) {
                 is NoiseEnvelope.Response -> {
                     status = frame.status
+                    headers = frame.headers
                     append(frame.body)
                     if (frame.endBody) latch.countDown()
                 }
@@ -1556,6 +1969,10 @@ class WifiSession(
 
         fun bodyText(): String =
             synchronized(body) { body.toByteArray().toString(Charsets.UTF_8) }
+
+        /** Raw body bytes (buffered form; empty with a sink). */
+        fun bodyBytes(): ByteArray =
+            synchronized(body) { body.toByteArray() }
     }
 
     // -----------------------------------------------------------------------
@@ -1939,9 +2356,12 @@ class WifiSession(
         // than the main chat's, and a stepped-down retry
         // follows a timeout anyway.
         private const val HISTORY_TIMEOUT_MS = 30_000L
+        // Per-Range timeout for /fs/raw (record 97); a
+        // 32 KiB part over Wi-Fi should land far sooner.
+        private const val VM_FILE_TIMEOUT_MS = 15_000L
         // Kept in step with GadgetRuntime.VERSION by hand (this
         // file stays Android-free for the JVM tests).
-        private const val USER_AGENT = "atomgadget/0.19.5 (Unihertz Atom; Android 9)"
+        private const val USER_AGENT = "atomgadget/0.20.10 (Unihertz Atom; Android 9)"
         private const val PING_INTERVAL_MS = 20_000L
         private const val MAX_REDIRECTS = 5
         private const val MAX_CONTROL_MESSAGE_BYTES = 256 * 1024

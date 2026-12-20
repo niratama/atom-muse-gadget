@@ -104,6 +104,67 @@ object SystemTtsPrefs {
      * "ja-jp-x-jac-lstm-embedded" / "ja-JP-language"; show the
      * distinguishing tail, keep the full name in logs/prefs.
      */
+    /**
+     * Tracks the Android preferred-engine setting
+     * (`tts_default_synth`, issue #1) so a switch can be
+     * told apart from a duplicate observer callback.
+     * The first observation only establishes the baseline
+     * (the engine created afterwards binds whatever is
+     * current then); later observations report a change
+     * exactly once per distinct value, including a
+     * switch back to a previous engine or to unset.
+     * Not thread-safe: GadgetRuntime only touches it
+     * under ttsLock.
+     */
+    class DefaultSynthTracker {
+        private var seen = false
+        private var last: String? = null
+
+        /** True when [current] differs from the last seen. */
+        fun observe(current: String?): Boolean {
+            if (!seen) {
+                seen = true
+                last = current
+                return false
+            }
+            if (last == current) return false
+            last = current
+            return true
+        }
+
+        /** Forget the baseline (service stop). */
+        fun reset() {
+            seen = false
+            last = null
+        }
+    }
+
+    /**
+     * How long to wait for TextToSpeech onInit before
+     * treating the preferred engine as unreachable
+     * (record 110): a force-stopped engine app (observed
+     * with chibi-tts, stopped=true) never calls back at
+     * all — no SUCCESS, no ERROR — so without a bound
+     * the speech queue waits behind a dead init forever.
+     * Healthy engines initialize in well under a second
+     * on the Atom (chibi load ~0.16 s); 10 s leaves room
+     * for a cold Google TTS start.
+     */
+    const val INIT_TIMEOUT_MS = 10_000L
+
+    /**
+     * Fallback engine when the preferred one does not
+     * initialize: the first installed TTS engine that is
+     * not the preferred package. Null when there is no
+     * other engine (the caller then drops the queue and
+     * retries the preferred engine on the next reply).
+     */
+    fun pickFallbackEngine(
+        engines: List<String>, preferred: String?
+    ): String? = engines.firstOrNull {
+        it.isNotEmpty() && it != preferred
+    }
+
     fun voiceLabel(name: String?): String {
         if (name.isNullOrEmpty()) return "既定"
         val tail = name

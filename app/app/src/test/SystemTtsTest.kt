@@ -92,6 +92,62 @@ fun main() {
     check("label language",
         SystemTtsPrefs.voiceLabel("ja-JP-language") == "language")
 
+    // Preferred-engine tracking (issue #1): first
+    // observation is the baseline, a change reports
+    // once, duplicates stay quiet, switching back and
+    // unsetting both count, reset re-baselines.
+    val tracker = SystemTtsPrefs.DefaultSynthTracker()
+    check("synth baseline is not a change",
+        !tracker.observe("com.google.android.tts"))
+    check("synth duplicate is not a change",
+        !tracker.observe("com.google.android.tts"))
+    check("synth switch is a change",
+        tracker.observe("jp.poi.chibitts"))
+    check("synth switch duplicate quiet",
+        !tracker.observe("jp.poi.chibitts"))
+    check("synth switch back is a change",
+        tracker.observe("com.google.android.tts"))
+    check("synth unset is a change", tracker.observe(null))
+    check("synth still unset quiet", !tracker.observe(null))
+    check("synth set after unset is a change",
+        tracker.observe("jp.poi.chibitts"))
+    tracker.reset()
+    check("synth reset re-baselines",
+        !tracker.observe("jp.poi.chibitts"))
+    val unsetFirst = SystemTtsPrefs.DefaultSynthTracker()
+    check("synth unset baseline quiet", !unsetFirst.observe(null))
+    check("synth set from unset baseline",
+        unsetFirst.observe("com.google.android.tts"))
+
+    // Init fallback (record 110): a force-stopped
+    // preferred engine never calls onInit, so the pick
+    // must skip it and take another installed engine.
+    check("fallback picks other engine",
+        SystemTtsPrefs.pickFallbackEngine(
+            listOf("jp.poi.chibitts", "com.google.android.tts"),
+            "jp.poi.chibitts"
+        ) == "com.google.android.tts")
+    check("fallback none when only preferred",
+        SystemTtsPrefs.pickFallbackEngine(
+            listOf("jp.poi.chibitts"), "jp.poi.chibitts"
+        ) == null)
+    check("fallback first when preferred unset",
+        SystemTtsPrefs.pickFallbackEngine(
+            listOf("com.google.android.tts", "jp.poi.chibitts"),
+            null
+        ) == "com.google.android.tts")
+    check("fallback skips empty names",
+        SystemTtsPrefs.pickFallbackEngine(
+            listOf("", "com.google.android.tts"),
+            "jp.poi.chibitts"
+        ) == "com.google.android.tts")
+    check("fallback none when no engines",
+        SystemTtsPrefs.pickFallbackEngine(
+            emptyList(), "jp.poi.chibitts"
+        ) == null)
+    check("init timeout is bounded",
+        SystemTtsPrefs.INIT_TIMEOUT_MS in 1_000L..30_000L)
+
     println("system-tts: $checks checks, failures=$failures")
     if (failures > 0) kotlin.system.exitProcess(1)
 }

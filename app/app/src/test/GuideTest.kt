@@ -46,6 +46,9 @@ fun main() {
     check("mentions silent mp4", g.contains("silent MP4"))
     check("mentions rotation flag", g.contains("rotation metadata flag"))
     check("mentions pixels not rotated", g.contains("pixels are NOT rotated"))
+    check("mentions media sandbox link",
+        g.contains("sandbox://workspace/") &&
+            g.contains("tappable chip"))
     check("mentions side chat", g.contains("side chat"))
     check("mentions tts", g.contains("text-to-speech"))
     check("mentions send queue", g.contains("Send queue"))

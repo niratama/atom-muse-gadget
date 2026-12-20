@@ -37,6 +37,7 @@ import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
 import android.media.MediaMetadataRetriever
+import android.media.ExifInterface
 import android.media.MediaPlayer
 import android.location.LocationManager
 import android.net.Uri
@@ -51,6 +52,13 @@ import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.Settings
+import android.text.Spanned
+import android.text.style.BackgroundColorSpan
+import android.text.style.RelativeSizeSpan
+import android.text.style.StrikethroughSpan
+import android.text.style.StyleSpan
+import android.text.style.TypefaceSpan
+import android.text.style.UnderlineSpan
 import android.util.Log
 import android.view.Gravity
 import android.view.MotionEvent
@@ -71,6 +79,7 @@ import android.widget.ProgressBar
 import android.widget.RadioButton
 import android.widget.RadioGroup
 import android.widget.ScrollView
+import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import java.io.File
@@ -182,7 +191,8 @@ class MainActivity : Activity() {
     private enum class Screen {
         MENU, MAIN, HISTORY, SETTINGS, LOG, CAMERA,
         CHAT_PICKER, NFC_LIST, SETTING_CHOICE, TOKEN_INPUT,
-        GEOFENCE_LIST, ALARM_LIST, REON_SCAN
+        GEOFENCE_LIST, ALARM_LIST, REON_SCAN, VM_IMAGE,
+        MEDIA_VIEWER
     }
 
     // @Volatile: read on the NFC binder thread for the
@@ -210,6 +220,52 @@ class MainActivity : Activity() {
     private lateinit var reonScanList: LinearLayout
     private lateinit var reonScanScroll: ScrollView
     private lateinit var reonStateView: TextView
+    /** VM image fetch spike screen (record 97). */
+    private lateinit var vmImageView: View
+    private lateinit var vmImagePicture: ImageView
+    private lateinit var vmImageStatus: TextView
+    private var vmImageFetching = false
+    /** Media viewer (record 98): one screen, kind-switched
+     *  content. [mediaGeneration] cancels in-flight fetches
+     *  and stale player callbacks on back / new tap. */
+    private lateinit var mediaViewerView: View
+    private lateinit var mediaTitleView: TextView
+    private lateinit var mediaStatusView: TextView
+    private lateinit var mediaImageView: ImageView
+    private lateinit var mediaVideoView: TextureView
+    private lateinit var mediaAudioIcon: ImageView
+    private lateinit var mediaTextScroll: ScrollView
+    private lateinit var mediaTextColumn: LinearLayout
+    private lateinit var mediaControlsRow: LinearLayout
+    private lateinit var mediaPlayButton: FrameLayout
+    private lateinit var mediaPlayIcon: ImageView
+    private lateinit var mediaSeekBar: SeekBar
+    private lateinit var mediaTimeView: TextView
+    private lateinit var mediaErrorRow: LinearLayout
+    private var mediaRef: MediaRef? = null
+    // Diagnostic signatures already logged this process
+    // (record 102): chips are rebuilt on every render, so
+    // each distinct tag/kind/MIME shape logs once.
+    private val mediaDiagLogged = mutableSetOf<String>()
+    private var mediaReturnScreen = Screen.MAIN
+    @Volatile private var mediaGeneration = 0
+    private var mediaPlayer: MediaPlayer? = null
+    private var mediaPlayerReady = false
+    private var mediaVideoSurface: Surface? = null
+    private var mediaVideoWidth = 0
+    private var mediaVideoHeight = 0
+    private var mediaScrubbing = false
+    private var historyRestoreScrollY: Int? = null
+    private val mediaTicker = object : Runnable {
+        override fun run() {
+            updateMediaControls()
+            if (screen == Screen.MEDIA_VIEWER &&
+                mediaPlayer != null
+            ) {
+                motionHandler.postDelayed(this, 250L)
+            }
+        }
+    }
     /** Ringing overlay (0.18.13), above every screen. */
     private lateinit var alarmRingingView: View
     private lateinit var alarmRingingLabel: TextView
@@ -270,6 +326,13 @@ class MainActivity : Activity() {
     private lateinit var cameraButtonCol: LinearLayout
     private lateinit var cameraButtonCircle: FrameLayout
     private lateinit var bubbleTimeoutView: TextView
+    /** Chip columns under the main bubble texts (98). */
+    private lateinit var userChips: LinearLayout
+    private lateinit var replyChips: LinearLayout
+    /** Original bubble texts (tags included): the views
+     *  show the parsed text, copy/updates use these. */
+    private var mainUserOriginal = ""
+    private var mainReplyOriginal = ""
     private var bubblesShowing = false
     private var bubbleLastActivityMs = 0L
     private var mainCentered: Boolean? = null
@@ -600,13 +663,13 @@ class MainActivity : Activity() {
             }
         }
         override fun onTranscript(text: String) = runOnUiThread {
-            showBubbles(text, replyView.text.toString())
+            showBubbles(text, mainReplyOriginal)
             noteInteraction()
             hideScreensaver()
         }
         override fun onReply(text: String) = runOnUiThread {
             if (upsideActive) cancelUpside("reply")
-            showBubbles(userView.text.toString(), text)
+            showBubbles(mainUserOriginal, text)
             // 0.18.0: reply while on menu/settings stays put
             // and badges the main dot (owner choice).
             if (PagerPolicy.badgeOnReply(pageOf(screen))) {
@@ -691,10 +754,17 @@ class MainActivity : Activity() {
                     screen == Screen.ALARM_LIST ||
                     screen == Screen.SETTING_CHOICE ||
                     screen == Screen.REON_SCAN ||
+                    screen == Screen.VM_IMAGE ||
+                    screen == Screen.MEDIA_VIEWER ||
                     screen == Screen.TOKEN_INPUT)
             ) {
-                // Recording start returns to main (0.18.0).
-                showScreen(Screen.MAIN)
+                // Recording start returns to main (0.18.0);
+                // media playback/fetch stops with it (98).
+                if (screen == Screen.MEDIA_VIEWER) {
+                    closeMediaViewer(toMain = true)
+                } else {
+                    showScreen(Screen.MAIN)
+                }
             }
             voiceRecording = active
             if (active) {
@@ -998,6 +1068,14 @@ class MainActivity : Activity() {
         // no ticker wakeups. Restore system brightness.
         stopAvatarMotion()
         pauseAvatarVideo()
+        // Media playback pauses with the Activity (98);
+        // it does not auto-resume.
+        try {
+            if (mediaPlayer?.isPlaying == true) {
+                mediaPlayer?.pause()
+                updateMediaControls()
+            }
+        } catch (e: Exception) { /* ignore */ }
         cameraRecording = false
         motionHandler.removeCallbacks(cameraRecordTicker)
         cameraCapture.close()
@@ -1017,6 +1095,8 @@ class MainActivity : Activity() {
         // watchdog Runnables would otherwise retain this
         // destroyed Activity until they fire.
         dismissAllDialogs()
+        mediaGeneration++
+        stopMediaPlayer()
         motionRunning = false
         motionHandler.removeCallbacksAndMessages(null)
         cameraCapture.close()
@@ -1753,6 +1833,8 @@ class MainActivity : Activity() {
             return
         }
         if (upsideActive) cancelUpside("alarm")
+        // Ringing outranks media playback (record 98).
+        stopMediaPlayer()
         // No dialog window may cover stop/snooze (#15).
         dismissAllDialogs()
         val waiting = runtime?.alarmWaitingCount() ?: 0
@@ -2688,6 +2770,7 @@ class MainActivity : Activity() {
                 hideScreensaver()
                 noteInteraction()
             }
+            screen == Screen.MEDIA_VIEWER -> closeMediaViewer()
             screen == Screen.LOG -> showScreen(Screen.SETTINGS)
             screen == Screen.CHAT_PICKER ||
                 screen == Screen.NFC_LIST ||
@@ -2695,6 +2778,7 @@ class MainActivity : Activity() {
                 screen == Screen.ALARM_LIST ||
                 screen == Screen.SETTING_CHOICE ||
                 screen == Screen.REON_SCAN ||
+                screen == Screen.VM_IMAGE ||
                 screen == Screen.TOKEN_INPUT ->
                 showScreen(listReturnScreen)
             screen != Screen.MAIN -> showScreen(Screen.MAIN)
@@ -3738,7 +3822,11 @@ class MainActivity : Activity() {
                 applyEffectiveAvatar()
             }
             updateScreensaver(now)
-            if (BubbleTimeout.shouldHide(
+            // Bubble auto-hide pauses while the media
+            // viewer is open (record 98); returning resets
+            // the activity stamp in closeMediaViewer.
+            if (screen != Screen.MEDIA_VIEWER &&
+                BubbleTimeout.shouldHide(
                     bubbleTimeoutSec(),
                     runtimeAvatarState == AvatarState.IDLE,
                     bubblesShowing, now, bubbleLastActivityMs
@@ -4297,7 +4385,7 @@ class MainActivity : Activity() {
         Screen.MENU -> UiPage.MENU
         Screen.SETTINGS, Screen.LOG, Screen.NFC_LIST,
         Screen.GEOFENCE_LIST, Screen.REON_SCAN,
-        Screen.ALARM_LIST,
+        Screen.VM_IMAGE, Screen.ALARM_LIST,
         Screen.SETTING_CHOICE, Screen.TOKEN_INPUT ->
             UiPage.SETTINGS
         // Picker is an overlay over its opening page.
@@ -4334,7 +4422,9 @@ class MainActivity : Activity() {
             ) View.VISIBLE else View.GONE
     }
 
-    private fun showScreen(next: Screen) {
+    private fun showScreen(
+        next: Screen, refreshHistory: Boolean = true
+    ) {
         val previous = screen
         // No dialog floats over the next screen (record
         // 83 #23): e.g. an edit dialog left up while PTT
@@ -4395,6 +4485,12 @@ class MainActivity : Activity() {
         reonScanView.visibility =
             if (next == Screen.REON_SCAN) View.VISIBLE
             else View.GONE
+        vmImageView.visibility =
+            if (next == Screen.VM_IMAGE) View.VISIBLE
+            else View.GONE
+        mediaViewerView.visibility =
+            if (next == Screen.MEDIA_VIEWER) View.VISIBLE
+            else View.GONE
         if (next != Screen.TOKEN_INPUT &&
             previous == Screen.TOKEN_INPUT
         ) {
@@ -4408,7 +4504,11 @@ class MainActivity : Activity() {
                 rebuildHistory()
                 // Refresh from GET /chat/history (0.13.2);
                 // local history shows meanwhile / on failure.
-                runtime?.refreshChatHistory("history open")
+                // Returning from the media viewer skips it so
+                // the restored scroll position holds (98).
+                if (refreshHistory) {
+                    runtime?.refreshChatHistory("history open")
+                }
             }
             Screen.SETTINGS -> {
                 runtime?.refreshMicState()
@@ -4454,6 +4554,12 @@ class MainActivity : Activity() {
                 refreshTokenNote()
                 tokenInput.requestFocus()
             }
+            // Fetch is kicked by the debug row / refresh /
+            // picture tap, not by entering the screen.
+            Screen.VM_IMAGE -> Unit
+            // Opened by openMediaViewer, which sets up the
+            // content before showing the screen (98).
+            Screen.MEDIA_VIEWER -> Unit
             Screen.MAIN, Screen.MENU -> Unit
         }
         refreshPageDots()
@@ -4498,9 +4604,17 @@ class MainActivity : Activity() {
                 ))
             }
         }
-        // Newest at the bottom, like a chat.
+        // Newest at the bottom, like a chat — unless
+        // returning from the media viewer, which restores
+        // the position the chip was tapped at (98).
+        val restoreY = historyRestoreScrollY
+        historyRestoreScrollY = null
         historyScroll.post {
-            historyScroll.fullScroll(View.FOCUS_DOWN)
+            if (restoreY != null) {
+                historyScroll.scrollTo(0, restoreY)
+            } else {
+                historyScroll.fullScroll(View.FOCUS_DOWN)
+            }
         }
     }
 
@@ -4510,21 +4624,46 @@ class MainActivity : Activity() {
             gravity = if (mine) Gravity.END else Gravity.START
             setPadding(dp(10), dp(4), dp(10), dp(4))
         }
-        col.addView(TextView(this).apply {
-            this.text = text
-            // Long-press copies the bubble text (0.13.4).
+        val parsed = MediaRefs.parse(text)
+        // Record 111: no chip for the user's own
+        // voice-note audio; assistant audio keeps it.
+        val visibleRefs =
+            MediaRefs.visibleRefs(parsed.refs, mine)
+        if (parsed.text.isEmpty() && visibleRefs.isEmpty()) {
+            col.visibility = View.GONE
+        }
+        val bubble = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBg(
+                if (mine) COLOR_BUBBLE_MINE else COLOR_BUBBLE, 16f
+            )
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            // Long-press copies the original text, tags
+            // included (0.13.4; record 98 keeps the raw
+            // form for copy while chips show the refs).
             isLongClickable = true
             setOnLongClickListener {
                 copyText(text)
                 true
             }
-            textSize = 14f
-            setTextColor(COLOR_TEXT)
-            background = roundedBg(
-                if (mine) COLOR_BUBBLE_MINE else COLOR_BUBBLE, 16f
+        }
+        if (parsed.text.isNotEmpty()) {
+            bubble.addView(TextView(this).apply {
+                this.text = parsed.text
+                textSize = 14f
+                setTextColor(COLOR_TEXT)
+            })
+        }
+        for (ref in visibleRefs) {
+            bubble.addView(
+                mediaChip(ref, Screen.HISTORY),
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(6) }
             )
-            setPadding(dp(12), dp(8), dp(12), dp(8))
-        })
+        }
+        col.addView(bubble)
         if (time.isNotEmpty()) {
             col.addView(TextView(this).apply {
                 this.text = time
@@ -4534,6 +4673,96 @@ class MainActivity : Activity() {
             })
         }
         return col
+    }
+
+    /**
+     * Attachment chip (record 98): kind icon + label +
+     * basename under the bubble text, shared by the main
+     * bubbles and history. Tap opens the viewer (fetch on
+     * tap only, never automatic); unsupported refs are
+     * grey and inert.
+     */
+    private fun mediaChip(ref: MediaRef, from: Screen): View {
+        // Record 102: log each distinct diagnostic once
+        // so an unsupported chip is explainable from
+        // logcat while the server's shapes settle.
+        // Record 106: the line temporarily carries the
+        // actual path (owner request), so this dedups
+        // per path until that is removed.
+        val diag = ref.diagnostic()
+        if (mediaDiagLogged.add(diag)) {
+            Log.i("AtomGadget", diag)
+        }
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(40)
+            setPadding(dp(10), dp(6), dp(12), dp(6))
+            background = roundedBg(0x55000000, 12f)
+            contentDescription = if (ref.tappable) {
+                "${ref.kind.labelJa}を開く"
+            } else {
+                "未対応の添付"
+            }
+            if (ref.tappable) {
+                isClickable = true
+                isFocusable = true
+                setOnClickListener { openMediaViewer(ref, from) }
+            } else {
+                alpha = 0.55f
+            }
+        }
+        row.addView(iconView(mediaIconName(ref.kind), 20).apply {
+            imageTintList = ColorStateList.valueOf(
+                if (ref.tappable) COLOR_ACCENT else COLOR_MUTED
+            )
+            layoutParams = LinearLayout.LayoutParams(dp(20), dp(20))
+        })
+        row.addView(TextView(this).apply {
+            text = if (ref.tappable) {
+                "${ref.kind.labelJa} ${ref.basename}"
+            } else if (ref.mime != null) {
+                "未対応（${ref.mime}） ${ref.basename}"
+            } else {
+                "未対応 ${ref.basename}"
+            }
+            textSize = 13f
+            setTextColor(COLOR_TEXT)
+            maxLines = 1
+            maxWidth = dp(180)
+            ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
+        }, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { leftMargin = dp(8) })
+        return row
+    }
+
+    private fun mediaIconName(kind: MediaKind): String =
+        when (kind) {
+            MediaKind.IMAGE -> "ic_image"
+            MediaKind.AUDIO -> "ic_music_note"
+            MediaKind.VIDEO -> "ic_videocam"
+            MediaKind.TEXT, MediaKind.MARKDOWN -> "ic_description"
+            MediaKind.UNSUPPORTED -> "ic_description"
+        }
+
+    /** Rebuild a main-bubble chip column from parsed refs. */
+    private fun fillChips(
+        column: LinearLayout, refs: List<MediaRef>
+    ) {
+        column.removeAllViews()
+        for (ref in refs) {
+            column.addView(
+                mediaChip(ref, Screen.MAIN),
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(6) }
+            )
+        }
+        column.visibility =
+            if (refs.isEmpty()) View.GONE else View.VISIBLE
     }
 
     // ---------------------------------------------------------- view helpers
@@ -4966,6 +5195,8 @@ class MainActivity : Activity() {
         tokenInputView = token.view
         tokenInputList = token.list
         buildTokenInputForm()
+        vmImageView = buildVmImageView()
+        mediaViewerView = buildMediaViewerView()
         root.addView(menuView, matchParent())
         root.addView(mainView, matchParent())
         root.addView(historyView, matchParent())
@@ -4979,6 +5210,8 @@ class MainActivity : Activity() {
         root.addView(settingChoiceView, matchParent())
         root.addView(tokenInputView, matchParent())
         root.addView(reonScanView, matchParent())
+        root.addView(vmImageView, matchParent())
+        root.addView(mediaViewerView, matchParent())
         pageMarkerView = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -5032,6 +5265,8 @@ class MainActivity : Activity() {
         settingChoiceView.visibility = View.GONE
         tokenInputView.visibility = View.GONE
         reonScanView.visibility = View.GONE
+        vmImageView.visibility = View.GONE
+        mediaViewerView.visibility = View.GONE
         setContentView(root)
         statusView.text = "starting"
         setAvatar(AvatarState.DARK)
@@ -5261,18 +5496,31 @@ class MainActivity : Activity() {
             text = ReplyBubble.PLACEHOLDER
             setTextColor(COLOR_TEXT)
         }
-        fun bubbleOf(view: TextView, color: Int, desc: String) =
-            LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                background = roundedBg(color, 18f)
-                setPadding(dp(12), dp(10), dp(12), dp(10))
-                contentDescription = desc
-                addView(view)
-            }
+        userChips = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+        }
+        replyChips = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+        }
+        fun bubbleOf(
+            view: TextView, chips: LinearLayout,
+            color: Int, desc: String
+        ) = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBg(color, 18f)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            contentDescription = desc
+            addView(view)
+            addView(chips)
+        }
         userBubble = bubbleOf(
-            userView, COLOR_BUBBLE_MINE, "認識テキスト（長押しでコピー）")
+            userView, userChips, COLOR_BUBBLE_MINE,
+            "認識テキスト（長押しでコピー）")
         replyBubble = bubbleOf(
-            replyView, COLOR_BUBBLE, "返信（長押しでコピー）")
+            replyView, replyChips, COLOR_BUBBLE,
+            "返信（長押しでコピー）")
         val bubbleColumn = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(
@@ -5319,9 +5567,9 @@ class MainActivity : Activity() {
                             copyText(when {
                                 userShown && replyShown &&
                                     yInScroll < userBubble.bottom ->
-                                    userView.text.toString()
-                                replyShown -> replyView.text.toString()
-                                userShown -> userView.text.toString()
+                                    mainUserOriginal
+                                replyShown -> mainReplyOriginal
+                                userShown -> mainUserOriginal
                                 else -> ""
                             })
                         }
@@ -5423,20 +5671,47 @@ class MainActivity : Activity() {
         }
     }
 
-    /** Show/hide transcript+reply bubbles (0.19.0). */
+    /**
+     * Show/hide transcript+reply bubbles (0.19.0). Since
+     * record 98 the views show the parsed text and the
+     * attachment chips below it; the originals (tags
+     * included) are kept for copy and partial updates, so
+     * a photo-only user row shows a chip-only bubble.
+     */
     private fun showBubbles(
         userText: String, replyText: String,
         scrollToBottom: Boolean = true
     ) {
         if (!::bubbleScroll.isInitialized) return
-        userView.text = userText
-        replyView.text = replyText
+        mainUserOriginal = userText
+        mainReplyOriginal = replyText
+        val userParsed = MediaRefs.parse(userText)
+        val replyParsed = MediaRefs.parse(replyText)
+        userView.text = userParsed.text
+        replyView.text = replyParsed.text
+        userView.visibility =
+            if (userParsed.text.isEmpty()) View.GONE
+            else View.VISIBLE
+        replyView.visibility =
+            if (replyParsed.text.isEmpty()) View.GONE
+            else View.VISIBLE
+        // Record 111: hide the user's own voice-note
+        // audio chip; reply audio chips stay.
+        val userRefs =
+            MediaRefs.visibleRefs(userParsed.refs, true)
+        val replyRefs =
+            MediaRefs.visibleRefs(replyParsed.refs, false)
+        fillChips(userChips, userRefs)
+        fillChips(replyChips, replyRefs)
+        val userShowing = userParsed.text.isNotEmpty() ||
+            userRefs.isNotEmpty()
+        val replyShowing = replyParsed.text.isNotEmpty() ||
+            replyRefs.isNotEmpty()
         userBubble.visibility =
-            if (userText.isEmpty()) View.GONE else View.VISIBLE
+            if (userShowing) View.VISIBLE else View.GONE
         replyBubble.visibility =
-            if (replyText.isEmpty()) View.GONE else View.VISIBLE
-        bubblesShowing =
-            userText.isNotEmpty() || replyText.isNotEmpty()
+            if (replyShowing) View.VISIBLE else View.GONE
+        bubblesShowing = userShowing || replyShowing
         if (bubblesShowing) {
             bubbleLastActivityMs = SystemClock.uptimeMillis()
         }
@@ -5889,6 +6164,14 @@ class MainActivity : Activity() {
             startUpside(manual = true)
         }
         refreshUpsideSummaries()
+        settingRow(
+            list, "VM画像取得（スパイク）",
+            "GET /fs/raw で既知の小さいJPEGを取得して全画面表示"
+        ) {
+            listReturnScreen = Screen.SETTINGS
+            showScreen(Screen.VM_IMAGE)
+            startVmImageSpike()
+        }
 
         list.addView(sectionHeader("ログ"))
         settingRow(list, "ログ表示", "タップで表示") {
@@ -5901,6 +6184,973 @@ class MainActivity : Activity() {
             "Atom Gadget ${GadgetRuntime.VERSION}"
         )
         return col
+    }
+
+    /**
+     * VM image fetch spike (record 97): full-screen image
+     * plus a status line with the fetch diagnostics
+     * (status / bytes / chunks / elapsed), so one tap on
+     * the device settles whether /fs/raw works with this
+     * gadget's credentials. Tap the picture to refetch.
+     */
+    private fun buildVmImageView(): View {
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(COLOR_BG)
+        }
+        col.addView(headerBar(
+            "VM画像取得（スパイク）", Screen.SETTINGS,
+            onRefresh = { startVmImageSpike() }
+        ))
+        vmImagePicture = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            setBackgroundColor(Color.BLACK)
+            isClickable = true
+            contentDescription = "取得した画像（タップで再取得）"
+            setOnClickListener { startVmImageSpike() }
+        }
+        col.addView(
+            vmImagePicture,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
+            )
+        )
+        vmImageStatus = TextView(this).apply {
+            textSize = 12f
+            setTextColor(COLOR_MUTED)
+            setPadding(dp(12), dp(8), dp(12), dp(12))
+            text = "未取得"
+        }
+        col.addView(vmImageStatus)
+        return col
+    }
+
+    private fun startVmImageSpike() {
+        if (vmImageFetching) return
+        val rt = runtime
+        if (rt == null) {
+            vmImageStatus.text = "サービス未開始"
+            return
+        }
+        vmImageFetching = true
+        vmImageStatus.text = "取得中… ${VmFileFetch.SPIKE_PATH}"
+        rt.fetchVmFileAsync(VmFileFetch.SPIKE_PATH) { result ->
+            runOnUiThread {
+                vmImageFetching = false
+                if (result == null) {
+                    vmImageStatus.text =
+                        "取得失敗（ログの vm file 行を確認）"
+                    return@runOnUiThread
+                }
+                val bitmap = BitmapFactory.decodeByteArray(
+                    result.bytes, 0, result.bytes.size
+                )
+                if (bitmap == null) {
+                    vmImageStatus.text =
+                        "デコード失敗 status=${result.status} " +
+                            "bytes=${result.bytes.size} " +
+                            "type=${result.contentType}"
+                    return@runOnUiThread
+                }
+                vmImagePicture.setImageBitmap(bitmap)
+                vmImageStatus.text =
+                    "OK status=${result.status} " +
+                        "bytes=${result.bytes.size} " +
+                        "total=${result.totalBytes} " +
+                        "chunks=${result.chunks} " +
+                        "type=${result.contentType} " +
+                        "${bitmap.width}x${bitmap.height} " +
+                        "${result.elapsedMs}ms"
+            }
+        }
+    }
+
+    /**
+     * Media viewer (record 98): one full-screen screen for
+     * image / audio / video / text / markdown, opened by
+     * tapping an attachment chip. Fetch happens on tap
+     * only, streams into the private cache
+     * (cacheDir/media, LRU ~64 MiB, kept across chat
+     * switches), and audio/video start playing as soon as
+     * they are ready (owner decision). Back returns to
+     * the opening screen (history scroll restored);
+     * recording start and alarm ringing stop playback.
+     * Logs kind/status/bytes only, never paths or names.
+     */
+    private fun buildMediaViewerView(): View {
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(COLOR_BG)
+        }
+        mediaTitleView = TextView(this)
+        col.addView(headerBar(
+            "", onBack = { closeMediaViewer() },
+            titleView = mediaTitleView
+        ))
+        mediaStatusView = TextView(this).apply {
+            textSize = 12f
+            setTextColor(COLOR_MUTED)
+            maxLines = 2
+            ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
+            setPadding(dp(16), 0, dp(16), dp(6))
+        }
+        col.addView(mediaStatusView)
+        val content = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+        }
+        mediaImageView = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            visibility = View.GONE
+            isClickable = true
+            contentDescription = "画像（タップで戻る）"
+            setOnClickListener { closeMediaViewer() }
+        }
+        content.addView(mediaImageView, matchParent())
+        mediaVideoView = TextureView(this).apply {
+            visibility = View.GONE
+            surfaceTextureListener =
+                object : TextureView.SurfaceTextureListener {
+                    override fun onSurfaceTextureAvailable(
+                        surface: SurfaceTexture,
+                        width: Int, height: Int
+                    ) {
+                        mediaVideoSurface = Surface(surface)
+                        if (screen == Screen.MEDIA_VIEWER &&
+                            mediaRef?.kind == MediaKind.VIDEO
+                        ) {
+                            try {
+                                mediaPlayer?.setSurface(
+                                    mediaVideoSurface
+                                )
+                            } catch (e: Exception) { /* ignore */ }
+                        }
+                        applyMediaVideoTransform()
+                    }
+
+                    override fun onSurfaceTextureSizeChanged(
+                        surface: SurfaceTexture,
+                        width: Int, height: Int
+                    ) = applyMediaVideoTransform()
+
+                    override fun onSurfaceTextureDestroyed(
+                        surface: SurfaceTexture
+                    ): Boolean {
+                        mediaVideoSurface = null
+                        try {
+                            mediaPlayer?.setSurface(null)
+                        } catch (e: Exception) { /* ignore */ }
+                        return true
+                    }
+
+                    override fun onSurfaceTextureUpdated(
+                        surface: SurfaceTexture
+                    ) = Unit
+                }
+        }
+        content.addView(mediaVideoView, matchParent())
+        mediaAudioIcon = ImageView(this).apply {
+            setIcon(this, "ic_music_note")
+            imageTintList = ColorStateList.valueOf(COLOR_ACCENT)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            visibility = View.GONE
+            contentDescription = "音声"
+        }
+        content.addView(
+            mediaAudioIcon,
+            FrameLayout.LayoutParams(dp(110), dp(110), Gravity.CENTER)
+        )
+        mediaTextColumn = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(10), dp(14), dp(16))
+        }
+        mediaTextScroll = ScrollView(this).apply {
+            visibility = View.GONE
+            addView(mediaTextColumn)
+        }
+        content.addView(mediaTextScroll, matchParent())
+        col.addView(
+            content,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
+            )
+        )
+        // Playback controls (audio/video share them).
+        mediaControlsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(8), dp(12), dp(12))
+            visibility = View.GONE
+        }
+        mediaPlayButton = FrameLayout(this).apply {
+            background = filledCircleBg(COLOR_BUTTON)
+            isClickable = true
+            isFocusable = true
+            contentDescription = "再生／一時停止"
+            setOnClickListener { toggleMediaPlay() }
+        }
+        mediaPlayIcon = iconView("ic_pause", 30).apply {
+            imageTintList = ColorStateList.valueOf(Color.BLACK)
+        }
+        mediaPlayButton.addView(mediaPlayIcon)
+        mediaControlsRow.addView(
+            mediaPlayButton,
+            LinearLayout.LayoutParams(dp(56), dp(56))
+        )
+        mediaSeekBar = SeekBar(this).apply {
+            max = 1000
+            setOnSeekBarChangeListener(
+                object : SeekBar.OnSeekBarChangeListener {
+                    override fun onProgressChanged(
+                        bar: SeekBar, progress: Int,
+                        fromUser: Boolean
+                    ) {
+                        if (fromUser) {
+                            mediaTimeView.text =
+                                "${MediaFormat.timeMs(
+                                    progress.toLong()
+                                )} / ${MediaFormat.timeMs(
+                                    bar.max.toLong()
+                                )}"
+                        }
+                    }
+
+                    override fun onStartTrackingTouch(bar: SeekBar) {
+                        mediaScrubbing = true
+                    }
+
+                    override fun onStopTrackingTouch(bar: SeekBar) {
+                        mediaScrubbing = false
+                        try {
+                            mediaPlayer?.seekTo(bar.progress)
+                        } catch (e: Exception) { /* ignore */ }
+                        updateMediaControls()
+                    }
+                }
+            )
+        }
+        mediaControlsRow.addView(
+            mediaSeekBar,
+            LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+            ).apply { leftMargin = dp(10) }
+        )
+        mediaTimeView = TextView(this).apply {
+            textSize = 12f
+            setTextColor(COLOR_MUTED)
+            text = "0:00 / 0:00"
+        }
+        mediaControlsRow.addView(
+            mediaTimeView,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { leftMargin = dp(8) }
+        )
+        col.addView(mediaControlsRow)
+        // Error actions: retry the fetch, or go back.
+        mediaErrorRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setPadding(dp(12), dp(8), dp(12), dp(12))
+            visibility = View.GONE
+        }
+        mediaErrorRow.addView(darkButton("再試行") {
+            mediaRef?.let { startMediaFetch(it) }
+        })
+        mediaErrorRow.addView(
+            darkButton("戻る") { closeMediaViewer() },
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { leftMargin = dp(12) }
+        )
+        col.addView(mediaErrorRow)
+        return col
+    }
+
+    /** Chip tap: open the viewer and fetch (record 98). */
+    private fun openMediaViewer(ref: MediaRef, from: Screen) {
+        mediaRef = ref
+        mediaReturnScreen = from
+        if (from == Screen.HISTORY &&
+            ::historyScroll.isInitialized
+        ) {
+            historyRestoreScrollY = historyScroll.scrollY
+        }
+        stopMediaPlayer()
+        mediaTitleView.text = ref.kind.labelJa
+        mediaStatusView.text = ref.basename
+        hideMediaContent()
+        mediaErrorRow.visibility = View.GONE
+        mediaControlsRow.visibility = View.GONE
+        Log.i("AtomGadget", "media: open " +
+            ref.diagnostic().removePrefix("media: ref "))
+        showScreen(Screen.MEDIA_VIEWER)
+        startMediaFetch(ref)
+    }
+
+    /**
+     * Leave the viewer: cancel any fetch (generation),
+     * stop playback, return to the opening screen (or
+     * main when recording took over). The bubble
+     * auto-hide timer restarts from here.
+     */
+    private fun closeMediaViewer(toMain: Boolean = false) {
+        mediaGeneration++
+        stopMediaPlayer()
+        bubbleLastActivityMs = SystemClock.uptimeMillis()
+        if (toMain || mediaReturnScreen == Screen.MAIN) {
+            showScreen(Screen.MAIN)
+        } else {
+            showScreen(
+                mediaReturnScreen, refreshHistory = false
+            )
+        }
+    }
+
+    private fun hideMediaContent() {
+        mediaImageView.visibility = View.GONE
+        mediaVideoView.visibility = View.GONE
+        mediaAudioIcon.visibility = View.GONE
+        mediaTextScroll.visibility = View.GONE
+    }
+
+    private fun mediaCacheDir(): File =
+        File(cacheDir, "media").apply { mkdirs() }
+
+    private fun mediaCacheFile(ref: MediaRef): File =
+        File(mediaCacheDir(), VmFileFetch.cacheFileName(ref.path))
+
+    /** LRU-prune the media cache to ~64 MiB (record 98). */
+    private fun pruneMediaCache(keepName: String) {
+        try {
+            val files = mediaCacheDir().listFiles() ?: return
+            // Stale temp files from cancelled fetches go too.
+            for (file in files) {
+                if (file.name.endsWith(".tmp")) file.delete()
+            }
+            val entries = files
+                .filter { it.isFile && !it.name.endsWith(".tmp") }
+                .map {
+                    MediaCachePolicy.Entry(
+                        it.name, it.length(), it.lastModified()
+                    )
+                }
+            val evict = MediaCachePolicy.selectEvictions(
+                entries, keepName = keepName
+            )
+            for (name in evict) {
+                File(mediaCacheDir(), name).delete()
+            }
+            if (evict.isNotEmpty()) {
+                Log.i(
+                    "AtomGadget",
+                    "media: cache pruned evicted=${evict.size}"
+                )
+            }
+        } catch (e: Exception) {
+            Log.w("AtomGadget", "media: cache prune failed "
+                + "(${e.javaClass.simpleName})")
+        }
+    }
+
+    /**
+     * Cache hit shows at once; otherwise stream to a temp
+     * file and rename on success, so a partial download
+     * is never mistaken for the whole file.
+     */
+    private fun startMediaFetch(ref: MediaRef) {
+        val generation = ++mediaGeneration
+        stopMediaPlayer()
+        hideMediaContent()
+        mediaErrorRow.visibility = View.GONE
+        mediaControlsRow.visibility = View.GONE
+        val cached = mediaCacheFile(ref)
+        val cacheUsable = cached.isFile &&
+            (cached.length() > 0 ||
+                ref.kind == MediaKind.TEXT ||
+                ref.kind == MediaKind.MARKDOWN)
+        if (cacheUsable) {
+            cached.setLastModified(System.currentTimeMillis())
+            Log.i(
+                "AtomGadget",
+                "media: cache hit kind=${ref.kind} " +
+                    "bytes=${cached.length()}"
+            )
+            showMediaFile(ref, cached, generation)
+            return
+        }
+        val rt = runtime
+        if (rt == null) {
+            mediaError("サービスが開始していません")
+            return
+        }
+        mediaStatusView.text = "取得中… ${ref.basename}"
+        val temp = File(
+            mediaCacheDir(),
+            VmFileFetch.cacheFileName(ref.path) +
+                "." + generation + ".tmp"
+        )
+        temp.delete()
+        rt.fetchMediaAsync(
+            ref.kind, ref.path, temp,
+            isCancelled = { generation != mediaGeneration },
+            onProgress = { done, total ->
+                runOnUiThread {
+                    if (generation == mediaGeneration &&
+                        screen == Screen.MEDIA_VIEWER
+                    ) {
+                        mediaStatusView.text =
+                            if (total != null && total > 0) {
+                                "取得中… ${MediaFormat.bytes(done)}" +
+                                    " / ${MediaFormat.bytes(total)}"
+                            } else {
+                                "取得中… ${MediaFormat.bytes(done)}"
+                            }
+                    }
+                }
+            },
+            onDone = { outcome ->
+                if (generation != mediaGeneration) {
+                    temp.delete()
+                } else if (outcome.status == VmFetchStatus.OK) {
+                    cached.delete()
+                    val renamed = temp.renameTo(cached)
+                    if (renamed) {
+                        pruneMediaCache(cached.name)
+                    }
+                    runOnUiThread {
+                        if (generation == mediaGeneration &&
+                            screen == Screen.MEDIA_VIEWER
+                        ) {
+                            if (renamed) {
+                                showMediaFile(
+                                    ref, cached, generation
+                                )
+                            } else {
+                                mediaError(
+                                    "キャッシュへの保存に失敗しました"
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    temp.delete()
+                    runOnUiThread {
+                        if (generation == mediaGeneration &&
+                            screen == Screen.MEDIA_VIEWER &&
+                            outcome.status !=
+                                VmFetchStatus.CANCELLED
+                        ) {
+                            mediaError(mediaErrorText(ref, outcome))
+                        }
+                    }
+                }
+            }
+        )
+    }
+
+    private fun mediaErrorText(
+        ref: MediaRef, outcome: VmFetchOutcome
+    ): String = when (outcome.status) {
+        VmFetchStatus.OFFLINE ->
+            "未接続のため取得できません"
+        VmFetchStatus.HTTP_ERROR ->
+            if (outcome.httpStatus == 404) {
+                "ファイルが見つかりません（404）"
+            } else {
+                "取得に失敗しました（HTTP ${outcome.httpStatus}）"
+            }
+        VmFetchStatus.TOO_LARGE ->
+            "上限（${MediaFormat.bytes(
+                VmFileFetch.maxBytes(ref.kind)
+            )}）を超えています"
+        VmFetchStatus.TIMEOUT -> "取得がタイムアウトしました"
+        VmFetchStatus.TYPE_MISMATCH ->
+            "形式が一致しないため開けません"
+        VmFetchStatus.REFUSED -> "この添付は開けません"
+        else -> "取得に失敗しました"
+    }
+
+    /** Error state in the viewer: message + retry/back. */
+    private fun mediaError(message: String) {
+        stopMediaPlayer()
+        hideMediaContent()
+        mediaControlsRow.visibility = View.GONE
+        mediaStatusView.text = message
+        mediaErrorRow.visibility = View.VISIBLE
+        Log.i("AtomGadget", "media: error shown")
+    }
+
+    /** A fetched/cached file is ready: render by kind. */
+    private fun showMediaFile(
+        ref: MediaRef, file: File, generation: Int
+    ) {
+        mediaStatusView.text = ref.basename
+        mediaErrorRow.visibility = View.GONE
+        when (ref.kind) {
+            MediaKind.IMAGE -> showMediaImage(ref, file)
+            MediaKind.TEXT, MediaKind.MARKDOWN ->
+                showMediaText(ref, file)
+            MediaKind.AUDIO, MediaKind.VIDEO ->
+                startMediaPlayer(ref, file, generation)
+            MediaKind.UNSUPPORTED ->
+                mediaError("この添付は開けません")
+        }
+    }
+
+    /**
+     * Image: bounds first, downsample to at most
+     * 720x1296 (about 2-3x the panel), EXIF orientation
+     * applied, FIT_CENTER. GIF shows its first frame.
+     * Tap or back closes.
+     */
+    private fun showMediaImage(ref: MediaRef, file: File) {
+        val bitmap = try {
+            val bounds = BitmapFactory.Options().apply {
+                inJustDecodeBounds = true
+            }
+            BitmapFactory.decodeFile(file.absolutePath, bounds)
+            val options = BitmapFactory.Options().apply {
+                inSampleSize = ImageSample.sampleSize(
+                    bounds.outWidth, bounds.outHeight, 720, 1296
+                )
+            }
+            val decoded = BitmapFactory.decodeFile(
+                file.absolutePath, options
+            )
+            if (decoded == null) {
+                null
+            } else {
+                applyExifOrientation(file, decoded)
+            }
+        } catch (e: Exception) {
+            Log.w("AtomGadget", "media: image decode failed "
+                + "(${e.javaClass.simpleName})")
+            null
+        }
+        if (bitmap == null) {
+            // Corrupt cache entry: drop it so retry refetches.
+            file.delete()
+            mediaError("画像を表示できませんでした")
+            return
+        }
+        hideMediaContent()
+        mediaImageView.setImageBitmap(bitmap)
+        mediaImageView.visibility = View.VISIBLE
+        Log.i(
+            "AtomGadget",
+            "media: image shown ${bitmap.width}x${bitmap.height}"
+        )
+    }
+
+    private fun applyExifOrientation(
+        file: File, bitmap: Bitmap
+    ): Bitmap {
+        val orientation = try {
+            ExifInterface(file.absolutePath).getAttributeInt(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL
+            )
+        } catch (e: Exception) {
+            ExifInterface.ORIENTATION_NORMAL
+        }
+        val matrix = Matrix()
+        when (orientation) {
+            ExifInterface.ORIENTATION_ROTATE_90 ->
+                matrix.postRotate(90f)
+            ExifInterface.ORIENTATION_ROTATE_180 ->
+                matrix.postRotate(180f)
+            ExifInterface.ORIENTATION_ROTATE_270 ->
+                matrix.postRotate(270f)
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL ->
+                matrix.postScale(-1f, 1f)
+            ExifInterface.ORIENTATION_FLIP_VERTICAL ->
+                matrix.postScale(1f, -1f)
+            ExifInterface.ORIENTATION_TRANSPOSE -> {
+                matrix.postRotate(90f); matrix.postScale(-1f, 1f)
+            }
+            ExifInterface.ORIENTATION_TRANSVERSE -> {
+                matrix.postRotate(270f); matrix.postScale(-1f, 1f)
+            }
+            else -> return bitmap
+        }
+        return try {
+            Bitmap.createBitmap(
+                bitmap, 0, 0, bitmap.width, bitmap.height,
+                matrix, true
+            )
+        } catch (e: Exception) {
+            bitmap
+        }
+    }
+
+    /**
+     * Text/markdown: UTF-8 (BOM tolerated, bad bytes
+     * replaced), scrollable, long-press copies the whole
+     * document. Markdown goes through the lightweight
+     * renderer (no WebView, links are labels only) at
+     * the reply font size.
+     */
+    private fun showMediaText(ref: MediaRef, file: File) {
+        val text = try {
+            if (file.length() > VmFileFetch.maxBytes(ref.kind)) {
+                null
+            } else {
+                val decoder = Charsets.UTF_8.newDecoder()
+                    .onMalformedInput(
+                        java.nio.charset.CodingErrorAction.REPLACE
+                    )
+                    .onUnmappableCharacter(
+                        java.nio.charset.CodingErrorAction.REPLACE
+                    )
+                decoder.decode(
+                    java.nio.ByteBuffer.wrap(file.readBytes())
+                ).toString().removePrefix("\uFEFF")
+            }
+        } catch (e: Exception) {
+            Log.w("AtomGadget", "media: text read failed "
+                + "(${e.javaClass.simpleName})")
+            null
+        }
+        if (text == null) {
+            file.delete()
+            mediaError("文書を表示できませんでした")
+            return
+        }
+        hideMediaContent()
+        mediaTextColumn.removeAllViews()
+        val baseSp = replyFontSize().textSp
+        if (ref.kind == MediaKind.MARKDOWN) {
+            for (block in MarkdownLite.parse(text)) {
+                mediaTextColumn.addView(
+                    markdownBlockView(block, baseSp, text)
+                )
+            }
+            if (mediaTextColumn.childCount == 0) {
+                mediaTextColumn.addView(mediaTextView(
+                    "（空の文書）", baseSp, text
+                ))
+            }
+        } else {
+            mediaTextColumn.addView(mediaTextView(
+                text, baseSp, text, monospace = true
+            ))
+        }
+        mediaTextScroll.scrollTo(0, 0)
+        mediaTextScroll.visibility = View.VISIBLE
+        Log.i(
+            "AtomGadget",
+            "media: text shown kind=${ref.kind} " +
+                "chars=${text.length}"
+        )
+    }
+
+    private fun mediaTextView(
+        text: CharSequence, sizeSp: Float, copySource: String,
+        monospace: Boolean = false
+    ): TextView = TextView(this).apply {
+        this.text = text
+        textSize = sizeSp
+        setTextColor(COLOR_TEXT)
+        setLineSpacing(0f, 1.25f)
+        if (monospace) typeface = Typeface.MONOSPACE
+        isLongClickable = true
+        setOnLongClickListener {
+            copyText(copySource)
+            true
+        }
+    }
+
+    private fun markdownBlockView(
+        block: MarkdownLite.Block, baseSp: Float,
+        copySource: String
+    ): View {
+        val bottom = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(8) }
+        return when (block.type) {
+            MarkdownLite.BlockType.RULE -> View(this).apply {
+                setBackgroundColor(COLOR_DIVIDER)
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, dp(1)
+                ).apply {
+                    topMargin = dp(4); bottomMargin = dp(12)
+                }
+            }
+            MarkdownLite.BlockType.CODE,
+            MarkdownLite.BlockType.TABLE -> {
+                val text = mediaTextView(
+                    block.raw, baseSp * 0.9f, copySource,
+                    monospace = true
+                ).apply {
+                    background = roundedBg(COLOR_SURFACE, 8f)
+                    setPadding(dp(10), dp(8), dp(10), dp(8))
+                }
+                android.widget.HorizontalScrollView(this).apply {
+                    addView(text)
+                    layoutParams = bottom
+                }
+            }
+            else -> {
+                val size = when (block.type) {
+                    MarkdownLite.BlockType.HEADING -> baseSp *
+                        when (block.level) {
+                            1 -> 1.5f; 2 -> 1.35f; 3 -> 1.2f
+                            else -> 1.1f
+                        }
+                    else -> baseSp
+                }
+                val prefix = when (block.type) {
+                    MarkdownLite.BlockType.BULLET -> "• "
+                    else -> ""
+                }
+                mediaTextView(
+                    android.text.SpannableStringBuilder(prefix)
+                        .append(spanText(block.spans)),
+                    size, copySource
+                ).apply {
+                    if (block.type ==
+                        MarkdownLite.BlockType.HEADING
+                    ) {
+                        setTypeface(typeface, Typeface.BOLD)
+                    }
+                    if (block.type == MarkdownLite.BlockType.QUOTE) {
+                        background = roundedBg(COLOR_SURFACE, 8f)
+                        setPadding(dp(10), dp(6), dp(10), dp(6))
+                    }
+                    val indent = when (block.type) {
+                        MarkdownLite.BlockType.BULLET,
+                        MarkdownLite.BlockType.NUMBERED ->
+                            dp(6 + block.level * 14)
+                        else -> 0
+                    }
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply {
+                        bottomMargin = dp(8)
+                        leftMargin = indent
+                    }
+                }
+            }
+        }
+    }
+
+    /** MarkdownLite spans -> Android spans (no navigation). */
+    private fun spanText(
+        spans: List<MarkdownLite.Span>
+    ): CharSequence {
+        val builder =
+            android.text.SpannableStringBuilder()
+        for (span in spans) {
+            val start = builder.length
+            builder.append(span.text)
+            val end = builder.length
+            if (end == start) continue
+            fun add(what: Any) = builder.setSpan(
+                what, start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+            )
+            if (span.bold) add(StyleSpan(Typeface.BOLD))
+            if (span.italic) add(StyleSpan(Typeface.ITALIC))
+            if (span.strike) add(StrikethroughSpan())
+            if (span.code) {
+                add(TypefaceSpan("monospace"))
+                add(BackgroundColorSpan(COLOR_SURFACE))
+            }
+            if (span.link) {
+                add(UnderlineSpan())
+                add(android.text.style.ForegroundColorSpan(
+                    COLOR_ACCENT
+                ))
+            }
+        }
+        return builder
+    }
+
+    /**
+     * Audio/video: MediaPlayer on the cache file, playing
+     * immediately once prepared (owner decision), TTS
+     * stopped first so they do not overlap. Video goes to
+     * the TextureView fit-centred; rotation metadata is
+     * MediaPlayer's to honour (record 81).
+     */
+    private fun startMediaPlayer(
+        ref: MediaRef, file: File, generation: Int
+    ) {
+        stopMediaPlayer()
+        hideMediaContent()
+        if (ref.kind == MediaKind.VIDEO) {
+            mediaVideoView.visibility = View.VISIBLE
+        } else {
+            mediaAudioIcon.visibility = View.VISIBLE
+        }
+        mediaControlsRow.visibility = View.VISIBLE
+        mediaSeekBar.max = 1000
+        mediaSeekBar.progress = 0
+        mediaTimeView.text = "0:00 / 0:00"
+        setIcon(mediaPlayIcon, "ic_pause")
+        runtime?.stopSpeechForMedia()
+        val player = MediaPlayer()
+        mediaPlayer = player
+        mediaPlayerReady = false
+        mediaVideoWidth = 0
+        mediaVideoHeight = 0
+        try {
+            player.setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(
+                        if (ref.kind == MediaKind.VIDEO) {
+                            AudioAttributes.CONTENT_TYPE_MOVIE
+                        } else {
+                            AudioAttributes.CONTENT_TYPE_MUSIC
+                        }
+                    )
+                    .build()
+            )
+            if (ref.kind == MediaKind.VIDEO &&
+                mediaVideoSurface != null
+            ) {
+                player.setSurface(mediaVideoSurface)
+            }
+            player.setDataSource(file.absolutePath)
+            player.setOnPreparedListener { prepared ->
+                if (generation != mediaGeneration ||
+                    mediaPlayer !== prepared
+                ) {
+                    return@setOnPreparedListener
+                }
+                mediaPlayerReady = true
+                mediaSeekBar.max =
+                    prepared.duration.coerceAtLeast(1)
+                prepared.start()
+                Log.i(
+                    "AtomGadget",
+                    "media: playing kind=${ref.kind} " +
+                        "durationMs=${prepared.duration}"
+                )
+                updateMediaControls()
+                motionHandler.removeCallbacks(mediaTicker)
+                motionHandler.post(mediaTicker)
+            }
+            player.setOnCompletionListener {
+                if (generation == mediaGeneration) {
+                    updateMediaControls()
+                }
+            }
+            player.setOnErrorListener { _, what, extra ->
+                if (generation == mediaGeneration &&
+                    screen == Screen.MEDIA_VIEWER
+                ) {
+                    Log.i(
+                        "AtomGadget",
+                        "media: player error kind=${ref.kind} " +
+                            "what=$what extra=$extra"
+                    )
+                    file.delete()
+                    mediaError(
+                        "再生できませんでした" +
+                            "（コーデック非対応の可能性）"
+                    )
+                }
+                true
+            }
+            player.setOnVideoSizeChangedListener { _, w, h ->
+                mediaVideoWidth = w
+                mediaVideoHeight = h
+                applyMediaVideoTransform()
+            }
+            player.prepareAsync()
+        } catch (e: Exception) {
+            Log.w("AtomGadget", "media: player setup failed "
+                + "(${e.javaClass.simpleName})")
+            file.delete()
+            mediaError("再生できませんでした")
+        }
+    }
+
+    private fun stopMediaPlayer() {
+        motionHandler.removeCallbacks(mediaTicker)
+        val player = mediaPlayer ?: return
+        mediaPlayer = null
+        mediaPlayerReady = false
+        try { player.stop() } catch (e: Exception) { }
+        try { player.release() } catch (e: Exception) { }
+    }
+
+    private fun toggleMediaPlay() {
+        val player = mediaPlayer ?: return
+        if (!mediaPlayerReady) return
+        try {
+            if (player.isPlaying) {
+                player.pause()
+            } else {
+                runtime?.stopSpeechForMedia()
+                if (player.duration > 0 &&
+                    player.currentPosition >=
+                        player.duration - 250
+                ) {
+                    player.seekTo(0)
+                }
+                player.start()
+                motionHandler.removeCallbacks(mediaTicker)
+                motionHandler.post(mediaTicker)
+            }
+        } catch (e: Exception) {
+            Log.w("AtomGadget", "media: play toggle failed "
+                + "(${e.javaClass.simpleName})")
+        }
+        updateMediaControls()
+    }
+
+    private fun updateMediaControls() {
+        if (!::mediaControlsRow.isInitialized) return
+        val player = mediaPlayer
+        if (player == null || !mediaPlayerReady) {
+            setIcon(mediaPlayIcon, "ic_play_arrow")
+            return
+        }
+        try {
+            val playing = player.isPlaying
+            setIcon(
+                mediaPlayIcon,
+                if (playing) "ic_pause" else "ic_play_arrow"
+            )
+            val duration = player.duration.coerceAtLeast(0)
+            val position = player.currentPosition
+                .coerceIn(0, duration)
+            if (!mediaScrubbing) {
+                mediaSeekBar.max = duration.coerceAtLeast(1)
+                mediaSeekBar.progress = position
+                mediaTimeView.text =
+                    "${MediaFormat.timeMs(position.toLong())} / " +
+                        MediaFormat.timeMs(duration.toLong())
+            }
+        } catch (e: Exception) { /* player going away */ }
+    }
+
+    /** Fit-centre the video in its TextureView. */
+    private fun applyMediaVideoTransform() {
+        if (!::mediaVideoView.isInitialized) return
+        val vw = mediaVideoView.width.toFloat()
+        val vh = mediaVideoView.height.toFloat()
+        if (vw <= 0f || vh <= 0f ||
+            mediaVideoWidth <= 0 || mediaVideoHeight <= 0
+        ) {
+            return
+        }
+        val scale = minOf(
+            vw / mediaVideoWidth, vh / mediaVideoHeight
+        )
+        val matrix = Matrix()
+        matrix.setScale(
+            scale * mediaVideoWidth / vw,
+            scale * mediaVideoHeight / vh,
+            vw / 2f, vh / 2f
+        )
+        mediaVideoView.setTransform(matrix)
     }
 
     private fun buildLogView(): View {

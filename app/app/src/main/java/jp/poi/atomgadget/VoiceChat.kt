@@ -258,11 +258,15 @@ internal fun stripControls(text: String): String {
  * waits while display_text_ready is false; the ESP32 chat link
  * (muse_chat_link.c on_row) notes a voice-note row reads
  * "<transcript>\n[file:audio/wav ...]", or "[Voice note]"
- * before transcription lands. So: same precedence, drop the
- * attachment suffix, and treat the placeholder / not-ready row
- * as no text yet — a later row for the same message carries
- * the transcript. A structured transcript (role=user text
- * items, mirroring transcriptText) is a last fallback.
+ * before transcription lands. So: same precedence, and treat
+ * the placeholder / not-ready row as no text yet — a later
+ * row for the same message carries the transcript. Since
+ * record 98 the attachment suffix is kept: the display
+ * parser (MediaRefs) splits it into a tappable chip, and an
+ * attachment-only row (a photo sent with no caption) still
+ * produces a bubble instead of vanishing. A structured
+ * transcript (role=user text items, mirroring
+ * transcriptText) is a last fallback.
  * Returns null when nothing usable is present.
  */
 internal fun userUtteranceText(
@@ -281,11 +285,11 @@ internal fun userUtteranceText(
         }
     }
     if (raw == null) return null
-    val attachment = raw.indexOf("\n[file:")
-    if (attachment >= 0) raw = raw.substring(0, attachment)
     val text = stripControls(raw).trim()
+    // Placeholder row (transcript not landed yet), with or
+    // without its attachment suffix: wait for the update.
     if (text.isEmpty() || text == "[Voice note]" ||
-        text.startsWith("[file:")
+        text.startsWith("[Voice note]\n")
     ) {
         return null
     }
@@ -309,6 +313,191 @@ private fun userTranscriptText(value: Any?, messageId: String?): String {
         .filter { it["type"] == "text" }
         .mapNotNull { it["text"] as? String }
         .joinToString("\n")
+}
+
+/**
+ * Assistant text candidates in the SDK precedence order.
+ * display_text is a rendered form: on device (2026-12-20)
+ * a reply containing sandbox://workspace links arrived
+ * with display_text reduced to the link labels only
+ * ("ごま" / "記録"), while the raw Markdown form is in
+ * content / text / transcript when present. Prefer a
+ * candidate that still carries sandbox links so the
+ * media chips (record 99) can be built; otherwise keep
+ * the SDK precedence, skipping blank candidates (an
+ * empty display_text must not hide the transcript).
+ */
+internal fun preferredAssistantText(
+    payload: Map<String, Any?>,
+    messageId: String? = null
+): String? {
+    val candidates = mutableListOf<String>()
+    for (key in listOf("display_text", "content", "text")) {
+        (payload[key] as? String)?.let { candidates.add(it) }
+    }
+    // Structured content blocks are not a String: the old
+    // candidate walk silently dropped them, media refs and
+    // all (record 109). Their text blocks are a candidate.
+    structuredContentText(payload["content"])
+        .takeIf { it.isNotEmpty() }?.let { candidates.add(it) }
+    val transcript = payload["transcript"]
+    if (transcript is String) {
+        candidates.add(transcript)
+    } else {
+        assistantTranscriptText(transcript, messageId)
+            .takeIf { it.isNotEmpty() }?.let { candidates.add(it) }
+    }
+    val chosen = candidates.firstOrNull {
+        it.contains("sandbox://workspace/")
+    } ?: candidates.firstOrNull { it.isNotBlank() }
+        ?: return null
+    // Refs may live outside the text candidates entirely
+    // (attachment/content blocks carrying a sandbox link
+    // or media tag in some nested string). Recover those
+    // as chips instead of losing them with the block.
+    return withMissingMediaRefs(
+        chosen, assistantMediaDonorText(payload))
+}
+
+/** Text blocks of a structured content list, joined. */
+private fun structuredContentText(value: Any?): String {
+    val blocks = value as? List<*> ?: return ""
+    return blocks.filterIsInstance<Map<*, *>>()
+        .filter { it["type"] == "text" }
+        .mapNotNull { it["text"] as? String }
+        .joinToString("\n")
+}
+
+private val mediaTagShape =
+    Regex("""\[(?:image|audio|video|file):[^\]]*\]""")
+
+/**
+ * Every nested string in [payload] that carries a
+ * sandbox://workspace link or a media tag, joined as a
+ * donor for [withMissingMediaRefs]. Bounded walk; the
+ * strings themselves are never logged.
+ */
+internal fun assistantMediaDonorText(
+    payload: Map<String, Any?>
+): String {
+    val found = mutableListOf<String>()
+    fun walk(value: Any?, depth: Int) {
+        if (depth > 6 || found.size >= 32) return
+        when (value) {
+            is String -> if (value.length <= 64 * 1024 &&
+                (value.contains("sandbox://workspace/") ||
+                    mediaTagShape.containsMatchIn(value))
+            ) found.add(value)
+            is Map<*, *> -> value.values.forEach {
+                walk(it, depth + 1)
+            }
+            is List<*> -> value.take(64).forEach {
+                walk(it, depth + 1)
+            }
+        }
+    }
+    walk(payload, 0)
+    return found.joinToString("\n")
+}
+
+/**
+ * Shape-only diagnostic for an assistant payload
+ * (record 109): key names, candidate types/lengths and
+ * whether each carries sandbox/media refs, plus nested
+ * block types. No text, labels, paths or ids, so logcat
+ * can prove whether the server sent refs at all and in
+ * which field, without leaking the reply.
+ */
+internal fun assistantPayloadShape(
+    payload: Map<String, Any?>?
+): String {
+    if (payload == null) return "payload=null"
+    fun kind(value: Any?): String = when (value) {
+        null -> "null"
+        is String -> "str${value.length}" +
+            (if (value.contains("sandbox://workspace/")) "+sandbox" else "") +
+            (if (mediaTagShape.containsMatchIn(value)) "+tag" else "")
+        is Map<*, *> -> "map${value.size}"
+        is List<*> -> "list${value.size}"
+        is Boolean -> "bool"
+        is Number -> "num"
+        else -> "other"
+    }
+    fun blockTypes(value: Any?): String {
+        val blocks = value as? List<*> ?: return "-"
+        val types = blocks.filterIsInstance<Map<*, *>>()
+            .mapNotNull { it["type"] as? String }
+            .map { t ->
+                t.takeIf {
+                    it.length <= 32 && it.all { c ->
+                        c.isLetterOrDigit() || c in "_-"
+                    }
+                } ?: "?"
+            }
+        return if (types.isEmpty()) "-" else types.joinToString(",")
+    }
+    val donor = assistantMediaDonorText(payload)
+    return "keys=${payload.keys.sorted()} " +
+        "display=${kind(payload["display_text"])} " +
+        "content=${kind(payload["content"])}" +
+        "[${blockTypes(payload["content"])}] " +
+        "text=${kind(payload["text"])} " +
+        "transcript=${kind(payload["transcript"])} " +
+        "donorRefs=${MediaRefs.parse(donor).refs.size}"
+}
+
+/** Structured-transcript assistant text items only. */
+internal fun assistantTranscriptText(
+    value: Any?, messageId: String?
+): String {
+    val map = value as? Map<*, *> ?: return ""
+    val messages = map["messages"] as? List<*> ?: return ""
+    val allAssistants = messages.filterIsInstance<Map<*, *>>()
+        .filter { it["role"] == "assistant" }
+    // Id match preferred; a message_done routed into this
+    // turn whose transcript ids differ still carries the
+    // final text, so fall back to its last assistant entry
+    // rather than presenting nothing.
+    val assistants = if (messageId != null) {
+        allAssistants.filter { it["id"] == messageId }
+            .ifEmpty { allAssistants }
+    } else {
+        allAssistants
+    }
+    if (assistants.isEmpty()) return ""
+    val content = assistants.last()["content"] as? List<*> ?: return ""
+    return content.filterIsInstance<Map<*, *>>()
+        .filter { it["type"] == "text" }
+        .mapNotNull { it["text"] as? String }
+        .joinToString("\n")
+}
+
+/**
+ * Append media refs present in [donor] but missing from
+ * [base] as image-form sandbox links (chip only, no
+ * extra prose). The streamed delta text carries the raw
+ * Markdown links, but the completion payload's
+ * display_text may have reduced them to labels; without
+ * this the final bubble loses the chips the stream had.
+ */
+internal fun withMissingMediaRefs(base: String, donor: String): String {
+    if (!donor.contains("sandbox://workspace/") &&
+        !mediaTagShape.containsMatchIn(donor)) return base
+    val have = MediaRefs.parse(base).refs.map { it.path }.toSet()
+    val missing = MediaRefs.parse(donor).refs
+        .filter { it.path.startsWith("workspace/") }
+        .filter { it.path !in have }
+        .distinctBy { it.path }
+    if (missing.isEmpty()) return base
+    val links = missing.joinToString("\n") { ref ->
+        val label = (ref.label ?: ref.basename)
+            .replace("[", "").replace("]", "")
+        val path = ref.path
+            .replace("%", "%25").replace(" ", "%20")
+            .replace("(", "%28").replace(")", "%29")
+        "![$label](sandbox://$path)"
+    }
+    return if (base.isBlank()) links else base.trimEnd() + "\n\n" + links
 }
 
 /**
@@ -355,14 +544,54 @@ object ChatHistoryFetch {
     fun entryCount(response: Map<String, Any?>): Int =
         entries(response)?.size ?: -1
 
+    /**
+     * Shape-only summary of fetched assistant rows
+     * (record 109): how many, how many carry sandbox refs
+     * in display_text vs anywhere, and the key union.
+     * No text/paths/ids.
+     */
+    fun assistantShapeSummary(response: Map<String, Any?>): String {
+        val raw = entries(response) ?: return "entries=null"
+        var assistants = 0
+        var displaySandbox = 0
+        var donorRefs = 0
+        val keys = sortedSetOf<String>()
+        for (item in raw) {
+            val entry = item as? Map<*, *> ?: continue
+            val role = entry["role"] as? String
+            if (role != "assistant" &&
+                entry["event_name"] != "message.assistant") continue
+            assistants++
+            entry.keys.filterIsInstance<String>().forEach { keys.add(it) }
+            @Suppress("UNCHECKED_CAST")
+            val map = entry as Map<String, Any?>
+            if ((map["display_text"] as? String)
+                    ?.contains("sandbox://workspace/") == true
+            ) displaySandbox++
+            donorRefs += MediaRefs.parse(
+                assistantMediaDonorText(map)).refs.size
+        }
+        return "assistants=$assistants " +
+            "displaySandbox=$displaySandbox donorRefs=$donorRefs keys=$keys"
+    }
+
     private fun entries(response: Map<String, Any?>): List<*>? {
         @Suppress("UNCHECKED_CAST")
         val result = (response["result"] as? Map<String, Any?>) ?: response
         return result["chat_events"] as? List<*>
     }
 
-    /** Paired turns, oldest first, newest [ChatHistory.MAX_TURNS]. */
-    fun parseTurns(response: Map<String, Any?>): List<ChatTurn> {
+    /**
+     * Paired turns, oldest first, newest [ChatHistory.MAX_TURNS].
+     * [mediaDonors] maps message id to live-streamed text
+     * for that reply (record 109): a fetched row whose
+     * display_text is label-only gets its chips back from
+     * the delta text the stream carried.
+     */
+    fun parseTurns(
+        response: Map<String, Any?>,
+        mediaDonors: Map<String, String> = emptyMap()
+    ): List<ChatTurn> {
         val raw = entries(response) ?: return emptyList()
         // Dedup by message id, last row wins (transcript update).
         val byId = LinkedHashMap<String, Map<*, *>>()
@@ -410,7 +639,10 @@ object ChatHistoryFetch {
                     pendingTs = timestampMs(map)
                 }
                 "assistant" -> {
-                    val text = assistantText(map, id) ?: continue
+                    val fetched = assistantText(map, id) ?: continue
+                    val donor = id?.let { mediaDonors[it] }
+                    val text = if (donor.isNullOrEmpty()) fetched
+                        else withMissingMediaRefs(fetched, donor)
                     turns.add(ChatTurn(
                         timestampMs(map).takeIf { it > 0 } ?: pendingTs,
                         text, pendingUser
@@ -427,13 +659,11 @@ object ChatHistoryFetch {
     private fun assistantText(
         payload: Map<String, Any?>, messageId: String?
     ): String? {
-        var raw = listOf("display_text", "content", "text")
-            .firstNotNullOfOrNull { payload[it] as? String }
-        if (raw == null) {
-            val transcript = payload["transcript"]
-            raw = if (transcript is String) transcript else null
-        }
-        if (raw == null) return null
+        // Sandbox-link-bearing candidate wins over the
+        // label-only display_text (see preferredAssistantText),
+        // so history chips match the live bubble.
+        val raw = preferredAssistantText(payload, messageId)
+            ?: return null
         // Same shaping as the live bubble (0.13.10, review #4):
         // [[hatch_widget:...]] embed tokens are chat-UI machinery
         // and must not show in fetched history either.
@@ -468,6 +698,10 @@ object SpokenText {
     const val MAX_SPOKEN_CHARS = 500
 
     private val widgetToken = Regex("""\[\[hatch_widget:[^\]]*\]\]""")
+    // Attachment tags (record 98): display chips, never
+    // read aloud (the path would be spelled out).
+    private val mediaTag =
+        Regex("""\[(?:image|audio|video|file):[^\]]*\]""")
     private val mdImage = Regex("""!\[([^\]]*)\]\([^)]*\)""")
     private val mdLink = Regex("""\[([^\]]*)\]\([^)]*\)""")
     private val bareUrl = Regex("""(?:https?|sandbox)://\S+""")
@@ -490,6 +724,7 @@ object SpokenText {
     /** TTS text: plain sentences, URLs dropped, length capped. */
     fun format(text: String): String {
         var s = displayText(text)
+        s = mediaTag.replace(s, "")
         s = mdImage.replace(s) { it.groupValues[1] }
         s = mdLink.replace(s) { it.groupValues[1] }
         s = bareUrl.replace(s, "")
@@ -531,7 +766,13 @@ class SpeechQueue(private val maxWaiting: Int = MAX_WAITING) {
     data class Item(
         val id: String,
         val text: String,
-        val forced: Boolean = false
+        val forced: Boolean = false,
+        /**
+         * Already re-submitted once after a system-TTS
+         * failure (issue #1): a second failure drops the
+         * item instead of rebinding in a loop.
+         */
+        val retried: Boolean = false
     )
 
     /** Outcome of a selective drop (see dropForced). */
@@ -567,6 +808,35 @@ class SpeechQueue(private val maxWaiting: Int = MAX_WAITING) {
         if (active != null) return null
         val item = waiting.removeFirstOrNull() ?: return null
         active = item
+        return item
+    }
+
+    /**
+     * Move the active item back to the head of the
+     * waiting queue for re-submission on a rebound
+     * system-TTS engine (issue #1), preserving order
+     * ahead of everything already waiting and keeping
+     * [Item.forced]. Returns the requeued item, or
+     * null when [id] is stale, or when the item was
+     * already retried and [resetRetry] is false (the
+     * caller then finishes/drops it). An engine switch
+     * passes resetRetry = true: restarting on the new
+     * engine is not the failure retry, so a failure
+     * there still earns its one retry. The waiting cap
+     * is not re-applied: the item was already accepted,
+     * and evicting a waiting reply to restart the
+     * active one would lose speech the cap had kept.
+     */
+    @Synchronized
+    fun requeueActive(
+        id: String, resetRetry: Boolean = false
+    ): Item? {
+        val current = active ?: return null
+        if (current.id != id) return null
+        if (current.retried && !resetRetry) return null
+        active = null
+        val item = current.copy(retried = !resetRetry)
+        waiting.addFirst(item)
         return item
     }
 
@@ -668,13 +938,37 @@ class ChatTurnTracker(
         private set
 
     /**
-     * Message ids already presented out of turn ([to_atom] or
-     * speak-all) or as an own-turn reply, for dedup: the same
-     * message can arrive as both delta.message_done and a
-     * message.assistant row, and an own-turn reply's row can
-     * land after the turn ended.
+     * Messages already presented out of turn ([to_atom] or
+     * speak-all) or as an own-turn reply, id to the text
+     * that was shown, for dedup: the same message can
+     * arrive as both delta.message_done and a
+     * message.assistant row, and an own-turn reply's row
+     * can land after the turn ended. The text is kept
+     * (record 112) because the later row is not always a
+     * duplicate: on device (2026-12-20) the first form
+     * carried only the prose ("送るね。") and the media
+     * refs arrived on the updated row for the same id,
+     * which plain id dedup discarded — history (refetched
+     * on open) showed the chip, the main bubble never did.
+     * An update carrying new media refs re-presents.
      */
-    private val presentedIds = LinkedHashSet<String>()
+    private val presentedTexts = LinkedHashMap<String, String>()
+
+    /**
+     * Streamed delta text by message id while out of turn
+     * (record 109). Web-started replies stream raw
+     * Markdown (sandbox links included) in
+     * delta.text_append, but the completion row's
+     * display_text reduces links to labels; the old
+     * out-of-turn path discarded appends entirely, so the
+     * chips were gone before presentation/history. Kept
+     * bounded; also handed to history fetch as donors.
+     */
+    private val streamedDonors = LinkedHashMap<String, String>()
+
+    /** Snapshot for history fetch donor merge. */
+    fun mediaDonorsSnapshot(): Map<String, String> =
+        LinkedHashMap(streamedDonors)
 
     val isActive: Boolean get() = active
 
@@ -731,16 +1025,19 @@ class ChatTurnTracker(
         // out of turn (0.13.6). An unfinished/empty reply is not
         // marked: its late final row may still present.
         for ((id, reply) in replies) {
-            if (reply.done && reply.text.isNotBlank()) markPresented(id)
+            if (reply.done && reply.text.isNotBlank()) {
+                markPresented(id, reply.text.trim())
+            }
         }
         active = false
         held.clear()
     }
 
-    private fun markPresented(messageId: String) {
-        presentedIds.add(messageId)
-        while (presentedIds.size > MAX_IGNORED) {
-            presentedIds.remove(presentedIds.first())
+    private fun markPresented(messageId: String, text: String) {
+        presentedTexts.remove(messageId)
+        presentedTexts[messageId] = text
+        while (presentedTexts.size > MAX_IGNORED) {
+            presentedTexts.remove(presentedTexts.keys.first())
         }
     }
 
@@ -770,12 +1067,32 @@ class ChatTurnTracker(
     }
 
     /**
+     * Out-of-turn presentation: bubble [text] plus the
+     * [spokenText] diff. A first presentation speaks the
+     * whole body; an [updated] re-presentation (same id,
+     * new media refs, record 112) speaks only prose that
+     * was not in the version already shown, so the chip
+     * lands on the main bubble without re-reading it.
+     */
+    data class OutOfTurnPresentation(
+        val text: String,
+        val spokenText: String,
+        val updated: Boolean
+    )
+
+    /**
      * Feed one subscribe event. Returns text to present immediately
      * only out of turn ([to_atom] rule, or every reply when
      * speak-all is on); in-turn replies are presented by the
      * caller once [complete] holds.
      */
-    fun feed(event: Map<String, Any?>): String? {
+    fun feed(event: Map<String, Any?>): String? =
+        feedPresentation(event)?.text
+
+    /** [feed] with the spoken diff and update flag. */
+    fun feedPresentation(
+        event: Map<String, Any?>
+    ): OutOfTurnPresentation? {
         if (event["type"] != "event") {
             lastDecision = "dropped:not-event"
             return null
@@ -800,14 +1117,16 @@ class ChatTurnTracker(
             }
         }
         if (!active) {
+            captureStreamedDonor(event)
             val all = speakAll()
-            val text = outOfTurnText(event, all)
+            val presentation = outOfTurnPresentation(event, all)
             lastDecision = when {
-                text == null -> "idle:ignored"
+                presentation == null -> "idle:ignored"
+                presentation.updated -> "idle:updated-media"
                 all -> "idle:speak-all"
                 else -> "idle:marked"
             }
-            return text
+            return presentation
         }
         if (!acknowledged) {
             if (held.size < MAX_HELD_EVENTS) held.add(event)
@@ -947,7 +1266,13 @@ class ChatTurnTracker(
             }
             "delta.message_done", "message.assistant" -> {
                 val completed = completedText(payload, messageId)
-                if (completed != null) reply.text = stripControls(completed)
+                if (completed != null) {
+                    // Keep sandbox refs the streamed deltas
+                    // carried if the completion text reduced
+                    // them to labels (2026-12-20 device).
+                    reply.text = stripControls(
+                        withMissingMediaRefs(completed, reply.text))
+                }
                 if (name == "delta.message_done" ||
                     payload["display_text_ready"] != false
                 ) reply.done = true
@@ -959,35 +1284,13 @@ class ChatTurnTracker(
         lastActivityMs = nowMs()
     }
 
-    /** muse_turn.py _update_reply completion-text precedence. */
-    private fun completedText(payload: Map<String, Any?>, messageId: String): String? {
-        (payload["display_text"] as? String)?.let { return it }
-        val transcript = payload["transcript"]
-        if (transcript is String) return transcript
-        val fromTranscript = transcriptText(transcript, messageId)
-        if (fromTranscript.isNotEmpty()) return fromTranscript
-        return payload["content"] as? String
-    }
-
-    /** muse_turn.py transcript_text: assistant text items only. */
-    private fun transcriptText(value: Any?, messageId: String): String {
-        val map = value as? Map<*, *> ?: return ""
-        val messages = map["messages"] as? List<*> ?: return ""
-        val allAssistants = messages.filterIsInstance<Map<*, *>>()
-            .filter { it["role"] == "assistant" }
-        // Id match preferred (reference); a message_done routed
-        // into this turn whose transcript ids differ still carries
-        // the final text, so fall back to its last assistant entry
-        // rather than presenting nothing.
-        val assistants = allAssistants.filter { it["id"] == messageId }
-            .ifEmpty { allAssistants }
-        if (assistants.isEmpty()) return ""
-        val content = assistants.last()["content"] as? List<*> ?: return ""
-        return content.filterIsInstance<Map<*, *>>()
-            .filter { it["type"] == "text" }
-            .mapNotNull { it["text"] as? String }
-            .joinToString("\n")
-    }
+    /**
+     * Completion text: SDK precedence, except a candidate
+     * still carrying sandbox://workspace links wins over
+     * a label-only display_text (preferredAssistantText).
+     */
+    private fun completedText(payload: Map<String, Any?>, messageId: String): String? =
+        preferredAssistantText(payload, messageId)
 
     private fun ignore(messageId: String) {
         ignored.remove(messageId)
@@ -1113,9 +1416,35 @@ class ChatTurnTracker(
      * not ready yet is skipped without marking the id, so the
      * finished row still presents.
      */
-    private fun outOfTurnText(
+    /** Accumulate out-of-turn delta text as a media donor. */
+    private fun captureStreamedDonor(event: Map<String, Any?>) {
+        val name = event["event"] as? String ?: return
+        if (name != "delta.text_append" &&
+            name != "delta.message_start") return
+        @Suppress("UNCHECKED_CAST")
+        val payload = event["payload"] as? Map<String, Any?> ?: return
+        if (payload["role"] == "user") return
+        val messageId = (payload["message_id"] as? String)
+            ?: (event["message_id"] as? String)
+            ?: (payload["id"] as? String)
+            ?: return
+        val delta = (payload["text"] as? String)
+            ?: (payload["content"] as? String)
+            ?: return
+        if (delta.isEmpty()) return
+        val merged = stripControls(
+            (streamedDonors[messageId] ?: "") + delta)
+            .take(MAX_TEXT_CHARS)
+        streamedDonors.remove(messageId)
+        streamedDonors[messageId] = merged
+        while (streamedDonors.size > MAX_MESSAGES) {
+            streamedDonors.remove(streamedDonors.keys.first())
+        }
+    }
+
+    private fun outOfTurnPresentation(
         event: Map<String, Any?>, speakAll: Boolean
-    ): String? {
+    ): OutOfTurnPresentation? {
         val name = event["event"] as? String ?: return null
         if (name != "message.assistant" && name != "delta.message_done") return null
         @Suppress("UNCHECKED_CAST")
@@ -1126,9 +1455,10 @@ class ChatTurnTracker(
             ?: (event["message_id"] as? String)
             ?: (payload["id"] as? String)
             ?: return null
-        if (messageId in presentedIds) return null
-        val text = completedText(payload, messageId) ?: return null
-        if (!speakAll && !text.contains(TO_ATOM_MARKER)) return null
+        val completed = completedText(payload, messageId) ?: return null
+        val donor = streamedDonors[messageId]
+        val text = if (donor.isNullOrEmpty()) completed
+            else withMissingMediaRefs(completed, donor)
         // Strip only a leading marker: a [to_atom] mentioned in
         // the body is content, not the marker (device photo
         // 2026-12-14: body text went missing).
@@ -1136,9 +1466,51 @@ class ChatTurnTracker(
         if (body.startsWith(TO_ATOM_MARKER)) {
             body = body.removePrefix(TO_ATOM_MARKER).trim()
         }
-        val presented = body.takeIf { it.isNotEmpty() } ?: return null
-        markPresented(messageId)
-        return presented
+        if (body.isEmpty()) return null
+        val previous = presentedTexts[messageId]
+        if (previous != null) {
+            // Same id again (record 112): a plain duplicate
+            // stays deduped, but an updated row carrying
+            // media refs the shown version lacked must
+            // re-present, or the chip only ever appears in
+            // refetched history. The gate that admitted the
+            // first version already decided this message is
+            // shown, so no speak-all/marker re-check.
+            val shownPaths = MediaRefs.parse(previous).refs
+                .map { it.path }.toSet()
+            val newRefs = MediaRefs.parse(body).refs
+                .any { it.path !in shownPaths }
+            if (!newRefs) return null
+            markPresented(messageId, body)
+            return OutOfTurnPresentation(
+                body, spokenDiff(previous, body), updated = true)
+        }
+        if (!speakAll && !text.contains(TO_ATOM_MARKER)) return null
+        markPresented(messageId, body)
+        return OutOfTurnPresentation(body, body, updated = false)
+    }
+
+    /**
+     * Prose in [body] that was not in [previous] (media
+     * refs stripped from both): the remainder when the
+     * update extends the shown prose, else "" — an update
+     * that only adds a chip is shown silently rather than
+     * re-reading the whole reply.
+     */
+    private fun spokenDiff(previous: String, body: String): String {
+        val before = MediaRefs.parse(previous).text.trim()
+        val parsed = MediaRefs.parse(body)
+        val after = parsed.text.trim()
+        if (before.isEmpty() || !after.startsWith(before)) return ""
+        // A Markdown link leaves its label in the prose;
+        // that label is the chip's caption, not new speech.
+        val labels = parsed.refs
+            .flatMap { listOfNotNull(it.label, it.basename) }
+            .toSet()
+        return after.removePrefix(before)
+            .lines().map { it.trim() }
+            .filter { it.isNotEmpty() && it !in labels }
+            .joinToString("\n")
     }
 
     companion object {

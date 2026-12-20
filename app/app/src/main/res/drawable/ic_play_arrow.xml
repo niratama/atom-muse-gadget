@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Material Icons "ic_play_arrow" (filled), Google LLC.
+     Apache License 2.0: https://www.apache.org/licenses/LICENSE-2.0
+     Source: https://github.com/google/material-design-icons
+     (24dp viewport; media chips / player, record 98). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M8,5v14l11-7z"/>
+</vector>

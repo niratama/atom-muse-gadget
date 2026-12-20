@@ -30,6 +30,9 @@ mkdir -p "$OUT"
   "$SRC/Resilience.kt" \
   "$SRC/MgProtocol.kt" \
   "$SRC/WifiSession.kt" \
+  "$SRC/VmFile.kt" \
+  "$SRC/MediaRef.kt" \
+  "$SRC/MarkdownLite.kt" \
   "$APP_DIR/app/src/test/VoiceChatTest.kt"
 
 java -cp "$OUT/voice-test.jar:$HOME/tools/kotlinc/lib/kotlin-stdlib.jar" \

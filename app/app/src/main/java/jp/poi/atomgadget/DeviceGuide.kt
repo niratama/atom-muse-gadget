@@ -73,6 +73,10 @@ object DeviceGuide {
         - Replies are read aloud (Japanese text-to-speech) unless muted.
           Keep them short, plain spoken language; no tables, code
           blocks or long lists. One self-contained reply per turn.
+        - Media: link a workspace/ image, audio, video, text or
+          Markdown file as [label](sandbox://workspace/...) and
+          it becomes a tappable chip the owner opens on-device
+          (caps 4/16/32 MiB, text 512 KiB).
         - The owner can switch which chat the device sends to (main
           chat or a side chat) from a picker on the main screen.
           When the owner asks for the side-chat ID list as JSON,
