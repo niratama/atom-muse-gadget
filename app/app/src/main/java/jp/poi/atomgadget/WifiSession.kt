@@ -20,7 +20,7 @@ import javax.net.ssl.HttpsURLConnection
  *  - POST /chat/subscribe (NDJSON) opened before any chat send, as
  *    the reference does (service.py send_and_wait); a 404 reopens
  *    after the first acknowledged send (the iOS ordering pitfall,
- *    25-REF-IOS-LINUX.md — expected only for unknown side chats,
+ *    025-REF-IOS-LINUX.md — expected only for unknown side chats,
  *    we post to the main chat);
  *  - voice-memo POST /chat/stream (link_client.py send_voice shape,
  *    chunked upload over 64 KiB) with reply tracking in

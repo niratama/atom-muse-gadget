@@ -33,8 +33,8 @@ package jp.poi.atomgadget
  * focus, manifest receiver, UI toggle) was removed entirely.
  * The PTT gate still ignores every non-accessibility source,
  * so if some other route ever delivers an event it cannot
- * double-fire a turn. See 35-HEADSET-SPIKE.md,
- * 36-HEADSET-PTT.md and 38-UI-REDESIGN.md.
+ * double-fire a turn. See 035-HEADSET-SPIKE.md,
+ * 036-HEADSET-PTT.md and 038-UI-REDESIGN.md.
  */
 object HeadsetKeys {
     // KeyEvent codes of interest (android.view.KeyEvent values,

@@ -9,7 +9,7 @@ import kotlin.math.sin
  *
  * Since 0.14.0 the main screen plays a muted looping
  * 240x240 H.264 video per state (assets/avatar/ mp4 files,
- * 42-AVATAR-ANIM-MATERIALS.md) over a black panel; the
+ * 042-AVATAR-ANIM-MATERIALS.md) over a black panel; the
  * per-state PNG ([asset]) stays underneath as the poster
  * shown until the first video frame renders and as the
  * fallback if playback fails. The screensaver is a still

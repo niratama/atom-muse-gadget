@@ -34,7 +34,7 @@ import java.util.Base64
  *    reference wait.
  * Outside a turn, nothing is presented unless the text carries the
  * [to_atom] marker (the StopWatch fork's [to_stopwatch] rule,
- * 24-REF-MUSESTOPWATCH.md) — or the speak-all-replies setting
+ * 024-REF-MUSESTOPWATCH.md) — or the speak-all-replies setting
  * (0.13.6) is on, in which case every assistant message in the
  * subscribed chat is presented.
  */
@@ -138,7 +138,7 @@ object TextMessage {
  * "mcu-wearable": send_image does not set it, so neither
  * do we. Fallback if image-only is rejected or ignored:
  * pass a non-blank [message] again — it restores both the
- * text item and the message field (see 45-CAMERA.md).
+ * text item and the message field (see 045-CAMERA.md).
  */
 object PhotoMessage {
     fun payloadJson(
@@ -182,7 +182,7 @@ object PhotoMessage {
  * video/mp4, message "" and no text item, like the
  * image-only photo since 0.15.1. Whether the server
  * renders it as a playable video or a plain file
- * attachment is a device-check item (45-CAMERA.md);
+ * attachment is a device-check item (045-CAMERA.md);
  * fallback if "file" is ignored: type "video".
  */
 object VideoMessage {

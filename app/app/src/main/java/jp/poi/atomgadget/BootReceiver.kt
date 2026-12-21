@@ -8,7 +8,7 @@ import android.util.Log
 /**
  * W4 practicality (0.10.0-w4): start the gadget service after an
  * Atom reboot, so carrying the gadget does not need an app open
- * first (the open item left by 22-M4-RESIDENT.md). On Android 9 a
+ * first (the open item left by 022-M4-RESIDENT.md). On Android 9 a
  * BOOT_COMPLETED receiver may start a foreground service (the
  * background-start restrictions exempt boot; the service calls
  * startForeground in onCreate as usual).

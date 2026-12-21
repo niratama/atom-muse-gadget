@@ -109,7 +109,7 @@ import java.util.concurrent.atomic.AtomicInteger
  * per-set random address that stays fixed while the set lives, unlike
  * the legacy path's rotating RPA. Whether that holds on this stack is
  * an empirical question, judged by external scans over time; see
- * 07-M2-ADDR.md.
+ * 007-M2-ADDR.md.
  *
  * M2 fast run (0.3.4): the empirical answer came back negative — the
  * AdvertisingSet path ALSO rotates on a ~15-minute timer (observed
@@ -124,7 +124,7 @@ import java.util.concurrent.atomic.AtomicInteger
  * the address it had just recorded. Now that flip leaves the running
  * Link set completely untouched (its payload keeps the 0x02 byte for
  * the rest of the run; the 0x03 switch happens at the next app start,
- * which re-reads isSetUp()). See 09-M2-FAST.md.
+ * which re-reads isSetUp()). See 009-M2-FAST.md.
  *
  * M2 advertising freeze (0.3.6): even ADDING the musegadgets set as an
  * additional AdvertisingSet at the flip (the 0.3.4/0.3.5 behaviour)
@@ -137,7 +137,7 @@ import java.util.concurrent.atomic.AtomicInteger
  * provisioning flips setUp; the musegadgets set and the 0x03 payload
  * only appear at the next app start, which begins with the full
  * Link(0x03) + musegadgets configuration and likewise never changes
- * it during that run. See 11-M2-FREEZE.md.
+ * it during that run. See 011-M2-FREEZE.md.
  *
  * M2 Link-over-MG tunnel (0.3.5): the current Muse app no longer speaks
  * the Link setup protocol on the Link service. Observed on air
@@ -153,12 +153,12 @@ import java.util.concurrent.atomic.AtomicInteger
  * conversations keep answering on Link TX (always chunk-framed, as
  * before); MG conversations answer on Data — the raw JSON in a single
  * notification when it fits, [0xFE] chunk framing only as a fallback.
- * Binary mg commands on Control are untouched. See 10-M2-TUNNEL.md.
+ * Binary mg commands on Control are untouched. See 010-M2-TUNNEL.md.
  *
  * M4 residency (0.6.0): this runtime is owned by GadgetService (a
  * foreground service), not the Activity, so the connection survives
  * screen-off and Activity death. MainActivity is UI only. See
- * 22-M4-RESIDENT.md.
+ * 022-M4-RESIDENT.md.
  *
  * W4 practicality (0.10.0): boot auto-start (BootReceiver), Bluetooth
  * adapter-state recovery (an adapter restart is a new advertising
@@ -167,14 +167,14 @@ import java.util.concurrent.atomic.AtomicInteger
  * Wi-Fi network-follow reconnect for the Noise session, and a
  * last-PTT-seen indicator for the Unihertz PTT-setting rollback.
  * Decision logic lives in Resilience.kt (W4Policy). See
- * 31-PHASE2-W4.md.
+ * 031-PHASE2-W4.md.
  *
  * M2 back half (0.4.0): the VM session payload runs end to end
  * (MgProtocol.kt: POST /link-control + link.register on state open,
  * link.invoke answered with link.result), the PTT key opens a session
  * and signals its turn ([gesture] + change_data_type; the SBC audio
  * frames themselves are not encoded yet — no SBC encoder is available
- * to this build, see 14-M2-SESSION.md), and all per-connection state
+ * to this build, see 014-M2-SESSION.md), and all per-connection state
  * (subscriptions, MTU, the mg session object, the tunnel latch and
  * reassemblers) now lives in a ConnState keyed by device address. In
  * the 22:02 run the setup connection's late DISCONNECTED callback
@@ -183,7 +183,7 @@ import java.util.concurrent.atomic.AtomicInteger
  * "Device session hello" Control writes died with "no connection
  * state"; a disconnect now removes only its own connection's state,
  * and a write for a device whose CONNECTED callback was missed still
- * gets a state on demand instead of being dropped. See 14-M2-SESSION.md.
+ * gets a state on demand instead of being dropped. See 014-M2-SESSION.md.
  *
  * M2 sequential GATT add (0.3.7): in the 20:53 run the phone connected,
  * discovered all seven services, then failed to subscribe the MG Control
@@ -197,7 +197,7 @@ import java.util.concurrent.atomic.AtomicInteger
  * to end up with an inconsistent handle table on vendor stacks. 0.3.7
  * adds the services strictly one at a time, chained from onServiceAdded,
  * and starts advertising only once the whole table is in. Service order
- * and contents are unchanged. See 12-M2-GATT.md.
+ * and contents are unchanged. See 012-M2-GATT.md.
  *
  * M2 advertising fix (0.3.1): the ESP32 reference (ble_server.c) advertises
  * ONE 128-bit UUID per turn from a single advertiser and, when both are
@@ -273,7 +273,7 @@ class GadgetRuntime(private val appContext: Context) {
         // Frame size is the shared LC3_FRAME_BYTES (20 B = 16 kb/s
         // since 0.6.1-m4; was 40 B / 32 kb/s, which exceeded the
         // measured ~3,280 B/s link ceiling and backlogged — Gemini
-        // proposal 1, 27-gemini-audio-speedup-proposal-0.6.0-m4.md §2).
+        // proposal 1, 027-gemini-audio-speedup-proposal-0.6.0-m4.md §2).
         private const val CAPTURE_RATE_HZ = 16000
         private const val CAPTURE_FRAME_SAMPLES = 160
         private const val CAPTURE_FRAME_BYTES = LC3_FRAME_BYTES
@@ -517,7 +517,7 @@ class GadgetRuntime(private val appContext: Context) {
     // Sequential GATT table build (0.3.7): services are queued here in
     // order and added one at a time, chained from onServiceAdded; the
     // table is final (and advertising may start) only when the queue
-    // drains. See 12-M2-GATT.md.
+    // drains. See 012-M2-GATT.md.
     @Volatile private var gattServiceQueue: List<Pair<String, BluetoothGattService>> = emptyList()
     @Volatile private var gattServiceIndex = 0
     @Volatile private var gattTableReady = false
@@ -659,7 +659,7 @@ class GadgetRuntime(private val appContext: Context) {
     // against AdvertisingSetParameters.OWN_ADDRESS_PUBLIC/RANDOM: those
     // constants and Builder.setOwnAddressType do not exist in the public
     // Android SDK at any API level — the advertising address type is
-    // chosen by the Bluetooth stack, not by apps. See 07-M2-ADDR.md.)
+    // chosen by the Bluetooth stack, not by apps. See 007-M2-ADDR.md.)
 
     // TX flow control: sendChunked waits for onNotificationSent per chunk so
     // a fast burst cannot silently overrun the stack's notification queue
@@ -714,7 +714,7 @@ class GadgetRuntime(private val appContext: Context) {
     // esp32 identity.c formats s_mac with %02x). An earlier build used
     // uppercase ("02:00:5A:F1:11:26"), which no reference ever emits; the
     // Muse app plausibly rejects it when validating pairing_ready
-    // (see 03-M1-DEBUG2.md). The last three bytes are the identity suffix, so
+    // (see 003-M1-DEBUG2.md). The last three bytes are the identity suffix, so
     // mac-without-colons ends with the six hex digits of node_id, digit for
     // digit including case, as the apps expect (linux/AGENTS.md, "Pairing").
     private val macAddress: String
@@ -1018,7 +1018,7 @@ class GadgetRuntime(private val appContext: Context) {
     // down to match reality and STATE_ON re-opens GATT +
     // advertising via the normal startBle path.
     //
-    // Freeze-rule reasoning (11-M2-FREEZE.md): the freeze exists
+    // Freeze-rule reasoning (011-M2-FREEZE.md): the freeze exists
     // because changing the advertising configuration mid-run
     // re-rolls the running sets' RPAs and breaks the phone's CDM
     // reconnect to the recorded address. After an adapter restart
@@ -1473,7 +1473,7 @@ class GadgetRuntime(private val appContext: Context) {
 
     // Turn ownership (0.11.2). The side PTT key is hold-to-talk;
     // the headset center button is click-to-toggle because
-    // holding it mutes the headset mic (36-HEADSET-PTT.md).
+    // holding it mutes the headset mic (036-HEADSET-PTT.md).
     // All three fields are touched only on the worker thread,
     // serialized with turn start/stop (review #7 pattern).
     private val headsetToggle = HeadsetToggleMachine()
@@ -1658,8 +1658,8 @@ class GadgetRuntime(private val appContext: Context) {
     // the next click ends+sends, with beeps for screen-off
     // use. The MediaSession claim route proved dead and was
     // removed in 0.13.0; the PTT gate still ignores every
-    // non-accessibility source. See 35-HEADSET-SPIKE.md,
-    // 36-HEADSET-PTT.md and 38-UI-REDESIGN.md.
+    // non-accessibility source. See 035-HEADSET-SPIKE.md,
+    // 036-HEADSET-PTT.md and 038-UI-REDESIGN.md.
 
     private val headsetTracker = HeadsetPressTracker()
     /** Serializes tracker + gate decision across event sources. */
@@ -4127,7 +4127,7 @@ class GadgetRuntime(private val appContext: Context) {
     // as WAV on release, and posts it as a voice note over the Noise
     // session. The reply comes back on /chat/subscribe and is shown
     // + spoken (Android TTS; server TTS is not relied on,
-    // 25-REF-IOS-LINUX.md). Recording caps at VoiceMemo.MAX_RECORD_MS
+    // 025-REF-IOS-LINUX.md). Recording caps at VoiceMemo.MAX_RECORD_MS
     // so the WAV stays inside the 2 MiB voice-note limit.
 
     private inner class MemoSession {
@@ -6875,7 +6875,7 @@ class GadgetRuntime(private val appContext: Context) {
         //   device_id = hatch-link:02:00:5a:xx:xx:xx
         // (Through 0.4.0 a pinned constant was used instead, so a forced
         // reinstall after the signing key was lost kept the original
-        // identity; see 15-M2-IDENTITY.md.)
+        // identity; see 015-M2-IDENTITY.md.)
         val bytes = ByteArray(3).also { SecureRandom().nextBytes(it) }
         val s = bytes.joinToString("") { "%02X".format(it) }
         prefs.edit().putString("suffix", s).apply()
@@ -7040,7 +7040,7 @@ class GadgetRuntime(private val appContext: Context) {
         // a time — each addService is issued only from the previous
         // service's onServiceAdded. Firing all five at once is the prime
         // suspect for the inconsistent handle table behind the dropped
-        // MG Control CCCD write ("no desc for handle 49"); see 12-M2-GATT.md.
+        // MG Control CCCD write ("no desc for handle 49"); see 012-M2-GATT.md.
         gattServiceQueue = listOf(
             "link setup" to svc,
             "musegadgets" to mgSvc,
@@ -7101,7 +7101,7 @@ class GadgetRuntime(private val appContext: Context) {
     // whether an advertising set can start at all in legacy mode (and
     // with what result) is only visible here. The on-air address itself
     // cannot be read back through any public API on API 28; it has to be
-    // observed externally (nRF Connect) — see 07-M2-ADDR.md.
+    // observed externally (nRF Connect) — see 007-M2-ADDR.md.
     // One callback instance per advertising run, stamped with the
     // advGeneration at start (0.16.3): a stopped/started callback
     // from a torn-down or superseded run must not flip the running
@@ -7990,7 +7990,7 @@ class GadgetRuntime(private val appContext: Context) {
     /**
      * wifi_scan: the dummy current-connection entry first (Linux
      * network.py current_connection_entry; an empty list stalls
-     * the app's Wi-Fi picker, 25-REF-IOS-LINUX.md), then real
+     * the app's Wi-Fi picker, 025-REF-IOS-LINUX.md), then real
      * SSIDs from Android's cached scan results (0.10.1 user
      * request), shaped like esp32 send_cached_scan_to_client
      * {ssid,rssi,secure} and capped at its MAX_SCAN_RESULTS.
@@ -8366,7 +8366,7 @@ class GadgetRuntime(private val appContext: Context) {
         // M0's first build sent "pairing_version" / "pairing_model" /
         // "pairing_suite" and omitted device_id, mac, pairing_auth_epoch and
         // firmware_version; the Muse app then never advanced past
-        // get_device_info (see 02-M1-DEBUG.md). The correct pairing-version
+        // get_device_info (see 002-M1-DEBUG.md). The correct pairing-version
         // field is "pairing_protocol".
         val obj = JSONObject()
         obj.put("type", "device_info")

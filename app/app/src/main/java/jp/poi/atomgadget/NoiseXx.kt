@@ -14,7 +14,7 @@ import javax.crypto.spec.SecretKeySpec
  *
  * The nonce IV is 0x00000000 || nonce as BIG-endian u64 — the
  * reference's quirk, not standard Noise little-endian
- * (noise_xx.py build_nonce_iv; 25-REF-IOS-LINUX.md). Getting this
+ * (noise_xx.py build_nonce_iv; 025-REF-IOS-LINUX.md). Getting this
  * wrong fails the handshake against the real VM while passing any
  * self-test, hence the Python interop test (test-noise.sh).
  */

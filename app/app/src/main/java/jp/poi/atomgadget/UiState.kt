@@ -12,7 +12,7 @@ package jp.poi.atomgadget
  * - ReplyBubble: main-screen bubble empty-state text.
  * - UiBrightness / ScreensaverPolicy: window brightness and the
  *   idle screensaver decision.
- * See 38-UI-REDESIGN.md.
+ * See 038-UI-REDESIGN.md.
  */
 
 data class ChatTurn(

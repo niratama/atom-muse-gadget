@@ -5,7 +5,7 @@ import kotlin.system.exitProcess
 /**
  * Headset-spike JVM tests: the pure logic in HeadsetSpike.kt
  * (keycode naming, press tracking/formatting). The MediaSession
- * routing itself is judged on device (35-HEADSET-SPIKE.md).
+ * routing itself is judged on device (035-HEADSET-SPIKE.md).
  */
 private var checks = 0
 private var failures = 0

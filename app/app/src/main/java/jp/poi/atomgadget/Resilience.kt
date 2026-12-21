@@ -7,10 +7,10 @@ package jp.poi.atomgadget
  * rollback indicator. Pure JVM (no Android types; adapter states
  * are the BluetoothAdapter.STATE_* ints) so every rule is unit
  * tested in W4Test.kt. GadgetRuntime / BootReceiver own the
- * Android side effects. See 31-PHASE2-W4.md.
+ * Android side effects. See 031-PHASE2-W4.md.
  *
  * 0.10.1 adds the pure policy pieces of the Gemini review fixes
- * (33-gemini-review-0.10.0-w4.md): refresh-failure classification,
+ * (033-gemini-review-0.10.0-w4.md): refresh-failure classification,
  * wifi_scan list shaping, and the BOOT_COUNT-strict PTT check.
  */
 object W4Policy {
@@ -42,7 +42,7 @@ object W4Policy {
      * re-advertising. So OFF tears our state down to match reality,
      * and the following ON re-opens GATT + advertising from
      * scratch. That re-open is a new advertising run in the freeze
-     * rule's sense (11-M2-FREEZE.md): the freeze protects a live
+     * rule's sense (011-M2-FREEZE.md): the freeze protects a live
      * set's RPA from mid-run changes, and after an adapter restart
      * there is no live set and no RPA left to protect — exactly
      * like a process restart. Transitional states (TURNING_ON/OFF)
@@ -71,7 +71,7 @@ object W4Policy {
     /**
      * A BLE disconnect aborts the capture bound to that connection
      * (and only that one — a second connection's turn is not this
-     * disconnect's business, 14-M2-SESSION.md). A null capture
+     * disconnect's business, 014-M2-SESSION.md). A null capture
      * connection means no capture is running.
      */
     fun captureAbortNeeded(
@@ -164,7 +164,7 @@ object W4Policy {
      * Prefs keys holding the Wi-Fi path's rotated token pair
      * (wifi_* are authoritative for the Wi-Fi session; the BLE
      * pair + frozen proof key K are untouched by Wi-Fi refresh —
-     * see 31-PHASE2-W4.md §6). A fresh provision commit and a
+     * see 031-PHASE2-W4.md §6). A fresh provision commit and a
      * forget must both clear these: left behind, they outrank the
      * newly provisioned pair in the Wi-Fi config lookup (stale
      * account) or keep a forgotten gadget's session credentialed.
@@ -323,7 +323,7 @@ object WifiLinkStates {
 /**
  * wifi_scan list shaping (0.10.1 user request): real SSIDs from
  * Android's cached scan results behind the mandatory
- * "Use current connection" dummy (25-REF-IOS-LINUX.md — an empty
+ * "Use current connection" dummy (025-REF-IOS-LINUX.md — an empty
  * list stalls the app's picker; the dummy stays first). Shape
  * mirrors esp32 send_cached_scan_to_client: {ssid, rssi, secure},
  * capped at the ESP32's MAX_SCAN_RESULTS (25) entries total.

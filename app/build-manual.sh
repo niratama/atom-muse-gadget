@@ -134,7 +134,7 @@ CLANG="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-cl
 # 4) package + align + sign. The debug keystore lives NEXT TO THIS SCRIPT
 # (app/debug.keystore), not in /tmp: /tmp is per-environment and losing the
 # key makes every later install fail with INSTALL_FAILED_UPDATE_INCOMPATIBLE
-# (it cost us the 0.3.0 -> 0.3.1 update; see 06-M2-ADV.md). Keep it stable.
+# (it cost us the 0.3.0 -> 0.3.1 update; see 006-M2-ADV.md). Keep it stable.
 cp "$BUILD/base.apk" "$BUILD/app-unsigned.apk"
 (cd "$BUILD" && zip -q -j app-unsigned.apk dex/classes.dex)
 # Native lib stored uncompressed for direct mmap loading.

@@ -51,7 +51,7 @@ import android.view.accessibility.AccessibilityEvent
  *
  * The user must enable this service manually in
  * Settings > Accessibility; the detail view shows the state
- * and links there. See 35-HEADSET-SPIKE.md, 36-HEADSET-PTT.md.
+ * and links there. See 035-HEADSET-SPIKE.md, 036-HEADSET-PTT.md.
  */
 class HeadsetKeyService : AccessibilityService() {
 

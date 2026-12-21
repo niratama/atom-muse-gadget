@@ -235,7 +235,7 @@ class WebSocketClient internal constructor(
         /**
          * TLS connect + HTTP upgrade. [path] includes the query string
          * verbatim (vm_id hyphens must NOT be percent-encoded —
-         * 25-REF-IOS-LINUX.md). Extra headers (Authorization) are sent
+         * 025-REF-IOS-LINUX.md). Extra headers (Authorization) are sent
          * as given. Non-101 raises WebSocketException with httpStatus.
          */
         fun connect(

@@ -9,7 +9,7 @@ import java.security.SecureRandom
  * handshake (W1) needs its own. BigInteger Montgomery ladder: simple
  * and auditable, but NOT constant-time — acceptable here because the
  * static key is generated fresh per connection and identity rests on
- * the per-VM bearer, not on this key (23-PHASE2-DESIGN.md §3). A
+ * the per-VM bearer, not on this key (023-PHASE2-DESIGN.md §3). A
  * limb-based constant-time version can replace this if that changes.
  *
  * Low-order public keys and all-zero outputs are rejected exactly as

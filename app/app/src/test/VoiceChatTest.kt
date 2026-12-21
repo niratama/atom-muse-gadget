@@ -856,7 +856,7 @@ private fun spokenTextTests() {
         SpokenText.format("完了。$token") == "完了。")
     check("spoken sandbox link keeps label",
         SpokenText.format(
-            "[記録](sandbox://workspace/atom-gadget/38-UI-REDESIGN.md)を見て"
+            "[記録](sandbox://workspace/atom-gadget/038-UI-REDESIGN.md)を見て"
         ) == "記録を見て")
     check("spoken media tags dropped",
         SpokenText.format(
@@ -1416,7 +1416,7 @@ private fun mediaRefTests() {
             imgLink.refs[0].label == "ごま" &&
             imgLink.refs[0].tappable)
     val docLink = MediaRefs.parse(
-        "[記録98](sandbox://workspace/atom-gadget/98-MEDIA-TAP-PLAN.md)" +
+        "[記録98](sandbox://workspace/atom-gadget/098-MEDIA-TAP-PLAN.md)" +
             "を見て")
     check("media: sandbox link keeps label",
         docLink.text == "記録98を見て" &&
