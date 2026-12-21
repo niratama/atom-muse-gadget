@@ -212,6 +212,50 @@ fun main() {
     check("activity empty null", ActivityLabel.labelFor(null, "x") == null && ActivityLabel.labelFor("", null) == null)
     check("activity text sanitized", ActivityLabel.labelFor("working", " a\n b ") == "a b")
 
+    // 0.20.14: avatar video double-buffer race guard
+    // (record 117). Short press: recording prepares while
+    // idle is showing, state flips back to idle before
+    // the prepare lands; the pending recording clip must
+    // be cancelled and must never swap in.
+    check("video cancel pending on flip back",
+        AvatarVideoPolicy.shouldCancelPending(
+            "avatar/idle.mp4", "avatar/recording.mp4"))
+    check("video keep pending while desired",
+        !AvatarVideoPolicy.shouldCancelPending(
+            "avatar/recording.mp4", "avatar/recording.mp4"))
+    check("video no pending nothing to cancel",
+        !AvatarVideoPolicy.shouldCancelPending(
+            "avatar/idle.mp4", null))
+    check("video cancel pending when desired null",
+        AvatarVideoPolicy.shouldCancelPending(
+            null, "avatar/recording.mp4"))
+    check("video stale prepare after flip back",
+        AvatarVideoPolicy.isStalePrepare(
+            "avatar/recording.mp4", "avatar/idle.mp4") &&
+        !AvatarVideoPolicy.isStalePrepare(
+            "avatar/idle.mp4", "avatar/idle.mp4"))
+    check("video swap ok current generation desired",
+        AvatarVideoPolicy.canSwap(
+            3, 3, 1, 1, true,
+            "avatar/recording.mp4", "avatar/recording.mp4"))
+    check("video swap blocked stale generation",
+        !AvatarVideoPolicy.canSwap(
+            2, 3, 1, 1, true,
+            "avatar/recording.mp4", "avatar/recording.mp4"))
+    check("video swap blocked desired moved on",
+        !AvatarVideoPolicy.canSwap(
+            3, 3, 1, 1, true,
+            "avatar/recording.mp4", "avatar/idle.mp4"))
+    check("video swap blocked wrong slot or unprepared",
+        !AvatarVideoPolicy.canSwap(
+            3, 3, 0, 1, true,
+            "avatar/idle.mp4", "avatar/idle.mp4") &&
+        !AvatarVideoPolicy.canSwap(
+            3, 3, 1, 1, false,
+            "avatar/idle.mp4", "avatar/idle.mp4") &&
+        !AvatarVideoPolicy.canSwap(
+            3, 3, 1, 1, true, null, "avatar/idle.mp4"))
+
     println("avatar: $checks checks, failures=$failures")
     if (failures > 0) kotlin.system.exitProcess(1)
 }

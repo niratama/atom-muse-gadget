@@ -276,6 +276,52 @@ object TouchPolicy {
 }
 
 /**
+ * Avatar video double-buffer race guard (0.20.14,
+ * record 117). A state can flip back to the clip that
+ * is already showing while the next clip is still
+ * preparing (remote-shutter short press: recording ->
+ * idle in ~140 ms, before recording.mp4 finished
+ * preparing). The prepare must then be cancelled, or
+ * its late "showing" swap wins over the current state
+ * and the recording face stays up while idle. Pure
+ * decisions; MainActivity owns the players.
+ */
+object AvatarVideoPolicy {
+    /** A pending prepare no longer matches the desired
+     *  clip and must be cancelled (generation bump +
+     *  release) before it can swap in. */
+    fun shouldCancelPending(
+        desiredAsset: String?,
+        pendingAsset: String?
+    ): Boolean =
+        pendingAsset != null && pendingAsset != desiredAsset
+
+    /** A prepared/swap callback is stale when the desired
+     *  clip moved on while it was preparing. */
+    fun isStalePrepare(
+        asset: String,
+        desiredAsset: String?
+    ): Boolean = asset != desiredAsset
+
+    /** The pending slot may become visible only while it
+     *  is still the desired clip of the current
+     *  generation. */
+    fun canSwap(
+        generation: Int,
+        currentGeneration: Int,
+        slot: Int,
+        pendingSlot: Int,
+        prepared: Boolean,
+        pendingAsset: String?,
+        desiredAsset: String?
+    ): Boolean =
+        generation == currentGeneration &&
+            pendingSlot == slot && prepared &&
+            pendingAsset != null &&
+            pendingAsset == desiredAsset
+}
+
+/**
  * Upside-down演出判定 (0.18.21, record 82, plan 80).
  * Pure JVM: OrientationEventListener degrees in, fire /
  * rotate-target decisions out. Physical portrait (0 deg)

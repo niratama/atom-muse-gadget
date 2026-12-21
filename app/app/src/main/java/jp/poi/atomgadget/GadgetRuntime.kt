@@ -23,12 +23,17 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.database.ContentObserver
+import android.hardware.input.InputManager
+import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.AudioAttributes
 import android.media.AudioManager
+import android.media.MediaMetadata
 import android.media.MediaRecorder
+import android.media.session.MediaSession
+import android.media.session.PlaybackState
 import android.media.Ringtone
 import android.media.RingtoneManager
 import android.media.AudioTrack
@@ -37,6 +42,7 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.wifi.WifiManager
+import android.os.BatteryManager
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelUuid
@@ -238,7 +244,7 @@ class GadgetRuntime(private val appContext: Context) {
         private const val CHUNK_MAGIC = 0xFE
         private const val CHUNK_HEADER_BYTES = 3
         private const val MAX_NOTIFY_CHUNK = 160
-        const val VERSION = "0.20.11"
+        const val VERSION = "0.20.16"
         const val SIDE_CHAT_LIST_WAIT_MS = 180_000L
         // Linux network.py CURRENT_CONNECTION_LABEL: the dummy
         // wifi_scan entry offered when already online.
@@ -778,6 +784,7 @@ class GadgetRuntime(private val appContext: Context) {
         // screen-off, and a switch then must rebind too.
         registerTtsSynthObserver()
         startHeadset()
+        startBtShutter()
         log("app started; identity suffix=$suffix name=$deviceName node=$nodeId")
         log("device identity: device_id=$deviceId mac=$macAddress")
         log("device_info payload: ${buildDeviceInfo()}")
@@ -916,6 +923,7 @@ class GadgetRuntime(private val appContext: Context) {
         try { appContext.unregisterReceiver(pttReceiver) } catch (e: Exception) { /* ignore */ }
         try { appContext.unregisterReceiver(adapterStateReceiver) } catch (e: Exception) { /* ignore */ }
         unregisterNetworkCallback()
+        stopBtShutter()
         stopHeadset()
         releaseWakeLock()
         worker.shutdownNow()
@@ -1729,6 +1737,9 @@ class GadgetRuntime(private val appContext: Context) {
             )
             updateHeadsetWakeLockLocked(reason)
         }
+        // Wired plug state gates the BT media diag session
+        // (0.20.15, record 118): never shadow the wired path.
+        updateBtMediaDiag("wired plug changed")
         refreshHeadsetDetail()
         if (!plugged) {
             // Unplug during a toggle recording ends+sends it:
@@ -1910,6 +1921,7 @@ class GadgetRuntime(private val appContext: Context) {
                 synchronized(headsetPlugLock) {
                     updateHeadsetWakeLockLocked("accessibility changed")
                 }
+                updateBtWakeLock("accessibility changed")
                 refreshHeadsetDetail()
             }
             val (plugged, mic) = detectHeadsetPlugged() ?: (false to false)
@@ -1918,6 +1930,10 @@ class GadgetRuntime(private val appContext: Context) {
                 headsetPlugReceiver,
                 IntentFilter(Intent.ACTION_HEADSET_PLUG)
             )
+            // 0.20.15: BT earphone media-button diagnostic
+            // session (record 118); follows BT audio presence
+            // and wired plug state from here on.
+            startBtMediaDiag()
             refreshHeadsetDetail()
         } catch (e: Exception) {
             log("headset: plug detection start failed: ${e.message}")
@@ -1930,7 +1946,303 @@ class GadgetRuntime(private val appContext: Context) {
         HeadsetSpikeState.onAccessibilityChanged = null
         try { appContext.unregisterReceiver(headsetPlugReceiver) }
         catch (e: Exception) { /* ignore */ }
+        stopBtMediaDiag()
         releaseHeadsetWakeLock("service stop")
+    }
+
+    // ------------------------------------- BT earphone media-button diag
+    //
+    // 0.20.15 (record 118): a BT earphone button press produced
+    // nothing on the Atom and no log (2026-12-21). AVRCP/HFP
+    // media buttons route to the most recent active
+    // MediaSession; we had none. This diagnostic session only
+    // logs onMediaButtonEvent as "btmedia:" and consumes it --
+    // no assignment yet. Guards (BtMediaDiag): active ONLY
+    // while BT audio (A2DP/SCO) is present and no wired
+    // headset is plugged in, so the wired accessibility
+    // toggle can never be shadowed; no audio-focus request
+    // and a PAUSED playback state, so TTS and routing are
+    // untouched. The shutter's HID VOLUME_UP never reaches a
+    // media session, so its PTT path is unaffected.
+    private val btMediaLock = Any()
+    private var btMediaSession: MediaSession? = null
+    private var btMediaActive = false
+    private var btMediaDeviceCallback: AudioDeviceCallback? = null
+
+    /** BT audio device present? Returns its (raw) product name. */
+    private fun detectBtAudio(): Pair<Boolean, String?> {
+        return try {
+            val am = appContext.getSystemService(Context.AUDIO_SERVICE)
+                as? AudioManager ?: return false to null
+            val devices = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS) +
+                am.getDevices(AudioManager.GET_DEVICES_INPUTS)
+            val bt = devices.firstOrNull { BtMediaDiag.isBtAudioType(it.type) }
+            (bt != null) to bt?.productName?.toString()
+        } catch (e: Exception) {
+            log("btmedia: device check failed: ${e.message}")
+            false to null
+        }
+    }
+
+    private fun ensureBtMediaSessionLocked(): MediaSession? {
+        btMediaSession?.let { return it }
+        return try {
+            val session = MediaSession(appContext, "AtomGadgetBtMediaDiag")
+            session.setFlags(
+                MediaSession.FLAG_HANDLES_MEDIA_BUTTONS or
+                    MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS
+            )
+            session.setCallback(object : MediaSession.Callback() {
+                override fun onMediaButtonEvent(
+                    mediaButtonIntent: Intent
+                ): Boolean {
+                    val event = mediaButtonIntent.getParcelableExtra<KeyEvent>(
+                        Intent.EXTRA_KEY_EVENT
+                    )
+                    if (event == null) {
+                        log("btmedia: media button intent without key event")
+                        return true
+                    }
+                    val dev = try {
+                        android.view.InputDevice.getDevice(event.deviceId)
+                    } catch (e: Exception) {
+                        null
+                    }
+                    log(
+                        BtMediaDiag.format(
+                            event.keyCode, event.action,
+                            event.repeatCount,
+                            event.eventTime - event.downTime,
+                            event.deviceId, dev?.name,
+                            dev?.vendorId ?: 0, dev?.productId ?: 0,
+                            event.source
+                        )
+                    )
+                    // 0.20.16 assignment (record 119): act on
+                    // DOWN once; the matching UP is only
+                    // logged. Consume either way so no other
+                    // app toggles playback.
+                    if (event.action == KeyEvent.ACTION_DOWN &&
+                        event.repeatCount == 0
+                    ) {
+                        val keyCode = event.keyCode
+                        executeWorker { onBtEarphoneButton(keyCode) }
+                    }
+                    return true
+                }
+
+                override fun onPlay() { log("btmedia: callback=play") }
+                override fun onPause() { log("btmedia: callback=pause") }
+                override fun onStop() { log("btmedia: callback=stop") }
+                override fun onSkipToNext() {
+                    log("btmedia: callback=next")
+                }
+                override fun onSkipToPrevious() {
+                    log("btmedia: callback=previous")
+                }
+            }, Handler(Looper.getMainLooper()))
+            session.setMetadata(
+                MediaMetadata.Builder()
+                    .putString(
+                        MediaMetadata.METADATA_KEY_TITLE, "Atom Gadget"
+                    )
+                    .build()
+            )
+            session.setPlaybackState(
+                PlaybackState.Builder()
+                    .setState(
+                        PlaybackState.STATE_PAUSED, 0L, 0f,
+                        SystemClock.elapsedRealtime()
+                    )
+                    .setActions(
+                        PlaybackState.ACTION_PLAY or
+                            PlaybackState.ACTION_PAUSE or
+                            PlaybackState.ACTION_PLAY_PAUSE or
+                            PlaybackState.ACTION_STOP or
+                            PlaybackState.ACTION_SKIP_TO_NEXT or
+                            PlaybackState.ACTION_SKIP_TO_PREVIOUS
+                    )
+                    .build()
+            )
+            btMediaSession = session
+            session
+        } catch (e: Exception) {
+            log("btmedia: session create failed: ${e.message}")
+            null
+        }
+    }
+
+    /** Re-evaluate diagnostic-session activation. Any thread. */
+    private fun updateBtMediaDiag(reason: String) {
+        val (btPresent, btName) = detectBtAudio()
+        val want = BtMediaDiag.shouldActivate(btPresent, headsetPlugged)
+        synchronized(btMediaLock) {
+            if (want == btMediaActive) return
+            if (want) {
+                val session = ensureBtMediaSessionLocked() ?: return
+                try {
+                    session.isActive = true
+                    btMediaActive = true
+                    log(
+                        "btmedia: session active " +
+                            "(device=${BtKeyDiag.sanitizeName(btName)}; $reason)"
+                    )
+                } catch (e: Exception) {
+                    log("btmedia: activate failed: ${e.message}")
+                }
+            } else {
+                try { btMediaSession?.isActive = false }
+                catch (e: Exception) { /* ignore */ }
+                btMediaActive = false
+                log(
+                    "btmedia: session inactive " +
+                        "(btAudio=$btPresent wired=$headsetPlugged; $reason)"
+                )
+            }
+        }
+    }
+
+    private fun startBtMediaDiag() {
+        try {
+            val callback = object : AudioDeviceCallback() {
+                override fun onAudioDevicesAdded(
+                    addedDevices: Array<out AudioDeviceInfo>?
+                ) {
+                    updateBtMediaDiag("audio device added")
+                }
+
+                override fun onAudioDevicesRemoved(
+                    removedDevices: Array<out AudioDeviceInfo>?
+                ) {
+                    updateBtMediaDiag("audio device removed")
+                }
+            }
+            val am = appContext.getSystemService(Context.AUDIO_SERVICE)
+                as? AudioManager
+            am?.registerAudioDeviceCallback(
+                callback, Handler(Looper.getMainLooper())
+            )
+            btMediaDeviceCallback = callback
+        } catch (e: Exception) {
+            log("btmedia: device callback register failed: ${e.message}")
+        }
+        updateBtMediaDiag("service start")
+    }
+
+    private fun stopBtMediaDiag() {
+        try {
+            val am = appContext.getSystemService(Context.AUDIO_SERVICE)
+                as? AudioManager
+            btMediaDeviceCallback?.let {
+                am?.unregisterAudioDeviceCallback(it)
+            }
+        } catch (e: Exception) { /* ignore */ }
+        btMediaDeviceCallback = null
+        synchronized(btMediaLock) {
+            try {
+                btMediaSession?.isActive = false
+                btMediaSession?.release()
+            } catch (e: Exception) { /* ignore */ }
+            btMediaSession = null
+            btMediaActive = false
+        }
+    }
+
+    /**
+     * BT earphone button assignment (0.20.16, record 119).
+     * Worker thread. PLAY reuses the wired click path
+     * verbatim (alarm stop / pairing confirm / toggle
+     * start-stop with beeps + 60 s cap); the mic route is
+     * whatever startTurn already picks (builtin mic unless
+     * a wired headset mic is preferred -- BT SCO mic is
+     * out of scope, the route log line shows the truth).
+     */
+    private fun onBtEarphoneButton(keyCode: Int) {
+        val otherRecording = memoCapture != null &&
+            !headsetToggle.recording ||
+            capture != null || pttTurnActive ||
+            btPressState == BtPressState.PROVISIONAL
+        val action = BtEarphone.decide(
+            keyCode,
+            alarmRinging = ringingAlarm != null,
+            pairingAwaiting = pairing.awaitingConfirmation,
+            toggleRecording = headsetToggle.recording,
+            otherRecording = otherRecording,
+            swapped = btEarphoneSwapped()
+        )
+        log("btmedia: assign key=${HeadsetKeys.name(keyCode)} " +
+            "action=$action")
+        when (action) {
+            BtEarphone.Action.TOGGLE -> onHeadsetClick()
+            BtEarphone.Action.CANCEL_RECORDING ->
+                cancelRecordingFromBtEarphone()
+            BtEarphone.Action.STOP_SPEECH -> {
+                log("btmedia: next button stop speech")
+                flushSpeechQueue("bt earphone next")
+            }
+            BtEarphone.Action.PHOTO -> {
+                val handler =
+                    HeadsetSpikeState.btEarphonePhotoHandler
+                val accepted = handler?.invoke { ok ->
+                    executeWorker {
+                        log("btmedia: photo done ok=$ok")
+                        beep(
+                            if (ok) BeepTone.Kind.STOP
+                            else BeepTone.Kind.NACK
+                        )
+                    }
+                } == true
+                log("btmedia: previous button photo " +
+                    "accepted=$accepted")
+                if (accepted) {
+                    beep(BeepTone.Kind.START)
+                } else {
+                    beep(BeepTone.Kind.NACK)
+                }
+            }
+            BtEarphone.Action.IGNORE -> {
+                log("btmedia: button ignored (conflict)")
+                beep(BeepTone.Kind.NACK)
+            }
+        }
+    }
+
+    /**
+     * NEXT during a recording: discard it, whoever owns it
+     * (toggle / side PTT / shutter provisional / BLE
+     * capture). Memo PCM is dropped unsent; BLE frames
+     * already streamed cannot be recalled, so the capture
+     * is aborted and the queued tail discarded. Worker.
+     */
+    private fun cancelRecordingFromBtEarphone() {
+        if (btPressState == BtPressState.PROVISIONAL) {
+            btPressState = BtPressState.IDLE
+            btGeneration++
+            try { btStartBeep?.cancel(false) }
+            catch (e: Exception) { /* ignore */ }
+            try { btAutoStop?.cancel(false) }
+            catch (e: Exception) { /* ignore */ }
+            btStartBeep = null
+            btAutoStop = null
+        }
+        if (headsetToggle.recording) {
+            cancelToggleAutoStop()
+            headsetToggle.onExternalEnd()
+        }
+        if (pttTurnActive) {
+            pttTurnActive = false
+            suppressNextPttUp = true
+        }
+        if (memoCapture != null) {
+            stopMemoCapture(send = false)
+        }
+        if (capture != null) {
+            abortCapture(null, "bt earphone cancel")
+            stopCapture(flush = false)
+        }
+        log("btmedia: recording cancelled (next button)")
+        updateStatus("録音をキャンセルしました")
+        beep(BeepTone.Kind.NACK)
     }
 
     private fun onHeadsetKey(
@@ -2088,6 +2400,408 @@ class GadgetRuntime(private val appContext: Context) {
         toggleGeneration++
         try { toggleAutoStop?.cancel(false) } catch (e: Exception) { /* ignore */ }
         toggleAutoStop = null
+    }
+
+    // ------------------------------------------------- BT remote shutter PTT (0.20.13)
+    //
+    // Record 116. Both shutter buttons send VOLUME_UP; the
+    // iOS button delivers DOWN+UP together on release
+    // (heldMs 37-38 measured), the Android button DOWN on
+    // press / UP on release (fastest 111 ms). So DOWN starts
+    // a provisional memo capture immediately (head not cut)
+    // and UP classifies by heldMs (BtShutter.classify):
+    // <80 ms = iOS button (discard capture; camera shutter
+    // if the camera screen is open, else stop speech),
+    // 80-299 ms = too short (discard + NACK), >=300 ms =
+    // PTT hold (stop + send). The start beep waits 80 ms so
+    // the iOS button never beeps; recording already runs
+    // from DOWN. Memo path only: the BLE LC3 path streams
+    // frames live and cannot un-send a provisional press,
+    // so with Wi-Fi down the memo submit is refused at UP
+    // (status + NACK) instead of falling back to BLE.
+    //
+    // Precedence mirrors side PTT / headset click: a
+    // ringing alarm stops on DOWN (UP swallowed), a pairing
+    // prompt confirms on UP (no capture under the prompt),
+    // and a press during another recording (side PTT /
+    // headset toggle / memo / BLE capture) is ignored
+    // whole. 60 s cap auto-sends; the later UP is ignored.
+    // All state is worker-thread only.
+
+    private enum class BtPressState {
+        IDLE, PROVISIONAL, NO_CAPTURE, IGNORED,
+        ALARM_STOPPED, PAIRING, AUTO_SENT
+    }
+
+    private var btPressState = BtPressState.IDLE
+    private var btGeneration = 0
+    private var btStartBeep: ScheduledFuture<*>? = null
+    private var btAutoStop: ScheduledFuture<*>? = null
+
+    /** Accessibility-thread entry; always consumes. */
+    private fun onBtShutterKey(
+        action: Int, repeatCount: Int, heldMs: Long
+    ): Boolean {
+        when (action) {
+            HeadsetKeys.ACTION_DOWN -> {
+                if (repeatCount == 0) {
+                    executeWorker { onBtShutterDown() }
+                }
+            }
+            HeadsetKeys.ACTION_UP ->
+                executeWorker { onBtShutterUp(heldMs) }
+        }
+        return true
+    }
+
+    private fun onBtShutterDown() {
+        if (btPressState != BtPressState.IDLE) {
+            log("btshutter: down ignored (state=$btPressState)")
+            return
+        }
+        if (ringingAlarm != null) {
+            stopAlarmRinging("bt shutter press")
+            btPressState = BtPressState.ALARM_STOPPED
+            return
+        }
+        if (pairing.awaitingConfirmation) {
+            btPressState = BtPressState.PAIRING
+            return
+        }
+        if (memoCapture != null || capture != null ||
+            pttTurnActive || headsetToggle.recording
+        ) {
+            log("btshutter: down ignored (another recording active)")
+            btPressState = BtPressState.IGNORED
+            return
+        }
+        if (!isSetUp() || !hasMicPermission()) {
+            // Still classify on UP: the iOS button's
+            // stop-speech / camera action works without a
+            // voice path; a PTT hold gets a NACK there.
+            log("btshutter: provisional without capture " +
+                "(setUp=${isSetUp()}, mic=${hasMicPermission()})")
+            btPressState = BtPressState.NO_CAPTURE
+            return
+        }
+        flushSpeechQueue("bt shutter press")
+        startMemoCapture()
+        if (memoCapture == null) {
+            log("btshutter: capture failed to start")
+            btPressState = BtPressState.NO_CAPTURE
+            return
+        }
+        clearReplyBubble("voice input")
+        btPressState = BtPressState.PROVISIONAL
+        val gen = ++btGeneration
+        btStartBeep = scheduleAdv(
+            BtShutter.START_BEEP_DELAY_MS, TimeUnit.MILLISECONDS
+        ) {
+            try {
+                worker.execute {
+                    if (gen == btGeneration &&
+                        btPressState == BtPressState.PROVISIONAL
+                    ) {
+                        beep(BeepTone.Kind.START)
+                        updateStatus("録音中（リモコンPTT）")
+                    }
+                }
+            } catch (e: Exception) { /* worker shut down */ }
+        }
+        btAutoStop = scheduleAdv(
+            VoiceMemo.MAX_RECORD_MS, TimeUnit.MILLISECONDS
+        ) {
+            try {
+                worker.execute {
+                    if (gen == btGeneration &&
+                        btPressState == BtPressState.PROVISIONAL
+                    ) {
+                        log("btshutter: 60s cap; sending")
+                        btPressState = BtPressState.AUTO_SENT
+                        stopMemoCapture(send = true)
+                        beep(BeepTone.Kind.STOP)
+                    }
+                }
+            } catch (e: Exception) { /* worker shut down */ }
+        }
+        log("btshutter: provisional recording started")
+    }
+
+    private fun onBtShutterUp(heldMs: Long) {
+        val state = btPressState
+        btPressState = BtPressState.IDLE
+        btGeneration++
+        try { btStartBeep?.cancel(false) } catch (e: Exception) { }
+        try { btAutoStop?.cancel(false) } catch (e: Exception) { }
+        btStartBeep = null
+        btAutoStop = null
+        when (state) {
+            BtPressState.IDLE ->
+                log("btshutter: up ignored (no down seen)")
+            BtPressState.ALARM_STOPPED,
+            BtPressState.IGNORED,
+            BtPressState.AUTO_SENT ->
+                log("btshutter: up swallowed (state=$state)")
+            BtPressState.PAIRING -> {
+                log("btshutter: pairing confirm (heldMs=$heldMs)")
+                doConfirm("bt shutter")
+            }
+            BtPressState.PROVISIONAL,
+            BtPressState.NO_CAPTURE -> {
+                val press = BtShutter.classify(heldMs)
+                log("btshutter: up heldMs=$heldMs press=$press")
+                when (press) {
+                    BtShutter.Press.IOS_BUTTON -> {
+                        if (state == BtPressState.PROVISIONAL) {
+                            stopMemoCapture(send = false)
+                        }
+                        val cameraOpen =
+                            HeadsetSpikeState.cameraScreenOpen
+                                ?.invoke() == true
+                        when (BtShutter.iosAction(cameraOpen)) {
+                            BtShutter.IosAction.CAMERA_SHUTTER -> {
+                                val handled =
+                                    HeadsetSpikeState
+                                        .cameraShutterHandler
+                                        ?.invoke() == true
+                                log("btshutter: iOS button camera " +
+                                    "shutter handled=$handled")
+                                if (!handled) {
+                                    flushSpeechQueue("bt shutter iOS")
+                                }
+                            }
+                            BtShutter.IosAction.STOP_SPEECH -> {
+                                log("btshutter: iOS button stop speech")
+                                flushSpeechQueue("bt shutter iOS")
+                            }
+                        }
+                    }
+                    BtShutter.Press.TOO_SHORT -> {
+                        if (state == BtPressState.PROVISIONAL) {
+                            stopMemoCapture(send = false)
+                        }
+                        log("btshutter: press too short; discarded")
+                        beep(BeepTone.Kind.NACK)
+                    }
+                    BtShutter.Press.PTT_HOLD -> {
+                        if (state == BtPressState.PROVISIONAL) {
+                            log("btshutter: PTT hold; sending")
+                            stopMemoCapture(send = true)
+                            beep(BeepTone.Kind.STOP)
+                        } else {
+                            log("btshutter: PTT hold without " +
+                                "capture; not sent")
+                            beep(BeepTone.Kind.NACK)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // BT shutter standby wake lock (0.20.13): separate lock
+    // + reason from the headset lock, same pattern. Mode in
+    // ui prefs, default USB_ONLY. Power state from the
+    // sticky battery intent + POWER_CONNECTED/DISCONNECTED;
+    // shutter presence is tracked for the summary only and
+    // never gates the lock (it sleeps out of the input
+    // device list; gating would release the lock exactly
+    // when a screen-off press needs to reconnect).
+    private val btWakeLockGuard = Any()
+    private var btWakeLock: PowerManager.WakeLock? = null
+    @Volatile private var btPowerPlugged = false
+    @Volatile private var btShutterPresent = false
+
+    private val btPowerReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                Intent.ACTION_POWER_CONNECTED ->
+                    onBtPowerChanged(true, "power connected")
+                Intent.ACTION_POWER_DISCONNECTED ->
+                    onBtPowerChanged(false, "power disconnected")
+            }
+        }
+    }
+
+    private val btInputListener =
+        object : InputManager.InputDeviceListener {
+            override fun onInputDeviceAdded(deviceId: Int) =
+                refreshBtShutterPresence("input added")
+            override fun onInputDeviceRemoved(deviceId: Int) =
+                refreshBtShutterPresence("input removed")
+            override fun onInputDeviceChanged(deviceId: Int) =
+                refreshBtShutterPresence("input changed")
+        }
+
+    fun btShutterWakeMode(): BtShutter.WakeMode =
+        BtShutter.WakeMode.normalize(
+            uiPrefs().getString("bt_shutter_wake_mode", null)
+        )
+
+    fun setBtShutterWakeMode(mode: BtShutter.WakeMode) {
+        uiPrefs().edit()
+            .putString("bt_shutter_wake_mode", mode.prefValue)
+            .apply()
+        log("btshutter: wake mode=${mode.prefValue}")
+        updateBtWakeLock("setting changed")
+    }
+
+    /** Settings summary: mode + lock/plug/presence state. */
+    fun btShutterSummary(): String {
+        val held = synchronized(btWakeLockGuard) {
+            btWakeLock?.isHeld == true
+        }
+        return "${btShutterWakeMode().labelJa}・" +
+            (if (held) "待機中" else "待機なし") +
+            "（給電${if (btPowerPlugged) "中" else "なし"}・" +
+            "シャッター${if (btShutterPresent) "接続中" else "未接続"}）"
+    }
+
+    /** BT earphone double-tap left/right swap (record 119). */
+    fun btEarphoneSwapped(): Boolean =
+        uiPrefs().getBoolean("bt_earphone_swapped", false)
+
+    fun setBtEarphoneSwapped(swapped: Boolean) {
+        uiPrefs().edit()
+            .putBoolean("bt_earphone_swapped", swapped)
+            .apply()
+        log("btmedia: earphone swapped=$swapped")
+    }
+
+    fun btEarphoneSwapSummary(): String =
+        if (btEarphoneSwapped()) {
+            "左右入れ替え（右2回=写真、左2回=停止/キャンセル）"
+        } else {
+            "通常（右2回=停止/キャンセル、左2回=写真）"
+        }
+
+    private fun detectBtPowerPlugged(): Boolean = try {
+        val sticky = appContext.registerReceiver(
+            null, IntentFilter(Intent.ACTION_BATTERY_CHANGED)
+        )
+        val plugged = sticky?.getIntExtra(
+            BatteryManager.EXTRA_PLUGGED, 0
+        ) ?: 0
+        plugged != 0
+    } catch (e: Exception) {
+        log("btshutter: power check failed: ${e.message}")
+        false
+    }
+
+    private fun detectBtShutterPresent(): Boolean = try {
+        val im = appContext.getSystemService(Context.INPUT_SERVICE)
+            as? InputManager
+        im?.inputDeviceIds?.any { id ->
+            val dev = android.view.InputDevice.getDevice(id)
+            dev != null && BtShutter.isShutter(
+                HeadsetKeys.KEYCODE_VOLUME_UP, dev.name,
+                dev.vendorId, dev.productId
+            )
+        } == true
+    } catch (e: Exception) {
+        log("btshutter: input device check failed: ${e.message}")
+        false
+    }
+
+    private fun refreshBtShutterPresence(reason: String) {
+        val present = detectBtShutterPresent()
+        if (present != btShutterPresent) {
+            btShutterPresent = present
+            log("btshutter: shutter present=$present ($reason)")
+        }
+    }
+
+    private fun onBtPowerChanged(plugged: Boolean, reason: String) {
+        if (plugged != btPowerPlugged) {
+            btPowerPlugged = plugged
+            log("btshutter: power plugged=$plugged ($reason)")
+        }
+        updateBtWakeLock(reason)
+    }
+
+    private fun updateBtWakeLock(reason: String) {
+        val mode = btShutterWakeMode()
+        val want = BtShutter.shouldHoldWakeLock(
+            mode, btPowerPlugged, accessibilityEnabled()
+        )
+        synchronized(btWakeLockGuard) {
+            try {
+                if (want) {
+                    if (btWakeLock == null) {
+                        val pm = appContext.getSystemService(
+                            Context.POWER_SERVICE
+                        ) as PowerManager
+                        btWakeLock = pm.newWakeLock(
+                            PowerManager.PARTIAL_WAKE_LOCK,
+                            "AtomGadget:btshutter"
+                        ).apply { setReferenceCounted(false) }
+                    }
+                    if (btWakeLock?.isHeld != true) {
+                        btWakeLock?.acquire()
+                        log("btshutter: wake lock acquired " +
+                            "(mode=${mode.prefValue}, " +
+                            "plugged=$btPowerPlugged; $reason)")
+                    }
+                } else if (btWakeLock?.isHeld == true) {
+                    btWakeLock?.release()
+                    log("btshutter: wake lock released " +
+                        "(mode=${mode.prefValue}, " +
+                        "plugged=$btPowerPlugged, " +
+                        "accessibility=${accessibilityEnabled()}; " +
+                        "$reason)")
+                }
+            } catch (e: Exception) {
+                log("btshutter: wake lock update failed: ${e.message}")
+            }
+        }
+    }
+
+    private fun startBtShutter() {
+        try {
+            HeadsetSpikeState.btShutterListener =
+                { action, repeat, heldMs ->
+                    onBtShutterKey(action, repeat, heldMs)
+                }
+            btPowerPlugged = detectBtPowerPlugged()
+            refreshBtShutterPresence("service start")
+            appContext.registerReceiver(
+                btPowerReceiver, IntentFilter().apply {
+                    addAction(Intent.ACTION_POWER_CONNECTED)
+                    addAction(Intent.ACTION_POWER_DISCONNECTED)
+                }
+            )
+            val im = appContext.getSystemService(
+                Context.INPUT_SERVICE
+            ) as? InputManager
+            im?.registerInputDeviceListener(btInputListener, null)
+            updateBtWakeLock("service start")
+            log("btshutter: standby mode=" +
+                "${btShutterWakeMode().prefValue} " +
+                "plugged=$btPowerPlugged " +
+                "present=$btShutterPresent")
+        } catch (e: Exception) {
+            log("btshutter: start failed: ${e.message}")
+        }
+    }
+
+    private fun stopBtShutter() {
+        HeadsetSpikeState.btShutterListener = null
+        try { appContext.unregisterReceiver(btPowerReceiver) }
+        catch (e: Exception) { /* ignore */ }
+        try {
+            val im = appContext.getSystemService(
+                Context.INPUT_SERVICE
+            ) as? InputManager
+            im?.unregisterInputDeviceListener(btInputListener)
+        } catch (e: Exception) { /* ignore */ }
+        synchronized(btWakeLockGuard) {
+            try {
+                if (btWakeLock?.isHeld == true) {
+                    btWakeLock?.release()
+                    log("btshutter: wake lock released (service stop)")
+                }
+            } catch (e: Exception) { /* ignore */ }
+        }
     }
 
     /**

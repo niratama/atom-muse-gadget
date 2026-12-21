@@ -282,6 +282,282 @@ fun main() {
     check("prompt notify: turned off while plugged fires", pn2.onState(true, false))
     check("prompt notify: still once", !pn2.onState(true, false))
 
+    // BT remote-shutter diagnostic (0.20.12, record 115).
+    check("btkey: volume up candidate",
+        BtKeyDiag.isCandidate(HeadsetKeys.KEYCODE_VOLUME_UP))
+    check("btkey: volume down candidate",
+        BtKeyDiag.isCandidate(HeadsetKeys.KEYCODE_VOLUME_DOWN))
+    check("btkey: enter candidate",
+        BtKeyDiag.isCandidate(HeadsetKeys.KEYCODE_ENTER))
+    check("btkey: numpad enter candidate",
+        BtKeyDiag.isCandidate(HeadsetKeys.KEYCODE_NUMPAD_ENTER))
+    check("btkey: camera candidate",
+        BtKeyDiag.isCandidate(HeadsetKeys.KEYCODE_CAMERA))
+    check("btkey: dpad center candidate",
+        BtKeyDiag.isCandidate(HeadsetKeys.KEYCODE_DPAD_CENTER))
+    check("btkey: headset hook not candidate",
+        !BtKeyDiag.isCandidate(HeadsetKeys.KEYCODE_HEADSETHOOK))
+    check("btkey: play/pause not candidate",
+        !BtKeyDiag.isCandidate(HeadsetKeys.KEYCODE_MEDIA_PLAY_PAUSE))
+    check("btkey: unknown not candidate", !BtKeyDiag.isCandidate(999))
+    check("btkey: name enter",
+        HeadsetKeys.name(HeadsetKeys.KEYCODE_ENTER) == "ENTER")
+    check("btkey: name camera",
+        HeadsetKeys.name(HeadsetKeys.KEYCODE_CAMERA) == "CAMERA")
+
+    check("btkey sanitize: null", BtKeyDiag.sanitizeName(null) == "-")
+    check("btkey sanitize: empty", BtKeyDiag.sanitizeName("") == "-")
+    check("btkey sanitize: spaces folded",
+        BtKeyDiag.sanitizeName("AB Shutter3") == "AB_Shutter3")
+    check("btkey sanitize: symbols folded and trimmed",
+        BtKeyDiag.sanitizeName("  BT-Remote (v2)! ") == "BT-Remote__v2")
+    check("btkey sanitize: length capped",
+        BtKeyDiag.sanitizeName("A".repeat(60)).length == 40)
+    check("btkey sanitize: all symbols",
+        BtKeyDiag.sanitizeName("!!!") == "-")
+
+    val btLine = BtKeyDiag.format(
+        HeadsetKeys.KEYCODE_VOLUME_UP, HeadsetKeys.ACTION_UP, 0, 132L,
+        5, "AB Shutter3", 0x1234, 0x5678, 0x101
+    )
+    check("btkey format: exact line", btLine ==
+        "btkey: code=VOLUME_UP action=up repeat=0 heldMs=132 deviceId=5" +
+        " name=AB_Shutter3 vendor=0x1234 product=0x5678 source=0x101")
+    val btUnknown = BtKeyDiag.format(
+        HeadsetKeys.KEYCODE_ENTER, HeadsetKeys.ACTION_UP, 2, 0L,
+        -1, null, 0, -1, 0x1000011
+    )
+    check("btkey format: unknown device dashes",
+        btUnknown.contains("code=ENTER action=up repeat=2 heldMs=0") &&
+            btUnknown.contains("name=- vendor=- product=-") &&
+            btUnknown.contains("source=0x1000011"))
+    check("btkey format: odd action",
+        BtKeyDiag.format(HeadsetKeys.KEYCODE_CAMERA, 2, 0, 5L, 1, "x", 1, 1, 1)
+            .contains("action=action2"))
+    check("btkey format: negative heldMs clamped",
+        BtKeyDiag.format(
+            HeadsetKeys.KEYCODE_VOLUME_UP, HeadsetKeys.ACTION_DOWN, 0, -7L,
+            1, "x", 1, 1, 1
+        ).contains("heldMs=0"))
+
+    // BT shutter PTT assignment (0.20.13, record 116):
+    // heldMs classification at the measured boundaries.
+    check("btshutter classify: iOS 37ms",
+        BtShutter.classify(37L) == BtShutter.Press.IOS_BUTTON)
+    check("btshutter classify: 79ms iOS",
+        BtShutter.classify(79L) == BtShutter.Press.IOS_BUTTON)
+    check("btshutter classify: 80ms too short",
+        BtShutter.classify(80L) == BtShutter.Press.TOO_SHORT)
+    check("btshutter classify: Android fastest 111ms too short",
+        BtShutter.classify(111L) == BtShutter.Press.TOO_SHORT)
+    check("btshutter classify: 299ms too short",
+        BtShutter.classify(299L) == BtShutter.Press.TOO_SHORT)
+    check("btshutter classify: 300ms PTT",
+        BtShutter.classify(300L) == BtShutter.Press.PTT_HOLD)
+    check("btshutter classify: long hold PTT",
+        BtShutter.classify(1650L) == BtShutter.Press.PTT_HOLD)
+
+    // Shutter identity: vendor+product primary, name fallback,
+    // body volume key (mtk-kpd) never matches.
+    check("btshutter id: vendor+product",
+        BtShutter.isShutter(
+            HeadsetKeys.KEYCODE_VOLUME_UP, "whatever",
+            0x248a, 0x8266))
+    check("btshutter id: name fallback",
+        BtShutter.isShutter(
+            HeadsetKeys.KEYCODE_VOLUME_UP, "CW_Shutter", 0, 0))
+    check("btshutter id: body key rejected",
+        !BtShutter.isShutter(
+            HeadsetKeys.KEYCODE_VOLUME_UP, "mtk-kpd",
+            0x2454, 0x6500))
+    check("btshutter id: wrong key rejected",
+        !BtShutter.isShutter(
+            HeadsetKeys.KEYCODE_VOLUME_DOWN, "CW_Shutter",
+            0x248a, 0x8266))
+    check("btshutter id: vendor only rejected",
+        !BtShutter.isShutter(
+            HeadsetKeys.KEYCODE_VOLUME_UP, "other",
+            0x248a, 0x9999))
+
+    // Wake mode normalize + hold policy.
+    check("btshutter mode: default usb",
+        BtShutter.WakeMode.normalize(null) ==
+            BtShutter.WakeMode.USB_ONLY)
+    check("btshutter mode: junk usb",
+        BtShutter.WakeMode.normalize("junk") ==
+            BtShutter.WakeMode.USB_ONLY)
+    check("btshutter mode: off",
+        BtShutter.WakeMode.normalize("off") ==
+            BtShutter.WakeMode.OFF)
+    check("btshutter mode: always",
+        BtShutter.WakeMode.normalize("always") ==
+            BtShutter.WakeMode.ALWAYS)
+    check("btshutter wake: usb plugged a11y",
+        BtShutter.shouldHoldWakeLock(
+            BtShutter.WakeMode.USB_ONLY, true, true))
+    check("btshutter wake: usb unplugged",
+        !BtShutter.shouldHoldWakeLock(
+            BtShutter.WakeMode.USB_ONLY, false, true))
+    check("btshutter wake: usb a11y off",
+        !BtShutter.shouldHoldWakeLock(
+            BtShutter.WakeMode.USB_ONLY, true, false))
+    check("btshutter wake: always unplugged",
+        BtShutter.shouldHoldWakeLock(
+            BtShutter.WakeMode.ALWAYS, false, true))
+    check("btshutter wake: always a11y off",
+        !BtShutter.shouldHoldWakeLock(
+            BtShutter.WakeMode.ALWAYS, false, false))
+    check("btshutter wake: off never",
+        !BtShutter.shouldHoldWakeLock(
+            BtShutter.WakeMode.OFF, true, true))
+
+    // iOS action by context.
+    check("btshutter ios: camera open",
+        BtShutter.iosAction(true) ==
+            BtShutter.IosAction.CAMERA_SHUTTER)
+    check("btshutter ios: camera closed",
+        BtShutter.iosAction(false) ==
+            BtShutter.IosAction.STOP_SPEECH)
+
+    // 0.20.14: screen-off volume diag format (record 117).
+    check("btvol stream names",
+        BtVolDiag.streamName(3) == "music" &&
+        BtVolDiag.streamName(2) == "ring" &&
+        BtVolDiag.streamName(99) == "stream99")
+    check("btvol format",
+        BtVolDiag.format("observer", 3, 7, 15, false) ==
+            "btvol: source=observer stream=music index=7" +
+            " max=15 interactive=false")
+    check("btvol streams include music first",
+        BtVolDiag.STREAMS.first() == 3)
+
+    // 0.20.15: BT earphone media-button diag (record 118).
+    check("btmedia: headset hook is media key",
+        BtMediaDiag.isMediaKey(HeadsetKeys.KEYCODE_HEADSETHOOK))
+    check("btmedia: play/pause is media key",
+        BtMediaDiag.isMediaKey(HeadsetKeys.KEYCODE_MEDIA_PLAY_PAUSE))
+    check("btmedia: play is media key",
+        BtMediaDiag.isMediaKey(HeadsetKeys.KEYCODE_MEDIA_PLAY))
+    check("btmedia: pause is media key",
+        BtMediaDiag.isMediaKey(HeadsetKeys.KEYCODE_MEDIA_PAUSE))
+    check("btmedia: next is media key",
+        BtMediaDiag.isMediaKey(HeadsetKeys.KEYCODE_MEDIA_NEXT))
+    check("btmedia: previous is media key",
+        BtMediaDiag.isMediaKey(HeadsetKeys.KEYCODE_MEDIA_PREVIOUS))
+    check("btmedia: stop is media key",
+        BtMediaDiag.isMediaKey(HeadsetKeys.KEYCODE_MEDIA_STOP))
+    check("btmedia: volume up not media key",
+        !BtMediaDiag.isMediaKey(HeadsetKeys.KEYCODE_VOLUME_UP))
+    check("btmedia: enter not media key",
+        !BtMediaDiag.isMediaKey(HeadsetKeys.KEYCODE_ENTER))
+    check("btmedia: sco type",
+        BtMediaDiag.isBtAudioType(BtMediaDiag.TYPE_BLUETOOTH_SCO))
+    check("btmedia: a2dp type",
+        BtMediaDiag.isBtAudioType(BtMediaDiag.TYPE_BLUETOOTH_A2DP))
+    check("btmedia: wired type not bt",
+        !BtMediaDiag.isBtAudioType(HeadsetPlug.TYPE_WIRED_HEADSET))
+    check("btmedia: activate bt only",
+        BtMediaDiag.shouldActivate(true, false))
+    check("btmedia: wired plugged blocks",
+        !BtMediaDiag.shouldActivate(true, true))
+    check("btmedia: no bt no session",
+        !BtMediaDiag.shouldActivate(false, false))
+    check("btmedia format: prefix and fields",
+        BtMediaDiag.format(
+            HeadsetKeys.KEYCODE_MEDIA_PLAY_PAUSE,
+            HeadsetKeys.ACTION_DOWN, 0, 0L,
+            9, "BT Earphones", 0, 0, 0x101
+        ) == "btmedia: code=MEDIA_PLAY_PAUSE action=down repeat=0" +
+            " heldMs=0 deviceId=9 name=BT_Earphones" +
+            " vendor=- product=- source=0x101")
+
+    // 0.20.16: BT earphone assignment (record 119).
+    fun btDecide(
+        key: Int, alarm: Boolean = false,
+        pairing: Boolean = false, toggle: Boolean = false,
+        other: Boolean = false
+    ) = BtEarphone.decide(key, alarm, pairing, toggle, other)
+    check("btear: play toggles idle",
+        btDecide(HeadsetKeys.KEYCODE_MEDIA_PLAY) ==
+            BtEarphone.Action.TOGGLE)
+    check("btear: play toggles stop own recording",
+        btDecide(HeadsetKeys.KEYCODE_MEDIA_PLAY, toggle = true) ==
+            BtEarphone.Action.TOGGLE)
+    check("btear: play alarm stops via toggle path",
+        btDecide(HeadsetKeys.KEYCODE_MEDIA_PLAY, alarm = true) ==
+            BtEarphone.Action.TOGGLE)
+    check("btear: play pairing confirms via toggle path",
+        btDecide(HeadsetKeys.KEYCODE_MEDIA_PLAY, pairing = true) ==
+            BtEarphone.Action.TOGGLE)
+    check("btear: play ignored during other recording",
+        btDecide(HeadsetKeys.KEYCODE_MEDIA_PLAY, other = true) ==
+            BtEarphone.Action.IGNORE)
+    check("btear: play-pause also toggles",
+        btDecide(HeadsetKeys.KEYCODE_MEDIA_PLAY_PAUSE) ==
+            BtEarphone.Action.TOGGLE)
+    check("btear: next stops speech idle",
+        btDecide(HeadsetKeys.KEYCODE_MEDIA_NEXT) ==
+            BtEarphone.Action.STOP_SPEECH)
+    check("btear: next cancels toggle recording",
+        btDecide(HeadsetKeys.KEYCODE_MEDIA_NEXT, toggle = true) ==
+            BtEarphone.Action.CANCEL_RECORDING)
+    check("btear: next cancels other recording",
+        btDecide(HeadsetKeys.KEYCODE_MEDIA_NEXT, other = true) ==
+            BtEarphone.Action.CANCEL_RECORDING)
+    check("btear: next ignored during alarm",
+        btDecide(HeadsetKeys.KEYCODE_MEDIA_NEXT, alarm = true) ==
+            BtEarphone.Action.IGNORE)
+    check("btear: next ignored during pairing",
+        btDecide(HeadsetKeys.KEYCODE_MEDIA_NEXT, pairing = true) ==
+            BtEarphone.Action.IGNORE)
+    check("btear: previous shoots photo idle",
+        btDecide(HeadsetKeys.KEYCODE_MEDIA_PREVIOUS) ==
+            BtEarphone.Action.PHOTO)
+    check("btear: previous ignored while recording",
+        btDecide(
+            HeadsetKeys.KEYCODE_MEDIA_PREVIOUS, toggle = true
+        ) == BtEarphone.Action.IGNORE)
+    check("btear: previous ignored during other recording",
+        btDecide(
+            HeadsetKeys.KEYCODE_MEDIA_PREVIOUS, other = true
+        ) == BtEarphone.Action.IGNORE)
+    check("btear: previous ignored during alarm",
+        btDecide(
+            HeadsetKeys.KEYCODE_MEDIA_PREVIOUS, alarm = true
+        ) == BtEarphone.Action.IGNORE)
+    check("btear: previous ignored during pairing",
+        btDecide(
+            HeadsetKeys.KEYCODE_MEDIA_PREVIOUS, pairing = true
+        ) == BtEarphone.Action.IGNORE)
+    check("btear: unknown key ignored",
+        btDecide(HeadsetKeys.KEYCODE_MEDIA_STOP) ==
+            BtEarphone.Action.IGNORE)
+    check("btear swap: next shoots photo",
+        BtEarphone.decide(
+            HeadsetKeys.KEYCODE_MEDIA_NEXT,
+            false, false, false, false, swapped = true
+        ) == BtEarphone.Action.PHOTO)
+    check("btear swap: previous stops speech",
+        BtEarphone.decide(
+            HeadsetKeys.KEYCODE_MEDIA_PREVIOUS,
+            false, false, false, false, swapped = true
+        ) == BtEarphone.Action.STOP_SPEECH)
+    check("btear swap: previous cancels recording",
+        BtEarphone.decide(
+            HeadsetKeys.KEYCODE_MEDIA_PREVIOUS,
+            false, false, true, false, swapped = true
+        ) == BtEarphone.Action.CANCEL_RECORDING)
+    check("btear swap: next ignored while recording",
+        BtEarphone.decide(
+            HeadsetKeys.KEYCODE_MEDIA_NEXT,
+            false, false, true, false, swapped = true
+        ) == BtEarphone.Action.IGNORE)
+    check("btear swap: play unchanged",
+        BtEarphone.decide(
+            HeadsetKeys.KEYCODE_MEDIA_PLAY,
+            false, false, false, false, swapped = true
+        ) == BtEarphone.Action.TOGGLE)
+
     println("checks=$checks failures=$failures")
     if (failures > 0) exitProcess(1)
 }

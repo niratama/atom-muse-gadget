@@ -18,6 +18,7 @@ mkdir -p "$OUT"
   "$SRC/Pairing.kt" \
   "$SRC/AvatarState.kt" \
   "$SRC/UiState.kt" \
+  "$SRC/HeadsetSpike.kt" \
   "$SRC/SystemTtsPrefs.kt" \
   "$SRC/SanottsPrefs.kt" \
   "$SRC/CameraPhoto.kt" \

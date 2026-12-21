@@ -294,6 +294,13 @@ class MainActivity : Activity() {
     private lateinit var shutterButton: FrameLayout
     private lateinit var shutterIconView: ImageView
     private val cameraCapture by lazy { CameraCapture(this) }
+    // Headless one-shot photo for the BT earphone button
+    // (0.20.16, record 119): separate instance + dummy
+    // SurfaceTexture so the camera screen never opens.
+    private val btPhotoCapture by lazy { CameraCapture(this) }
+    @Volatile private var btPhotoInFlight = false
+    private var btPhotoTexture: SurfaceTexture? = null
+    private var btPhotoDone: ((Boolean) -> Unit)? = null
     private var cameraFrontFacing = false
     /** Camera screen mode (0.15.2): false photo, true video. */
     private var cameraVideoMode = false
@@ -375,6 +382,8 @@ class MainActivity : Activity() {
     private lateinit var geofenceStateView: TextView
     private lateinit var alarmStateView: TextView
     private lateinit var serviceStateView: TextView
+    private lateinit var btShutterStateView: TextView
+    private lateinit var btEarphoneSwapView: TextView
     private lateinit var tokenInput: EditText
 
     private val avatarBitmaps = mutableMapOf<String, Bitmap?>()
@@ -827,6 +836,40 @@ class MainActivity : Activity() {
                 ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
             }
         buildUi()
+        // BT shutter iOS-button camera action (0.20.13,
+        // record 116): the runtime asks whether the camera
+        // screen is open and fires the same shutter path as
+        // a tap. Handler runs on the runtime worker thread.
+        HeadsetSpikeState.cameraScreenOpen = {
+            resumed && screen == Screen.CAMERA
+        }
+        HeadsetSpikeState.cameraShutterHandler = {
+            if (resumed && screen == Screen.CAMERA) {
+                runOnUiThread { onShutterTapped() }
+                true
+            } else {
+                false
+            }
+        }
+        // BT earphone left-double-tap photo (0.20.16,
+        // record 119). Runs on the runtime worker thread.
+        HeadsetSpikeState.btEarphonePhotoHandler = { onDone ->
+            when {
+                !resumed || !hasCameraPermission() ||
+                    btPhotoInFlight -> false
+                screen == Screen.CAMERA -> {
+                    runOnUiThread { onShutterTapped() }
+                    onDone(true)
+                    true
+                }
+                else -> {
+                    btPhotoInFlight = true
+                    btPhotoDone = onDone
+                    runOnUiThread { startBtPhoto() }
+                    true
+                }
+            }
+        }
         registerReceiver(screenReceiver, IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_OFF)
             addAction(Intent.ACTION_SCREEN_ON)
@@ -1020,6 +1063,7 @@ class MainActivity : Activity() {
         refreshNfcSummary()
         refreshGeofenceSummary()
         refreshReonSummary()
+        refreshBtShutterSummary()
         if (screen == Screen.CAMERA) startCameraIfReady()
         if (screen == Screen.REON_SCAN) startReonScan()
         enableNfcReader()
@@ -1078,6 +1122,7 @@ class MainActivity : Activity() {
         } catch (e: Exception) { /* ignore */ }
         cameraRecording = false
         motionHandler.removeCallbacks(cameraRecordTicker)
+        finishBtPhoto(false)
         cameraCapture.close()
         hideScreensaver()
         setWindowBrightness(
@@ -1102,6 +1147,10 @@ class MainActivity : Activity() {
         cameraCapture.close()
         releaseAvatarVideo()
         try { unregisterReceiver(screenReceiver) } catch (e: Exception) { /* ignore */ }
+        HeadsetSpikeState.cameraScreenOpen = null
+        HeadsetSpikeState.cameraShutterHandler = null
+        HeadsetSpikeState.btEarphonePhotoHandler = null
+        finishBtPhoto(false)
         runtime?.uiListener = null
         // Unbind whenever bindService was issued and not
         // yet unbound — including before
@@ -1422,6 +1471,58 @@ class MainActivity : Activity() {
                 .apply()
         }
         refreshReonSummary()
+    }
+
+    // ---- BT remote shutter standby (0.20.13, record 116) ----
+
+    private fun btShutterWakeMode(): BtShutter.WakeMode =
+        runtime?.btShutterWakeMode()
+            ?: BtShutter.WakeMode.normalize(
+                uiPrefs().getString("bt_shutter_wake_mode", null)
+            )
+
+    private fun setBtShutterWakeMode(mode: BtShutter.WakeMode) {
+        if (runtime != null) {
+            runtime?.setBtShutterWakeMode(mode)
+        } else {
+            uiPrefs().edit()
+                .putString("bt_shutter_wake_mode", mode.prefValue)
+                .apply()
+        }
+        refreshBtShutterSummary()
+    }
+
+    private fun refreshBtShutterSummary() {
+        if (!::btShutterStateView.isInitialized) return
+        btShutterStateView.text = runtime?.btShutterSummary()
+            ?: "${btShutterWakeMode().labelJa}・待機なし（サービス停止中）"
+    }
+
+    // ---- BT earphone left/right swap (0.20.16, record 119) ----
+
+    private fun btEarphoneSwapped(): Boolean =
+        runtime?.btEarphoneSwapped()
+            ?: uiPrefs().getBoolean("bt_earphone_swapped", false)
+
+    private fun setBtEarphoneSwapped(swapped: Boolean) {
+        if (runtime != null) {
+            runtime?.setBtEarphoneSwapped(swapped)
+        } else {
+            uiPrefs().edit()
+                .putBoolean("bt_earphone_swapped", swapped)
+                .apply()
+        }
+        refreshBtEarphoneSwapSummary()
+    }
+
+    private fun refreshBtEarphoneSwapSummary() {
+        if (!::btEarphoneSwapView.isInitialized) return
+        btEarphoneSwapView.text = runtime?.btEarphoneSwapSummary()
+            ?: if (btEarphoneSwapped()) {
+                "左右入れ替え（右2回=写真、左2回=停止/キャンセル）"
+            } else {
+                "通常（右2回=停止/キャンセル、左2回=写真）"
+            }
     }
 
     // ---- NFC registry (ui prefs, device-local only) ----
@@ -2312,6 +2413,12 @@ class MainActivity : Activity() {
                 )
             SettingChoiceKind.BUBBLE_TIMEOUT ->
                 SettingChoiceRows.bubbleTimeout(bubbleTimeoutSec())
+            SettingChoiceKind.BT_SHUTTER_WAKE ->
+                SettingChoiceRows.btShutterWake(btShutterWakeMode())
+            SettingChoiceKind.BT_EARPHONE_SWAP ->
+                SettingChoiceRows.btEarphoneSwap(
+                    btEarphoneSwapped()
+                )
         }
         for (row in rows) {
             settingChoiceList.addView(listRow(
@@ -2414,6 +2521,12 @@ class MainActivity : Activity() {
                 bubbleLastActivityMs =
                     SystemClock.uptimeMillis()
             }
+            SettingChoiceKind.BT_SHUTTER_WAKE ->
+                setBtShutterWakeMode(
+                    BtShutter.WakeMode.normalize(row.value)
+                )
+            SettingChoiceKind.BT_EARPHONE_SWAP ->
+                setBtEarphoneSwapped(row.value == "swapped")
         }
         if (kind.stayOpen) {
             // Move the check in place; the sample preview
@@ -3074,6 +3187,19 @@ class MainActivity : Activity() {
             stopAvatarVideo()
             return
         }
+        // State flipped back (e.g. remote-shutter short
+        // press recording -> idle in ~140 ms) while the
+        // previous clip is still preparing: cancel that
+        // prepare now, or its late swap wins over the
+        // current state (0.20.14, record 117). Runs even
+        // while hidden so a stale pending can never swap
+        // in on resume either.
+        if (AvatarVideoPolicy.shouldCancelPending(
+                asset, pendingVideoAsset
+            )
+        ) {
+            cancelPendingVideo()
+        }
         // Hidden (screen off / screensaver / other screen):
         // record the desire only, do not spin up a decoder
         // (0.16.1 review #4). resumeAvatarVideo re-prepares
@@ -3129,7 +3255,10 @@ class MainActivity : Activity() {
             player.setVolume(0f, 0f)
             player.setOnPreparedListener {
                 if (generation != videoGeneration ||
-                    videoPlayers[slot] !== player
+                    videoPlayers[slot] !== player ||
+                    AvatarVideoPolicy.isStalePrepare(
+                        asset, desiredVideoAsset
+                    )
                 ) return@setOnPreparedListener
                 videoPrepared[slot] = true
                 if (player.videoWidth > 0 && player.videoHeight > 0) {
@@ -3153,7 +3282,10 @@ class MainActivity : Activity() {
             if (!state.loops) {
                 player.setOnCompletionListener {
                     if (generation == videoGeneration &&
-                        videoPlayers[slot] === player
+                        videoPlayers[slot] === player &&
+                        !AvatarVideoPolicy.isStalePrepare(
+                            asset, desiredVideoAsset
+                        )
                     ) {
                         Log.i(
                             "AtomGadget",
@@ -3213,10 +3345,35 @@ class MainActivity : Activity() {
         player.setDataSource(file.absolutePath)
     }
 
+    /** Cancel a pending prepare whose clip is no longer
+     *  desired: bump the generation so its callbacks are
+     *  stale, release the player, keep the showing clip. */
+    private fun cancelPendingVideo() {
+        val slot = pendingVideoSlot
+        if (slot < 0) return
+        Log.i(
+            "AtomGadget",
+            "avatar video: cancelling pending $pendingVideoAsset" +
+                " (desired $desiredVideoAsset)"
+        )
+        videoGeneration++
+        pendingVideoSlot = -1
+        pendingVideoAsset = null
+        releaseVideoSlot(slot)
+        if (::avatarVideoViews.isInitialized &&
+            slot != activeVideoSlot
+        ) {
+            avatarVideoViews[slot].alpha = 0f
+        }
+    }
+
     /** Make the pending slot visible, release the old one. */
     private fun swapVideoSlot(slot: Int, generation: Int) {
-        if (generation != videoGeneration ||
-            pendingVideoSlot != slot || !videoPrepared[slot]
+        if (!AvatarVideoPolicy.canSwap(
+                generation, videoGeneration, slot,
+                pendingVideoSlot, videoPrepared[slot],
+                pendingVideoAsset, desiredVideoAsset
+            )
         ) return
         val old = activeVideoSlot
         activeVideoSlot = slot
@@ -3267,8 +3424,11 @@ class MainActivity : Activity() {
             return
         }
         val desired = desiredVideoAsset ?: return
-        if (desired != currentVideoAsset &&
-            desired != pendingVideoAsset
+        if ((desired != currentVideoAsset &&
+            desired != pendingVideoAsset) ||
+            AvatarVideoPolicy.shouldCancelPending(
+                desired, pendingVideoAsset
+            )
         ) {
             showAvatarVideo(avatarState)
         } else {
@@ -3346,8 +3506,11 @@ class MainActivity : Activity() {
                 // surface was destroyed off-main.
                 val desired = desiredVideoAsset
                 if (desired != null &&
-                    desired != currentVideoAsset &&
-                    desired != pendingVideoAsset
+                    ((desired != currentVideoAsset &&
+                    desired != pendingVideoAsset) ||
+                    AvatarVideoPolicy.shouldCancelPending(
+                        desired, pendingVideoAsset
+                    ))
                 ) {
                     showAvatarVideo(avatarState)
                 }
@@ -4361,6 +4524,87 @@ class MainActivity : Activity() {
             cameraFlipButton.alpha = modeAlpha
             cameraFlipButton.isEnabled = !cameraRecording
         }
+    }
+
+    /**
+     * Headless one-shot photo (0.20.16, record 119): open
+     * the camera into a dummy SurfaceTexture, capture on
+     * preview start, send via the usual photo path, close.
+     * UI thread. A 10 s watchdog fails the shot instead of
+     * leaving the in-flight flag stuck.
+     */
+    private fun startBtPhoto() {
+        hideScreensaver()
+        noteInteraction()
+        val texture = SurfaceTexture(0)
+        btPhotoTexture = texture
+        btPhotoCapture.listener = object : CameraCapture.Listener {
+            override fun onPreviewStarted(
+                previewSize: android.util.Size,
+                frontFacing: Boolean
+            ) {
+                Log.i("AtomGadget", "btphoto: preview started")
+                btPhotoCapture.capture()
+            }
+
+            override fun onPhoto(
+                jpeg: ByteArray, width: Int, height: Int
+            ) {
+                Log.i(
+                    "AtomGadget",
+                    "btphoto: photo ready jpeg=${jpeg.size}B " +
+                        "${width}x$height"
+                )
+                val result = runtime?.sendPhoto(jpeg)
+                    ?: SubmitResult.REFUSED
+                runOnUiThread {
+                    Toast.makeText(
+                        this@MainActivity,
+                        when (result) {
+                            SubmitResult.SENT ->
+                                "写真を送信しました"
+                            SubmitResult.QUEUED ->
+                                "写真を送信待ちに追加しました"
+                            SubmitResult.REFUSED ->
+                                "写真を送信できませんでした"
+                        },
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    finishBtPhoto(result != SubmitResult.REFUSED)
+                }
+            }
+
+            override fun onRecordingStarted() { /* photo only */ }
+
+            override fun onVideo(mp4: ByteArray, durationMs: Long) {
+                runOnUiThread { finishBtPhoto(false) }
+            }
+
+            override fun onError(message: String) {
+                Log.i("AtomGadget", "btphoto: error $message")
+                runOnUiThread { finishBtPhoto(false) }
+            }
+        }
+        motionHandler.postDelayed({
+            if (btPhotoInFlight) {
+                Log.i("AtomGadget", "btphoto: watchdog timeout")
+                finishBtPhoto(false)
+            }
+        }, 10_000L)
+        btPhotoCapture.open(texture, cameraFrontFacing)
+    }
+
+    /** UI thread; idempotent completion of a headless shot. */
+    private fun finishBtPhoto(ok: Boolean) {
+        if (!btPhotoInFlight) return
+        btPhotoInFlight = false
+        btPhotoCapture.close()
+        try { btPhotoTexture?.release() }
+        catch (e: Exception) { /* ignore */ }
+        btPhotoTexture = null
+        val done = btPhotoDone
+        btPhotoDone = null
+        done?.invoke(ok)
     }
 
     private fun onShutterTapped() {
@@ -6127,6 +6371,20 @@ class MainActivity : Activity() {
             showSettingChoice(SettingChoiceKind.UPSIDE_ENABLED)
         }
         refreshUpsideSummaries()
+        // BT remote-shutter standby wake lock (0.20.13,
+        // record 116): choice list like the rest.
+        btShutterStateView = settingRow(
+            list, "リモコンシャッター待機", ""
+        ) {
+            showSettingChoice(SettingChoiceKind.BT_SHUTTER_WAKE)
+        }
+        refreshBtShutterSummary()
+        btEarphoneSwapView = settingRow(
+            list, "イヤホンボタン左右", ""
+        ) {
+            showSettingChoice(SettingChoiceKind.BT_EARPHONE_SWAP)
+        }
+        refreshBtEarphoneSwapSummary()
         settingRow(list, "音声クレジット", "sanoTTS-jp（つくよみちゃん）")
 
         list.addView(sectionHeader("NFCタグ"))

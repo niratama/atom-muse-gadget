@@ -570,7 +570,13 @@ enum class SettingChoiceKind(
     UPSIDE_ENABLED("逆さ演出", false),
     REON_MONITORING("温湿度の監視", false),
     // Bubble auto-hide delay (0.19.0, record 88/89).
-    BUBBLE_TIMEOUT("フキダシ表示時間", false)
+    BUBBLE_TIMEOUT("フキダシ表示時間", false),
+    // BT remote-shutter standby wake lock (0.20.13,
+    // record 116): off / USB power only / always.
+    BT_SHUTTER_WAKE("リモコンシャッター待機", false),
+    // BT earphone double-tap left/right swap (0.20.16,
+    // record 119).
+    BT_EARPHONE_SWAP("イヤホンボタン左右", false)
 }
 
 /** One row of a settings selection list (0.18.10). */
@@ -700,6 +706,41 @@ object SettingChoiceRows {
             )
         }
     }
+
+    fun btShutterWake(
+        current: BtShutter.WakeMode
+    ): List<SettingChoiceRow> =
+        BtShutter.WakeMode.values().map { mode ->
+            SettingChoiceRow(
+                title = mode.labelJa,
+                subtitle = when (mode) {
+                    BtShutter.WakeMode.OFF ->
+                        "画面オフではリモコンが効かない"
+                    BtShutter.WakeMode.USB_ONLY ->
+                        "給電中だけ画面オフでも起こせる（既定）"
+                    BtShutter.WakeMode.ALWAYS ->
+                        "常時起こせる（電池を消費）"
+                },
+                selected = mode == current,
+                value = mode.prefValue
+            )
+        }
+
+    fun btEarphoneSwap(swapped: Boolean): List<SettingChoiceRow> =
+        listOf(
+            SettingChoiceRow(
+                title = "通常",
+                subtitle = "右2回=停止/キャンセル、左2回=写真（既定）",
+                selected = !swapped,
+                value = "normal"
+            ),
+            SettingChoiceRow(
+                title = "左右入れ替え",
+                subtitle = "右2回=写真、左2回=停止/キャンセル",
+                selected = swapped,
+                value = "swapped"
+            )
+        )
 
     fun bubbleTimeout(currentSec: Int): List<SettingChoiceRow> =
         BubbleTimeout.CHOICES_SEC.map { sec ->

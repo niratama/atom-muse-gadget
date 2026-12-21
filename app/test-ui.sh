@@ -19,6 +19,7 @@ mkdir -p "$OUT"
   "$SRC/AvatarState.kt" \
   "$SRC/Resilience.kt" \
   "$SRC/UiState.kt" \
+  "$SRC/HeadsetSpike.kt" \
   "$SRC/SystemTtsPrefs.kt" \
   "$SRC/SanottsPrefs.kt" \
   "$SRC/Pairing.kt" \
