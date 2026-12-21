@@ -84,6 +84,7 @@ CLANG="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-cl
   "$APP_DIR/app/src/main/java/jp/poi/atomgadget/MarkdownLite.kt" \
   "$APP_DIR/app/src/main/java/jp/poi/atomgadget/VoiceChat.kt" \
   "$APP_DIR/app/src/main/java/jp/poi/atomgadget/AudioLevel.kt" \
+  "$APP_DIR/app/src/main/java/jp/poi/atomgadget/AecProbe.kt" \
   "$APP_DIR/app/src/main/java/jp/poi/atomgadget/BeepTone.kt" \
   "$APP_DIR/app/src/main/java/jp/poi/atomgadget/Resilience.kt" \
   "$APP_DIR/app/src/main/java/jp/poi/atomgadget/BootReceiver.kt" \
@@ -122,7 +123,7 @@ CLANG="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-cl
   --manifest "$APP_DIR/app/src/main/AndroidManifest.xml" \
   -A "$BUILD/assets" \
   --min-sdk-version 28 --target-sdk-version 28 \
-  --version-code 123 --version-name 0.20.16 \
+  --version-code 124 --version-name 0.20.17 \
   "$BUILD/res.zip"
 
 # 3) dex

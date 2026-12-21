@@ -6429,6 +6429,13 @@ class MainActivity : Activity() {
         headsetStateView = settingRow(
             list, "イヤホンボタン最終イベント", "イヤホンボタン: 未受信"
         )
+        // AEC availability probe (0.20.17, record 120).
+        settingRow(
+            list, "エコーキャンセル可用性",
+            runtime?.let {
+                AecProbe.availabilitySummary(it.aecAvailability())
+            } ?: "未取得"
+        )
         upsideSummary = settingRow(
             list, "逆さ演出（手動）", "現在 portrait・タップで再生→回転"
         ) {

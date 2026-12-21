@@ -37,6 +37,9 @@ import android.media.session.PlaybackState
 import android.media.Ringtone
 import android.media.RingtoneManager
 import android.media.AudioTrack
+import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.AutomaticGainControl
+import android.media.audiofx.NoiseSuppressor
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -244,7 +247,7 @@ class GadgetRuntime(private val appContext: Context) {
         private const val CHUNK_MAGIC = 0xFE
         private const val CHUNK_HEADER_BYTES = 3
         private const val MAX_NOTIFY_CHUNK = 160
-        const val VERSION = "0.20.16"
+        const val VERSION = "0.20.17"
         const val SIDE_CHAT_LIST_WAIT_MS = 180_000L
         // Linux network.py CURRENT_CONNECTION_LABEL: the dummy
         // wifi_scan entry offered when already online.
@@ -785,6 +788,7 @@ class GadgetRuntime(private val appContext: Context) {
         registerTtsSynthObserver()
         startHeadset()
         startBtShutter()
+        log(AecProbe.availabilityLog(aecAvailability()))
         log("app started; identity suffix=$suffix name=$deviceName node=$nodeId")
         log("device identity: device_id=$deviceId mac=$macAddress")
         log("device_info payload: ${buildDeviceInfo()}")
@@ -4036,6 +4040,76 @@ class GadgetRuntime(private val appContext: Context) {
         )
     }
 
+    // AEC availability probe (0.20.17, record 120): ahead
+    // of a possible realtime voice call, settle whether
+    // Android's platform AcousticEchoCanceler can attach
+    // to our capture session at all. Availability is
+    // logged at service start; the create probe runs once
+    // per process on the first memo recording and releases
+    // the effect immediately, so the recording path is
+    // unchanged whether it succeeds or fails. This does
+    // not prove echo actually cancels — that needs a
+    // live call test.
+    @Volatile private var aecCreateProbed = false
+
+    fun aecAvailability(): AecProbe.Availability =
+        AecProbe.Availability(
+            aec = try {
+                AcousticEchoCanceler.isAvailable()
+            } catch (e: Exception) { false },
+            noiseSuppressor = try {
+                NoiseSuppressor.isAvailable()
+            } catch (e: Exception) { false },
+            gainControl = try {
+                AutomaticGainControl.isAvailable()
+            } catch (e: Exception) { false }
+        )
+
+    private fun probeAecCreate(recorder: AudioRecord) {
+        if (aecCreateProbed) return
+        aecCreateProbed = true
+        var effect: AcousticEchoCanceler? = null
+        try {
+            effect = AcousticEchoCanceler.create(
+                recorder.audioSessionId
+            )
+            if (effect == null) {
+                log(AecProbe.createLog(
+                    false, null, null, null, null,
+                    "returned null"
+                ))
+                return
+            }
+            val setResult = try {
+                effect.setEnabled(true)
+            } catch (e: Exception) {
+                log("aec: setEnabled threw: ${e.message}")
+                null
+            }
+            val descriptor = try {
+                effect.descriptor
+            } catch (e: Exception) { null }
+            log(AecProbe.createLog(
+                created = true,
+                enabledSet = setResult?.let {
+                    it == android.media.audiofx.AudioEffect.SUCCESS
+                },
+                enabled = try { effect.enabled }
+                    catch (e: Exception) { null },
+                name = descriptor?.name,
+                implementor = descriptor?.implementor,
+                error = null
+            ))
+        } catch (e: Exception) {
+            log(AecProbe.createLog(
+                false, null, null, null, null,
+                "threw: ${e.message}"
+            ))
+        } finally {
+            try { effect?.release() } catch (e: Exception) { }
+        }
+    }
+
     private fun audioDeviceTypeName(type: Int): String = when (type) {
         AudioDeviceInfo.TYPE_BUILTIN_MIC -> "builtin-mic"
         AudioDeviceInfo.TYPE_WIRED_HEADSET -> "wired-headset"
@@ -4162,6 +4236,7 @@ class GadgetRuntime(private val appContext: Context) {
             return
         }
         logAudioRoute(recorder, "memo")
+        probeAecCreate(recorder)
         acquireWakeLock()
         session.thread = Thread({ memoCaptureLoop(session) }, "memo-capture")
             .apply { isDaemon = true; start() }
