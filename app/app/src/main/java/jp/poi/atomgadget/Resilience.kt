@@ -220,3 +220,45 @@ object WifiScanPolicy {
         return listOf(Entry(dummyLabel, -40, false)) + real
     }
 }
+
+/**
+ * Wait/notify signal for BLE notification pacing (0.16.3, Gemini
+ * proposal 27 §3): replaces the 2-5 ms Thread.sleep polling in the
+ * ack waits (notifyOne drain, capture sender quiet-link + ack wait,
+ * capture flush outstanding wait). Pure JVM so the wakeup semantics
+ * are unit tested in W4Test.kt.
+ *
+ * Lost-wakeup safety: [awaitChange] re-checks [stillWaiting] while
+ * holding the monitor before waiting, and signalers mutate their
+ * state BEFORE calling [signal]. So a change that lands between a
+ * caller's own check and the wait is seen by the re-check (no wait),
+ * and a change after the re-check cannot signal before the wait
+ * starts (the monitor is held until wait() releases it).
+ */
+class NotifySignal {
+    private val monitor = Object()
+
+    /** Wake every waiter; call AFTER the state change it announces. */
+    fun signal() {
+        synchronized(monitor) { monitor.notifyAll() }
+    }
+
+    /**
+     * Wait up to [timeoutMs] for a [signal], but only while
+     * [stillWaiting] holds at entry. Returns false only when
+     * interrupted (callers treat that like the old sleep interrupt:
+     * abandon the wait). A timeout or a spurious wakeup returns
+     * true; callers loop and re-check their condition/deadline.
+     */
+    fun awaitChange(timeoutMs: Long, stillWaiting: () -> Boolean): Boolean {
+        synchronized(monitor) {
+            if (!stillWaiting()) return true
+            return try {
+                monitor.wait(timeoutMs.coerceAtLeast(1L))
+                true
+            } catch (e: InterruptedException) {
+                false
+            }
+        }
+    }
+}

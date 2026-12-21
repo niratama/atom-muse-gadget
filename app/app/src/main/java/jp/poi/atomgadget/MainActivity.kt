@@ -150,6 +150,8 @@ class MainActivity : Activity() {
     private lateinit var sideChatView: TextView
     private lateinit var ttsStateView: TextView
     private lateinit var speakAllStateView: TextView
+    private lateinit var ttsEngineView: TextView
+    private lateinit var voicevoxSpeakerView: TextView
     private lateinit var tokenInput: EditText
 
     private val avatarBitmaps = mutableMapOf<String, Bitmap?>()
@@ -527,7 +529,28 @@ class MainActivity : Activity() {
             speakAllStateView.text =
                 if (speakAllEnabled()) "ON" else "OFF"
         }
+        if (::ttsEngineView.isInitialized) {
+            ttsEngineView.text =
+                if (ttsEngine() == VoicevoxPrefs.ENGINE_VOICEVOX)
+                    "VOICEVOX" else "システム"
+        }
+        if (::voicevoxSpeakerView.isInitialized) {
+            voicevoxSpeakerView.text =
+                VoicevoxPrefs.labelFor(voicevoxStyleId())
+        }
     }
+
+    private fun ttsEngine(): String =
+        runtime?.ttsEngine() ?: VoicevoxPrefs.normalizeEngine(
+            uiPrefs().getString("tts_engine", VoicevoxPrefs.ENGINE_SYSTEM)
+        )
+
+    private fun voicevoxStyleId(): Int =
+        runtime?.voicevoxStyleId() ?: VoicevoxPrefs.normalizeStyleId(
+            uiPrefs().getInt(
+                "voicevox_style_id", VoicevoxPrefs.SPEAKERS[0].first
+            )
+        )
 
     /** Speak-all-replies (0.13.6), default off. */
     private fun speakAllEnabled(): Boolean =
@@ -2448,6 +2471,25 @@ class MainActivity : Activity() {
         speakAllStateView = settingRow(list, "全返信を読み上げ", "OFF") {
             setSpeakAllEnabled(!speakAllEnabled())
         }
+        ttsEngineView = settingRow(list, "読み上げエンジン", "システム") {
+            val next = if (ttsEngine() == VoicevoxPrefs.ENGINE_VOICEVOX)
+                VoicevoxPrefs.ENGINE_SYSTEM
+            else VoicevoxPrefs.ENGINE_VOICEVOX
+            val rt = runtime
+            if (rt != null) rt.setTtsEngine(next)
+            else uiPrefs().edit().putString("tts_engine", next).apply()
+            refreshTtsUi()
+        }
+        voicevoxSpeakerView = settingRow(
+            list, "VOICEVOX話者", VoicevoxPrefs.labelFor(voicevoxStyleId())
+        ) {
+            val next = VoicevoxPrefs.nextStyleId(voicevoxStyleId())
+            val rt = runtime
+            if (rt != null) rt.setVoicevoxStyleId(next)
+            else uiPrefs().edit().putInt("voicevox_style_id", next).apply()
+            refreshTtsUi()
+        }
+        settingRow(list, "音声クレジット", "VOICEVOX:猫使アル/ビィ")
 
         list.addView(sectionHeader("デバッグ"))
         statusView = settingRow(list, "状態", "starting")

@@ -233,7 +233,7 @@ class GadgetRuntime(private val appContext: Context) {
         private const val CHUNK_MAGIC = 0xFE
         private const val CHUNK_HEADER_BYTES = 3
         private const val MAX_NOTIFY_CHUNK = 160
-        const val VERSION = "0.16.2"
+        const val VERSION = "0.17.0"
         const val SIDE_CHAT_LIST_WAIT_MS = 180_000L
         // Linux network.py CURRENT_CONNECTION_LABEL: the dummy
         // wifi_scan entry offered when already online.
@@ -436,22 +436,37 @@ class GadgetRuntime(private val appContext: Context) {
     private lateinit var pairing: PairingSession
     @Volatile private var plaintextBlocked = false
 
-    private var bluetoothManager: BluetoothManager? = null
-    private var adapter: BluetoothAdapter? = null
-    private var advertiser: BluetoothLeAdvertiser? = null
-    private var gattServer: BluetoothGattServer? = null
+    // BLE lifecycle lock (0.16.3, Gemini review 33 low item deferred
+    // in 34): startBle / GATT table build / advertising start-stop-
+    // flip / adapter-off teardown all mutate the fields below from
+    // different threads (service start, worker, binder callbacks,
+    // advScheduler, adapter-state receiver). They now serialize on
+    // this lock; teardown stays synchronous on the receiver thread
+    // (abortCapture first, never queued behind a worker flush) but
+    // can no longer interleave with a half-built GATT table or a
+    // half-started advertising run. Send paths only snapshot the
+    // @Volatile refs and never take this lock while waiting, so a
+    // paced send cannot delay teardown. Lock order: lifecycle ->
+    // conns / pairing; nothing takes those and then this.
+    private val bleLifecycleLock = Any()
+    /** True between openGattServer success and teardown/stop. */
+    @Volatile private var bleServerOpen = false
+    @Volatile private var bluetoothManager: BluetoothManager? = null
+    @Volatile private var adapter: BluetoothAdapter? = null
+    @Volatile private var advertiser: BluetoothLeAdvertiser? = null
+    @Volatile private var gattServer: BluetoothGattServer? = null
     // Sequential GATT table build (0.3.7): services are queued here in
     // order and added one at a time, chained from onServiceAdded; the
     // table is final (and advertising may start) only when the queue
     // drains. See 12-M2-GATT.md.
-    private var gattServiceQueue: List<Pair<String, BluetoothGattService>> = emptyList()
+    @Volatile private var gattServiceQueue: List<Pair<String, BluetoothGattService>> = emptyList()
     @Volatile private var gattServiceIndex = 0
     @Volatile private var gattTableReady = false
-    private var txChar: BluetoothGattCharacteristic? = null
-    private var controlChar: BluetoothGattCharacteristic? = null
-    private var dataChar: BluetoothGattCharacteristic? = null
-    private var batteryChar: BluetoothGattCharacteristic? = null
-    private var nusTxChar: BluetoothGattCharacteristic? = null
+    @Volatile private var txChar: BluetoothGattCharacteristic? = null
+    @Volatile private var controlChar: BluetoothGattCharacteristic? = null
+    @Volatile private var dataChar: BluetoothGattCharacteristic? = null
+    @Volatile private var batteryChar: BluetoothGattCharacteristic? = null
+    @Volatile private var nusTxChar: BluetoothGattCharacteristic? = null
 
     /**
      * Everything that belongs to ONE connection (0.4.0). The phone's
@@ -581,6 +596,13 @@ class GadgetRuntime(private val appContext: Context) {
     // fireNotify cannot slip a batch in between the raise and
     // notifyOne's drain check.
     @Volatile private var controlWaiting = false
+    // Wait/notify for the ack waits (0.16.3, proposal 27 §3):
+    // signalled after every state change a waiter checks —
+    // onNotificationSent decrement, controlWaiting transitions,
+    // capture abort, counter heals, teardown/disconnect. Waiters
+    // re-check their condition inside the signal monitor, so no
+    // wakeup can be lost between check and wait (NotifySignal).
+    private val notifySignal = NotifySignal()
 
     private lateinit var suffix: String          // 6 uppercase hex, stable per install
     val deviceName: String get() = "MuseGadget-$suffix"
@@ -739,7 +761,21 @@ class GadgetRuntime(private val appContext: Context) {
         stopHeadset()
         stopAllAdvertising()
         advScheduler.shutdownNow()
-        try { gattServer?.close() } catch (e: Exception) { /* ignore */ }
+        synchronized(bleLifecycleLock) {
+            bleServerOpen = false
+            try { gattServer?.close() } catch (e: Exception) { /* ignore */ }
+            gattServer = null
+            advertiser = null
+            txChar = null
+            controlChar = null
+            dataChar = null
+            batteryChar = null
+            nusTxChar = null
+            gattServiceQueue = emptyList()
+            gattServiceIndex = 0
+            gattTableReady = false
+        }
+        notifySignal.signal()
         releaseWakeLock()
         worker.shutdownNow()
     }
@@ -866,6 +902,10 @@ class GadgetRuntime(private val appContext: Context) {
                     // sequential GATT chain then re-advertises.
                     try {
                         worker.execute {
+                          // Teardown+reopen atomic vs a racing
+                          // startBle/teardown (0.16.3 lifecycle lock;
+                          // both callees re-enter it).
+                          synchronized(bleLifecycleLock) {
                             log("bluetooth adapter on; re-opening GATT + advertising (new run)")
                             // STATE_OFF may have been missed: stale
                             // objects would make startBle() return
@@ -877,6 +917,7 @@ class GadgetRuntime(private val appContext: Context) {
                                 adapterWasOff = false
                             }
                             startBle()
+                          }
                         }
                     } catch (e: Exception) {
                         log("adapter recovery start failed: ${e.message}")
@@ -900,7 +941,10 @@ class GadgetRuntime(private val appContext: Context) {
      * capture abort is not queued behind a worker flush: abort
      * any capture, drop every connection's state, forget the
      * (dead) GATT server / characteristics / advertising sets.
-     * The next STATE_ON rebuilds from startBle.
+     * The state destruction itself runs under [bleLifecycleLock]
+     * (0.16.3) so it cannot interleave with worker/binder/
+     * scheduler lifecycle work. The next STATE_ON rebuilds from
+     * startBle.
      */
     private fun teardownBleForAdapterOff() {
         adapterWasOff = true
@@ -917,27 +961,47 @@ class GadgetRuntime(private val appContext: Context) {
             resetToggleAfterBleLoss("bluetooth adapter off")
             if (dying != null) stopCaptureSession(dying, flush = false)
         }
-        val dropped = synchronized(conns) {
-            val n = conns.size
-            conns.clear()
+        // State destruction under the lifecycle lock (0.16.3):
+        // synchronous on the receiver thread so the abort above is
+        // never queued behind a worker flush, but atomic against
+        // startBle / GATT chain / advertising flips running on the
+        // worker, binder and scheduler threads. UI/status/wake-lock
+        // side effects stay outside the lock.
+        val dropped = synchronized(bleLifecycleLock) {
+            bleServerOpen = false
+            val n = synchronized(conns) {
+                val count = conns.size
+                conns.clear()
+                count
+            }
+            activeConn = null
+            pairingConn = null
+            advGeneration++ // invalidate rotation flips + adv callbacks
+            advModeSetUp = null
+            linkSetRunning = false
+            mgSetRunning = false
+            advLinkCallback = null
+            advMgCallback = null
+            advertiser = null
+            gattTableReady = false
+            gattServiceQueue = emptyList()
+            gattServiceIndex = 0
+            try { gattServer?.close() } catch (e: Exception) { /* ignore */ }
+            gattServer = null
+            txChar = null
+            controlChar = null
+            dataChar = null
+            batteryChar = null
+            nusTxChar = null
+            // PairingSession methods are @Synchronized internally;
+            // resetting here also orders it against a reopen.
+            pairing.reset()
+            plaintextBlocked = false
             n
         }
-        activeConn = null
-        pairingConn = null
-        advGeneration++ // invalidate any scheduled rotation flip
-        linkSetRunning = false
-        mgSetRunning = false
-        advertiser = null
-        gattTableReady = false
-        try { gattServer?.close() } catch (e: Exception) { /* ignore */ }
-        gattServer = null
-        txChar = null
-        controlChar = null
-        dataChar = null
-        batteryChar = null
-        nusTxChar = null
-        pairing.reset()
-        plaintextBlocked = false
+        // Wake ack waiters: their link is gone (dataChar null,
+        // counters dropped with the connections).
+        notifySignal.signal()
         refreshConfirmUi()
         // Idle-checked: a Wi-Fi memo turn may still hold the lock.
         releaseWakeLockIfIdle()
@@ -2742,6 +2806,35 @@ class GadgetRuntime(private val appContext: Context) {
         }
     }
 
+    /** TTS engine (voicevox spike): "system" | "voicevox". */
+    fun ttsEngine(): String = VoicevoxPrefs.normalizeEngine(
+        uiPrefs().getString("tts_engine", VoicevoxPrefs.ENGINE_SYSTEM)
+    )
+
+    fun setTtsEngine(engine: String) {
+        uiPrefs().edit()
+            .putString("tts_engine", VoicevoxPrefs.normalizeEngine(engine))
+            .apply()
+        log("memo: TTS engine=${ttsEngine()}")
+        flushSpeechQueue("TTS engine switch")
+    }
+
+    fun voicevoxStyleId(): Int = VoicevoxPrefs.normalizeStyleId(
+        uiPrefs().getInt("voicevox_style_id", VoicevoxPrefs.SPEAKERS[0].first)
+    )
+
+    fun setVoicevoxStyleId(styleId: Int) {
+        uiPrefs().edit()
+            .putInt("voicevox_style_id", VoicevoxPrefs.normalizeStyleId(styleId))
+            .apply()
+        log("memo: VOICEVOX style=${voicevoxStyleId()} (${VoicevoxPrefs.labelFor(voicevoxStyleId())})")
+    }
+
+    @Volatile private var voicevoxEngine: VoicevoxEngine? = null
+    private fun voicevox(): VoicevoxEngine =
+        voicevoxEngine ?: VoicevoxEngine(appContext) { log(it) }
+            .also { voicevoxEngine = it }
+
     /**
      * Speak-all-replies (0.13.6), persisted; default off. When
      * on, out-of-turn assistant messages in the subscribed chat
@@ -2890,7 +2983,7 @@ class GadgetRuntime(private val appContext: Context) {
                 "memo: TTS queued (len=${spoken.length}, " +
                     "waiting=${speechQueue.waitingCount()})"
             )
-            if (tts != null) {
+            if (ttsEngine() == VoicevoxPrefs.ENGINE_VOICEVOX || tts != null) {
                 // Ready: pump now. Still initializing: onInit
                 // pumps, so early replies are not shown-only.
                 pumpSpeechQueueLocked()
@@ -2962,6 +3055,32 @@ class GadgetRuntime(private val appContext: Context) {
 
     /** Submit the next queued utterance if the engine is idle. Caller holds ttsLock. */
     private fun pumpSpeechQueueLocked() {
+        if (ttsEngine() == VoicevoxPrefs.ENGINE_VOICEVOX) {
+            val item = speechQueue.next() ?: run {
+                updateSpeakingFace(); return
+            }
+            log(
+                "memo: VOICEVOX speak submitted (len=${item.text.length}, " +
+                    "waiting=${speechQueue.waitingCount()})"
+            )
+            armSpeechWatchdogLocked(item)
+            updateSpeakingFace()
+            val styleId = voicevoxStyleId()
+            Thread({
+                val ok = try {
+                    voicevox().speak(item.text, styleId)
+                } catch (e: Throwable) {
+                    log("voicevox: speak threw: ${e.message}"); false
+                }
+                if (!ok) {
+                    // Fall back to system TTS for this utterance
+                    // by requeueing is complex; log only (spike).
+                    log("voicevox: utterance not spoken (len=${item.text.length})")
+                }
+                finishSpeech(item.id)
+            }, "voicevox-tts").apply { isDaemon = true; start() }
+            return
+        }
         val engine = tts
         if (engine == null || !ttsReady) return
         engine.setOnUtteranceProgressListener(speechListener)
@@ -3023,13 +3142,21 @@ class GadgetRuntime(private val appContext: Context) {
     private fun armSpeechWatchdogLocked(item: SpeechQueue.Item) {
         speechWatchdog?.let { avatarHandler.removeCallbacks(it) }
         // ~7 chars/sec Japanese TTS + 10 s buffer, clamped.
-        val ms = (item.text.length * 1000L / 7 + 10_000L)
-            .coerceIn(15_000L, 90_000L)
+        val ms = if (ttsEngine() == VoicevoxPrefs.ENGINE_VOICEVOX) {
+            // Synthesis time unknown until measured (spike):
+            // first use also extracts ~166MB of assets.
+            (item.text.length * 1000L / 7 + 120_000L)
+                .coerceIn(60_000L, 300_000L)
+        } else {
+            (item.text.length * 1000L / 7 + 10_000L)
+                .coerceIn(15_000L, 90_000L)
+        }
         val r = Runnable {
             synchronized(ttsLock) {
                 if (speechQueue.activeId() == item.id) {
                     log("memo: TTS utterance watchdog fired; advancing queue")
                     try { tts?.stop() } catch (e: Exception) { /* ignore */ }
+                    voicevoxEngine?.stop()
                     finishSpeechLocked(item.id)
                 }
             }
@@ -3050,6 +3177,7 @@ class GadgetRuntime(private val appContext: Context) {
         speechWatchdog = null
         if (dropped > 0) {
             try { tts?.stop() } catch (e: Exception) { /* ignore */ }
+            voicevoxEngine?.stop()
             log("memo: TTS queue flushed ($reason, dropped=$dropped)")
         }
         updateSpeakingFace()
@@ -3132,13 +3260,24 @@ class GadgetRuntime(private val appContext: Context) {
         conn: ConnState, ch: BluetoothGattCharacteristic, packet: ByteArray,
         respectControlWaiting: Boolean = false
     ): Boolean {
+        if (!bleServerOpen) return false
         val server = gattServer ?: return false
         synchronized(notifyFireLock) {
             if (respectControlWaiting && controlWaiting) return false
             ch.value = packet
             conn.notifyOutstanding.incrementAndGet()
-            val ok = server.notifyCharacteristicChanged(conn.device, ch, false)
-            if (!ok) conn.notifyOutstanding.decrementAndGet()
+            // Teardown may close the server between the snapshot
+            // and here (0.16.3): a stack exception is just a
+            // refused fire, never a crashed sender/worker thread.
+            val ok = try {
+                server.notifyCharacteristicChanged(conn.device, ch, false)
+            } catch (e: Exception) {
+                false
+            }
+            if (!ok) {
+                conn.notifyOutstanding.decrementAndGet()
+                notifySignal.signal()
+            }
             return ok
         }
     }
@@ -3172,6 +3311,7 @@ class GadgetRuntime(private val appContext: Context) {
     ): Pair<Boolean, Int> = synchronized(notifyLock) {
         if (gattServer == null) return false to -1
         synchronized(notifyFireLock) { controlWaiting = true }
+        notifySignal.signal()
         try {
             val drainDeadline = System.nanoTime() + 3_000_000_000L
             while (totalOutstanding() > 0) {
@@ -3182,11 +3322,12 @@ class GadgetRuntime(private val appContext: Context) {
                     )
                     break
                 }
-                try {
-                    Thread.sleep(2)
-                } catch (e: InterruptedException) {
-                    break
-                }
+                val remainMs =
+                    (drainDeadline - System.nanoTime()) / 1_000_000L
+                if (!notifySignal.awaitChange(remainMs) {
+                        totalOutstanding() > 0
+                    }
+                ) break
             }
             val latch = java.util.concurrent.CountDownLatch(1)
             notifyLatch = latch
@@ -3211,10 +3352,12 @@ class GadgetRuntime(private val appContext: Context) {
                 // the floor-at-zero decrement absorbs it (at worst
                 // it eats a later notification's count once).
                 conn.notifyOutstanding.updateAndGet { maxOf(0, it - 1) }
+                notifySignal.signal()
             }
             true to if (arrived) lastNotifyStatus else -1
         } finally {
             synchronized(notifyFireLock) { controlWaiting = false }
+            notifySignal.signal()
         }
     }
 
@@ -3427,6 +3570,7 @@ class GadgetRuntime(private val appContext: Context) {
         }
         session.abandoned = true
         session.stopRequested = true
+        notifySignal.signal()
         val discarded = session.queue.size
         session.queue.clear()
         try { session.recorder?.stop() } catch (e: Exception) { /* ignore */ }
@@ -3674,15 +3818,32 @@ class GadgetRuntime(private val appContext: Context) {
                                 "resetting counter"
                         )
                         session.conn.notifyOutstanding.set(0)
+                        notifySignal.signal()
                         lastOutstanding = 0
                         waitStartMs = System.currentTimeMillis()
                         continue
                     }
-                    try {
-                        Thread.sleep(5)
-                    } catch (e: InterruptedException) {
-                        break
+                    // Wait/notify (0.16.3): wake on ack /
+                    // controlWaiting drop / abort / teardown;
+                    // the timeout still bounds the stuck-link
+                    // heal above and the flush drain deadline.
+                    var waitMs = AUDIO_ACK_TIMEOUT_MS -
+                        (System.currentTimeMillis() - waitStartMs)
+                    if (session.drainAndExit) {
+                        waitMs = minOf(
+                            waitMs,
+                            session.drainDeadlineMs -
+                                System.currentTimeMillis()
+                        )
                     }
+                    if (!notifySignal.awaitChange(waitMs) {
+                            !session.abandoned &&
+                                session.conn.dataSubscribed &&
+                                dataChar != null &&
+                                (controlWaiting ||
+                                    session.conn.notifyOutstanding.get() > 0)
+                        }
+                    ) break
                     continue
                 }
                 if (session.conn.mg.sendAudioData(payload)) {
@@ -3725,11 +3886,13 @@ class GadgetRuntime(private val appContext: Context) {
                     if (System.currentTimeMillis() - fireStartMs >=
                         AUDIO_ACK_TIMEOUT_MS
                     ) break
-                    try {
-                        Thread.sleep(2)
-                    } catch (e: InterruptedException) {
-                        break
-                    }
+                    val remainMs = AUDIO_ACK_TIMEOUT_MS -
+                        (System.currentTimeMillis() - fireStartMs)
+                    if (!notifySignal.awaitChange(remainMs) {
+                            !session.abandoned &&
+                                session.conn.notifyOutstanding.get() > 0
+                        }
+                    ) break
                 }
                 val ackMs = (System.currentTimeMillis() - fireStartMs)
                     .toInt()
@@ -3753,6 +3916,7 @@ class GadgetRuntime(private val appContext: Context) {
                             "resetting counter"
                     )
                     session.conn.notifyOutstanding.set(0)
+                    notifySignal.signal()
                 }
             } else {
                 session.failed.addAndGet(batch.size)
@@ -3816,6 +3980,7 @@ class GadgetRuntime(private val appContext: Context) {
             session.queue.clear()
             session.senderThread?.join(300)
             session.conn.notifyOutstanding.set(0)
+            notifySignal.signal()
             log(
                 "mg: capture flush skipped (aborted: " +
                     "${session.abortReason}); discarded $discarded frames"
@@ -3825,6 +3990,7 @@ class GadgetRuntime(private val appContext: Context) {
             val deadlineMs = flushStartMs + CAPTURE_FLUSH_CAP_MS
             session.drainDeadlineMs = deadlineMs
             session.drainAndExit = true
+            notifySignal.signal()
             var nextProgressMs = flushStartMs + 2000
             fun logProgress() {
                 val now = System.currentTimeMillis()
@@ -3869,6 +4035,7 @@ class GadgetRuntime(private val appContext: Context) {
                         "${session.conn.notifyOutstanding.get()}"
                 )
                 session.abandoned = true
+                notifySignal.signal()
             }
             // Fired is not delivered: wait for the stack to ack the
             // last batches too, within the same budget, so
@@ -3879,11 +4046,15 @@ class GadgetRuntime(private val appContext: Context) {
                 !session.abandoned &&
                 System.currentTimeMillis() < deadlineMs
             ) {
-                try {
-                    Thread.sleep(5)
-                } catch (e: InterruptedException) {
-                    break
-                }
+                val waitMs = minOf(
+                    deadlineMs - System.currentTimeMillis(),
+                    nextProgressMs - System.currentTimeMillis()
+                )
+                if (!notifySignal.awaitChange(waitMs) {
+                        !session.abandoned &&
+                            session.conn.notifyOutstanding.get() > 0
+                    }
+                ) break
                 logProgress()
             }
             val outstanding = session.conn.notifyOutstanding.get()
@@ -3899,10 +4070,12 @@ class GadgetRuntime(private val appContext: Context) {
                 // every later paced send pay its drain wait. Late
                 // callbacks are absorbed by the floor at zero.
                 session.conn.notifyOutstanding.set(0)
+                notifySignal.signal()
             }
             flushMs = System.currentTimeMillis() - flushStartMs
         } else {
             session.abandoned = true
+            notifySignal.signal()
             session.senderThread?.join(300)
         }
         try { session.recorder?.release() } catch (e: Exception) { /* ignore */ }
@@ -3947,7 +4120,9 @@ class GadgetRuntime(private val appContext: Context) {
 
     // ------------------------------------------------------------------ BLE setup
 
-    private fun startBle() {
+    private fun startBle() = synchronized(bleLifecycleLock) { startBleLocked() }
+
+    private fun startBleLocked() {
         if (gattServer != null) return
         bluetoothManager = appContext.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
         adapter = bluetoothManager?.adapter
@@ -3989,6 +4164,7 @@ class GadgetRuntime(private val appContext: Context) {
         BluetoothGattDescriptor.PERMISSION_READ or BluetoothGattDescriptor.PERMISSION_WRITE
     )
 
+    // Caller holds bleLifecycleLock (startBleLocked).
     private fun openGattServer() {
         val mgr = bluetoothManager ?: return
         val server = mgr.openGattServer(appContext, gattCallback)
@@ -3997,6 +4173,7 @@ class GadgetRuntime(private val appContext: Context) {
             log("ERROR: openGattServer returned null")
             return
         }
+        bleServerOpen = true
         // Muse Link setup service (stays in the table after setup, so a
         // set-up gadget can be set up again on any connection).
         val rx = BluetoothGattCharacteristic(
@@ -4106,7 +4283,10 @@ class GadgetRuntime(private val appContext: Context) {
      * returning false, in which case no callback follows) advances the
      * chain here instead of stalling the table forever.
      */
-    private fun addNextGattService() {
+    private fun addNextGattService() =
+        synchronized(bleLifecycleLock) { addNextGattServiceLocked() }
+
+    private fun addNextGattServiceLocked() {
         val server = gattServer ?: return
         if (gattServiceIndex >= gattServiceQueue.size) {
             gattTableReady = true
@@ -4119,7 +4299,7 @@ class GadgetRuntime(private val appContext: Context) {
         if (!server.addService(svc)) {
             log("ERROR: addService($label) returned false; advancing chain without callback")
             gattServiceIndex++
-            addNextGattService()
+            addNextGattServiceLocked()
         }
     }
 
@@ -4140,34 +4320,49 @@ class GadgetRuntime(private val appContext: Context) {
     // with what result) is only visible here. The on-air address itself
     // cannot be read back through any public API on API 28; it has to be
     // observed externally (nRF Connect) — see 07-M2-ADDR.md.
-    private fun makeAdvSetCallback(label: String, isLink: Boolean) =
+    // One callback instance per advertising run, stamped with the
+    // advGeneration at start (0.16.3): a stopped/started callback
+    // from a torn-down or superseded run must not flip the running
+    // flags of the current run. stopAdvertisingSet needs the exact
+    // instance that started the set, hence the stored refs (guarded
+    // by bleLifecycleLock).
+    private var advLinkCallback: AdvertisingSetCallback? = null
+    private var advMgCallback: AdvertisingSetCallback? = null
+
+    private fun makeAdvSetCallback(label: String, isLink: Boolean, gen: Int) =
         object : AdvertisingSetCallback() {
             override fun onAdvertisingSetStarted(
                 advertisingSet: AdvertisingSet?,
                 txPower: Int,
                 status: Int
             ) {
-                if (status == AdvertisingSetCallback.ADVERTISE_SUCCESS) {
-                    if (isLink) linkSetRunning = true else mgSetRunning = true
-                    log("ADVSET started as $deviceName ($label) status=$status txPower=$txPower")
-                    updateStatus(
-                        if (advModeSetUp == true) "advertising (link/musegadgets, set up)"
-                        else "advertising"
-                    )
-                } else {
-                    log("ERROR: ADVSET start failed ($label) status=$status")
-                    updateStatus("advertising FAILED ($status)")
+                synchronized(bleLifecycleLock) {
+                    if (gen != advGeneration) {
+                        log("ADVSET started ($label) from stale run gen=$gen; ignored")
+                        return
+                    }
+                    if (status == AdvertisingSetCallback.ADVERTISE_SUCCESS) {
+                        if (isLink) linkSetRunning = true else mgSetRunning = true
+                        log("ADVSET started as $deviceName ($label) status=$status txPower=$txPower")
+                        updateStatus(
+                            if (advModeSetUp == true) "advertising (link/musegadgets, set up)"
+                            else "advertising"
+                        )
+                    } else {
+                        log("ERROR: ADVSET start failed ($label) status=$status")
+                        updateStatus("advertising FAILED ($status)")
+                    }
                 }
             }
 
             override fun onAdvertisingSetStopped(advertisingSet: AdvertisingSet?) {
-                if (isLink) linkSetRunning = false else mgSetRunning = false
-                log("ADVSET stopped ($label)")
+                synchronized(bleLifecycleLock) {
+                    if (gen != advGeneration) return
+                    if (isLink) linkSetRunning = false else mgSetRunning = false
+                    log("ADVSET stopped ($label)")
+                }
             }
         }
-
-    private val advSetLinkCallback = makeAdvSetCallback("link turn", true)
-    private val advSetMgCallback = makeAdvSetCallback("musegadgets turn", false)
 
     private fun advSetParams(): AdvertisingSetParameters =
         AdvertisingSetParameters.Builder()
@@ -4232,20 +4427,25 @@ class GadgetRuntime(private val appContext: Context) {
         }
     }
 
+    // Caller holds bleLifecycleLock (startAdvertising / flip).
     private fun startAdvTurn(link: Boolean) {
         val adv = advertiser ?: return
         val setUp = advModeSetUp == true
         log("ADV: start requested (${if (link) "link" else "musegadgets"} set)")
+        val callback = makeAdvSetCallback(
+            if (link) "link turn" else "musegadgets turn", link, advGeneration
+        )
+        if (link) advLinkCallback = callback else advMgCallback = callback
         try {
             if (link) {
                 adv.startAdvertisingSet(
                     advSetParams(), linkAdvData(setUp), scanResponseData(),
-                    null, null, advSetLinkCallback
+                    null, null, callback
                 )
             } else {
                 adv.startAdvertisingSet(
                     advSetParams(), mgAdvData(), scanResponseData(),
-                    null, null, advSetMgCallback
+                    null, null, callback
                 )
             }
         } catch (e: Exception) {
@@ -4253,27 +4453,44 @@ class GadgetRuntime(private val appContext: Context) {
         }
     }
 
-    private fun stopAllAdvertising() {
+    private fun stopAllAdvertising() =
+        synchronized(bleLifecycleLock) { stopAllAdvertisingLocked() }
+
+    private fun stopAllAdvertisingLocked() {
         advGeneration++
         log("ADV: stopAllAdvertising (linkRunning=$linkSetRunning mgRunning=$mgSetRunning)")
         val adv = advertiser ?: adapter?.bluetoothLeAdvertiser ?: return
-        try { adv.stopAdvertisingSet(advSetLinkCallback) } catch (e: Exception) { /* ignore */ }
-        try { adv.stopAdvertisingSet(advSetMgCallback) } catch (e: Exception) { /* ignore */ }
+        advLinkCallback?.let {
+            try { adv.stopAdvertisingSet(it) } catch (e: Exception) { /* ignore */ }
+        }
+        advMgCallback?.let {
+            try { adv.stopAdvertisingSet(it) } catch (e: Exception) { /* ignore */ }
+        }
+        advLinkCallback = null
+        advMgCallback = null
+        linkSetRunning = false
+        mgSetRunning = false
     }
 
     /** One rotation step: end the current turn, start the other payload's. */
     private fun flipAdvTurn(gen: Int) {
-        if (gen != advGeneration || advModeSetUp != true) return
-        val adv = advertiser ?: return
-        val nextLink = !advTurnLink
-        log("ADV: rotation flip (${if (advTurnLink) "link" else "musegadgets"} -> ${if (nextLink) "link" else "musegadgets"})")
-        try {
-            adv.stopAdvertisingSet(if (advTurnLink) advSetLinkCallback else advSetMgCallback)
-        } catch (e: Exception) { /* ignore */ }
+        var nextLink = false
+        synchronized(bleLifecycleLock) {
+            if (gen != advGeneration || advModeSetUp != true) return
+            val adv = advertiser ?: return
+            nextLink = !advTurnLink
+            log("ADV: rotation flip (${if (advTurnLink) "link" else "musegadgets"} -> ${if (nextLink) "link" else "musegadgets"})")
+            try {
+                val cb = if (advTurnLink) advLinkCallback else advMgCallback
+                if (cb != null) adv.stopAdvertisingSet(cb)
+            } catch (e: Exception) { /* ignore */ }
+        }
         advScheduler.schedule({
-            if (gen != advGeneration || advModeSetUp != true) return@schedule
-            advTurnLink = nextLink
-            startAdvTurn(nextLink)
+            synchronized(bleLifecycleLock) {
+                if (gen != advGeneration || advModeSetUp != true) return@schedule
+                advTurnLink = nextLink
+                startAdvTurn(nextLink)
+            }
             advScheduler.schedule(
                 { flipAdvTurn(gen) },
                 ADV_TURN_MS, java.util.concurrent.TimeUnit.MILLISECONDS
@@ -4281,7 +4498,14 @@ class GadgetRuntime(private val appContext: Context) {
         }, 60, java.util.concurrent.TimeUnit.MILLISECONDS)
     }
 
-    private fun startAdvertising() {
+    private fun startAdvertising() =
+        synchronized(bleLifecycleLock) { startAdvertisingLocked() }
+
+    private fun startAdvertisingLocked() {
+        if (!bleServerOpen) {
+            log("startAdvertising skipped: BLE server not open (adapter off?)")
+            return
+        }
         if (!gattTableReady) {
             // 0.3.7: never advertise a half-built GATT table. The
             // sequential-add chain calls startAdvertising() again when
@@ -4296,7 +4520,7 @@ class GadgetRuntime(private val appContext: Context) {
             updateStatus("no advertiser")
             return
         }
-        stopAllAdvertising()
+        stopAllAdvertisingLocked()
         val setUp = isSetUp()
         advModeSetUp = setUp
         logAdvBytes(setUp)
@@ -4347,7 +4571,7 @@ class GadgetRuntime(private val appContext: Context) {
      * never changes for the life of the run.
      */
     private fun onBecameSetUpDuringRun(source: String) {
-        advModeSetUp = true
+        synchronized(bleLifecycleLock) { advModeSetUp = true }
         log(
             "ADV: setUp flipped false->true ($source); advertising frozen for this run " +
                 "- no set added, no data updated, nothing restarted " +
@@ -4364,6 +4588,10 @@ class GadgetRuntime(private val appContext: Context) {
      * reconnect is pending in those flows.
      */
     private fun refreshAdvertising() {
+        if (!bleServerOpen) {
+            log("ADV: refreshAdvertising skipped: BLE server not open")
+            return
+        }
         if (advModeSetUp == false && isSetUp()) {
             onBecameSetUpDuringRun("refreshAdvertising guard")
             return
@@ -4376,21 +4604,37 @@ class GadgetRuntime(private val appContext: Context) {
 
     private val gattCallback = object : BluetoothGattServerCallback() {
         override fun onServiceAdded(status: Int, service: BluetoothGattService?) {
-            log("onServiceAdded status=$status uuid=${service?.uuid}")
-            // Sequential-add chain (0.3.7): the next service is added
-            // only now that this one is fully in the table. A failure
-            // status is logged loudly but does not stall the chain —
-            // the completion log line makes a short table visible.
-            if (status != BluetoothGatt.GATT_SUCCESS) {
-                log("ERROR: onServiceAdded failed status=$status uuid=${service?.uuid}; continuing chain")
+            // Lifecycle lock + identity guard (0.16.3): a callback
+            // from a torn-down run must not advance (or complete)
+            // the current run's sequential-add chain.
+            synchronized(bleLifecycleLock) {
+                val expected =
+                    gattServiceQueue.getOrNull(gattServiceIndex)?.second
+                if (!bleServerOpen || service == null || service !== expected) {
+                    log("onServiceAdded stale/ignored status=$status uuid=${service?.uuid}")
+                    return
+                }
+                log("onServiceAdded status=$status uuid=${service.uuid}")
+                // Sequential-add chain (0.3.7): the next service is
+                // added only now that this one is fully in the
+                // table. A failure status is logged loudly but does
+                // not stall the chain — the completion log line
+                // makes a short table visible.
+                if (status != BluetoothGatt.GATT_SUCCESS) {
+                    log("ERROR: onServiceAdded failed status=$status uuid=${service.uuid}; continuing chain")
+                }
+                gattServiceIndex++
+                addNextGattServiceLocked()
             }
-            gattServiceIndex++
-            addNextGattService()
         }
 
         override fun onConnectionStateChange(device: BluetoothDevice?, status: Int, newState: Int) {
             log("connection state: device=${device?.address} status=$status newState=$newState")
             if (device == null) return
+            if (!bleServerOpen) {
+                log("connection state ignored: BLE server not open (stale callback)")
+                return
+            }
             if (newState == BluetoothProfile.STATE_CONNECTED) {
                 val conn = connFor(device)
                 activeConn = conn
@@ -4407,6 +4651,9 @@ class GadgetRuntime(private val appContext: Context) {
                 // the setup connection's late disconnect killed the
                 // operational connection that had already replaced it.
                 val conn = synchronized(conns) { conns.remove(device.address) }
+                // Outstanding total just dropped with the conn:
+                // wake drain/ack waiters (0.16.3).
+                notifySignal.signal()
                 if (conn == null) {
                     log("disconnect for untracked device ${device.address}; live state untouched")
                     return
@@ -4464,7 +4711,7 @@ class GadgetRuntime(private val appContext: Context) {
 
         override fun onMtuChanged(device: BluetoothDevice?, mtu: Int) {
             log("MTU changed: $mtu (device=${device?.address})")
-            if (device != null) connFor(device).mtu = mtu
+            if (device != null && bleServerOpen) connFor(device).mtu = mtu
         }
 
         override fun onNotificationSent(device: BluetoothDevice?, status: Int) {
@@ -4480,6 +4727,8 @@ class GadgetRuntime(private val appContext: Context) {
                 // Only this connection's callback releases the latch.
                 if (addr == notifyLatchAddress) notifyLatch?.countDown()
             }
+            // Ack waiters (0.16.3 wait/notify).
+            notifySignal.signal()
         }
 
         override fun onCharacteristicReadRequest(
@@ -4489,7 +4738,7 @@ class GadgetRuntime(private val appContext: Context) {
             log("READ request uuid=${characteristic?.uuid} offset=$offset")
             val value = characteristic?.value ?: ByteArray(0)
             val part = if (offset < value.size) value.copyOfRange(offset, value.size) else ByteArray(0)
-            gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, part)
+            gattServer?.let { srv -> try { srv.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, part) } catch (e: Exception) { /* teardown race */ } }
         }
 
         override fun onDescriptorReadRequest(
@@ -4499,7 +4748,7 @@ class GadgetRuntime(private val appContext: Context) {
             log("DESCRIPTOR READ uuid=${descriptor?.uuid} offset=$offset")
             val value = descriptor?.value ?: ByteArray(0)
             val part = if (offset < value.size) value.copyOfRange(offset, value.size) else ByteArray(0)
-            gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, part)
+            gattServer?.let { srv -> try { srv.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, part) } catch (e: Exception) { /* teardown race */ } }
         }
 
         override fun onDescriptorWriteRequest(
@@ -4508,6 +4757,7 @@ class GadgetRuntime(private val appContext: Context) {
         ) {
             val v = value ?: ByteArray(0)
             log("DESCRIPTOR WRITE uuid=${descriptor?.uuid} value=${toHex(v)}")
+            if (!bleServerOpen) return
             if (descriptor?.uuid == CCCD_UUID) {
                 val on = v.size >= 2 && v[0].toInt() != 0
                 descriptor.value = v
@@ -4532,8 +4782,10 @@ class GadgetRuntime(private val appContext: Context) {
                     else -> log("CCCD write for ${descriptor.characteristic?.uuid}")
                 }
             }
+            // Subscription flips wake the sender's quiet-link wait.
+            notifySignal.signal()
             if (responseNeeded) {
-                gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, null)
+                gattServer?.let { srv -> try { srv.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, null) } catch (e: Exception) { /* teardown race */ } }
             }
         }
 
@@ -4542,8 +4794,9 @@ class GadgetRuntime(private val appContext: Context) {
             preparedWrite: Boolean, responseNeeded: Boolean, offset: Int, value: ByteArray?
         ) {
             val v = value ?: ByteArray(0)
+            if (!bleServerOpen) return
             if (responseNeeded) {
-                gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, null)
+                gattServer?.let { srv -> try { srv.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, null) } catch (e: Exception) { /* teardown race */ } }
             }
             when (characteristic?.uuid) {
                 RX_UUID -> executeWorker {
@@ -5190,7 +5443,7 @@ class GadgetRuntime(private val appContext: Context) {
                 return@executeWorker
             }
             try {
-                gattServer?.cancelConnection(conn.device)
+                gattServer?.cancelConnection(conn.device) // snapshot via @Volatile
                 log("disconnected the pairing session after an error")
             } catch (e: Exception) {
                 log("cancelConnection failed: ${e.message}")

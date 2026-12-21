@@ -17,3 +17,7 @@ app/local.properties
 
 # avatar animation materials
 !avatar-anim/**/*.png
+
+# VOICEVOX spike binaries (app/fetch-voicevox.sh)
+app/voicevox/
+app/.manual-build/
