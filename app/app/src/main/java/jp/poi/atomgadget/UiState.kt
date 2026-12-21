@@ -824,6 +824,20 @@ object BubbleTimeout {
         if (sec in CHOICES_SEC) sec else DEFAULT_SEC
     fun labelJa(sec: Int): String =
         if (normalize(sec) == 0) "消さない" else "${normalize(sec)}秒"
+    /**
+     * Keep the auto-hide clock at zero while anything is
+     * going on (record 114): bubbles only hide while idle,
+     * but the stamp used to date from when they were shown,
+     * so a reply read aloud for longer than the timeout
+     * vanished the instant speech ended and the state fell
+     * back to idle. Refreshing while non-idle makes the
+     * configured delay run from the end of the activity
+     * (speech included), as intended.
+     */
+    fun refreshWhileActive(
+        state: AvatarState, bubblesShowing: Boolean
+    ): Boolean = bubblesShowing && state != AvatarState.IDLE
+
     /** Hide when idle, bubbles up, and the delay elapsed. */
     fun shouldHide(
         timeoutSec: Int, idle: Boolean, bubblesShowing: Boolean,

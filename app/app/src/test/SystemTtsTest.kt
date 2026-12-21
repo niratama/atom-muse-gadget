@@ -148,6 +148,36 @@ fun main() {
     check("init timeout is bounded",
         SystemTtsPrefs.INIT_TIMEOUT_MS in 1_000L..30_000L)
 
+    // Utterance watchdog budget (record 114): 250 ms/char
+    // at rate 1.0 + 20 s, clamped to 30..300 s. The old
+    // ~7 chars/s + 10 s (90 s cap) cut long chibi-tts
+    // replies mid-sentence.
+    check("watchdog short floor",
+        SystemTtsPrefs.utteranceWatchdogMs(10, 1.0f) == 30_000L)
+    check("watchdog empty floor",
+        SystemTtsPrefs.utteranceWatchdogMs(0, 1.0f) == 30_000L)
+    check("watchdog negative len floor",
+        SystemTtsPrefs.utteranceWatchdogMs(-5, 1.0f) == 30_000L)
+    check("watchdog 100 chars",
+        SystemTtsPrefs.utteranceWatchdogMs(100, 1.0f) == 45_000L)
+    check("watchdog max spoken reply",
+        SystemTtsPrefs.utteranceWatchdogMs(506, 1.0f) == 146_500L)
+    check("watchdog slower rate waits longer",
+        SystemTtsPrefs.utteranceWatchdogMs(506, 0.8f) >
+            SystemTtsPrefs.utteranceWatchdogMs(506, 1.0f))
+    check("watchdog faster rate waits less",
+        SystemTtsPrefs.utteranceWatchdogMs(506, 1.4f) <
+            SystemTtsPrefs.utteranceWatchdogMs(506, 1.0f))
+    check("watchdog slowest max reply inside cap",
+        SystemTtsPrefs.utteranceWatchdogMs(506, 0.8f) in
+            170_000L..190_000L)
+    check("watchdog cap",
+        SystemTtsPrefs.utteranceWatchdogMs(100_000, 0.8f) ==
+            300_000L)
+    check("watchdog bad rate defaults",
+        SystemTtsPrefs.utteranceWatchdogMs(100, Float.NaN) ==
+            SystemTtsPrefs.utteranceWatchdogMs(100, 1.0f))
+
     println("system-tts: $checks checks, failures=$failures")
     if (failures > 0) kotlin.system.exitProcess(1)
 }

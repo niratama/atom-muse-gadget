@@ -23,6 +23,11 @@ mkdir -p "$OUT"
   "$SRC/SystemTtsPrefs.kt" \
   "$SRC/SanottsPrefs.kt" \
   "$SRC/CameraPhoto.kt" \
+  "$SRC/X25519.kt" \
+  "$SRC/NoiseXx.kt" \
+  "$SRC/NoiseProto.kt" \
+  "$SRC/VmFile.kt" \
+  "$SRC/MediaRef.kt" \
   "$SRC/VoiceChat.kt" \
   "$APP_DIR/app/src/test/CameraTest.kt"
 

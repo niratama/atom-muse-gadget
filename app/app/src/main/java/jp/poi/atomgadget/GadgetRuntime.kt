@@ -238,7 +238,7 @@ class GadgetRuntime(private val appContext: Context) {
         private const val CHUNK_MAGIC = 0xFE
         private const val CHUNK_HEADER_BYTES = 3
         private const val MAX_NOTIFY_CHUNK = 160
-        const val VERSION = "0.20.10"
+        const val VERSION = "0.20.11"
         const val SIDE_CHAT_LIST_WAIT_MS = 180_000L
         // Linux network.py CURRENT_CONNECTION_LABEL: the dummy
         // wifi_scan entry offered when already online.
@@ -5048,20 +5048,39 @@ class GadgetRuntime(private val appContext: Context) {
      */
     private fun armSpeechWatchdogLocked(item: SpeechQueue.Item) {
         speechWatchdog?.let { avatarHandler.removeCallbacks(it) }
-        // ~7 chars/sec Japanese TTS + 10 s buffer, clamped.
+        // Record 114: the system estimate now budgets a
+        // conservative 4 chars/s scaled by the speech-rate
+        // setting (SystemTtsPrefs.utteranceWatchdogMs);
+        // the old ~7 chars/s + 10 s / 90 s cap stopped
+        // chibi-tts mid-sentence on long replies.
         // sanoTTS: first use extracts ~14MB of assets and RTF
         // is what the spike measures, so allow much longer.
-        val ms = if (ttsEngine() == SanottsPrefs.ENGINE_SANOTTS) {
+        val engineKind = ttsEngine()
+        val rate = ttsRate()
+        val ms = if (engineKind == SanottsPrefs.ENGINE_SANOTTS) {
             (item.text.length * 1000L / 7 + 60_000L)
                 .coerceIn(60_000L, 300_000L)
         } else {
-            (item.text.length * 1000L / 7 + 10_000L)
-                .coerceIn(15_000L, 90_000L)
+            SystemTtsPrefs.utteranceWatchdogMs(
+                item.text.length, rate
+            )
         }
+        val armedAtMs = SystemClock.elapsedRealtime()
         val r = Runnable {
             synchronized(ttsLock) {
                 if (speechQueue.activeId() == item.id) {
-                    log("memo: TTS utterance watchdog fired; advancing queue")
+                    // Lengths/timings/engine only, no text
+                    // (record 114 diagnostics).
+                    log(
+                        "memo: TTS utterance watchdog fired; " +
+                            "advancing queue len=${item.text.length} " +
+                            "budgetMs=$ms " +
+                            "elapsedMs=" +
+                            "${SystemClock.elapsedRealtime() - armedAtMs} " +
+                            "engine=$engineKind " +
+                            "systemEngine=${systemTtsEngineName ?: "?"} " +
+                            "rate=${SystemTtsPrefs.labelFor(rate)}"
+                    )
                     try { tts?.stop() } catch (e: Exception) { /* ignore */ }
                     sanottsEngine?.stop()
                     finishSpeechLocked(item.id)

@@ -165,6 +165,33 @@ object SystemTtsPrefs {
         it.isNotEmpty() && it != preferred
     }
 
+    /**
+     * Utterance watchdog budget (record 114): how long to
+     * wait for onDone before treating the engine as stuck
+     * and advancing the speech queue.
+     *
+     * The old estimate (~7 chars/s + 10 s, capped at 90 s)
+     * fired during normal long replies on chibi-tts: the
+     * spoken text is capped at 500 chars, which at a
+     * realistic Japanese pace of ~5 chars/s (pauses and
+     * number/symbol expansion included) already needs
+     * ~100 s, and more at a reduced speech rate. The
+     * watchdog then stopped the engine mid-sentence.
+     *
+     * Budget at a conservative 4 chars/s at rate 1.0
+     * (250 ms/char, scaled by the speech-rate setting)
+     * plus a 20 s start/synthesis buffer, at least 30 s,
+     * at most 300 s so a genuinely stuck engine still
+     * frees the queue within five minutes. The longest
+     * spoken reply (~506 chars at the slowest 0.8x rate)
+     * budgets ~178 s, inside the cap.
+     */
+    fun utteranceWatchdogMs(textLength: Int, rate: Float): Long {
+        val len = textLength.coerceAtLeast(0)
+        val scaled = (len * 250.0 / normalizeRate(rate)).toLong()
+        return (scaled + 20_000L).coerceIn(30_000L, 300_000L)
+    }
+
     fun voiceLabel(name: String?): String {
         if (name.isNullOrEmpty()) return "既定"
         val tail = name

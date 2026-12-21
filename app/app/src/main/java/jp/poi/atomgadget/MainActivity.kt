@@ -3822,6 +3822,19 @@ class MainActivity : Activity() {
                 applyEffectiveAvatar()
             }
             updateScreensaver(now)
+            // Record 114: while recording / waiting /
+            // speaking (any non-idle state) keep resetting
+            // the bubble auto-hide clock, so the configured
+            // delay runs from when the activity ends, not
+            // from when the bubbles first appeared. Without
+            // this a long read-aloud ended with the bubbles
+            // already expired and they vanished at once.
+            if (BubbleTimeout.refreshWhileActive(
+                    runtimeAvatarState, bubblesShowing
+                )
+            ) {
+                bubbleLastActivityMs = now
+            }
             // Bubble auto-hide pauses while the media
             // viewer is open (record 98); returning resets
             // the activity stamp in closeMediaViewer.

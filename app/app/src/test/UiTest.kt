@@ -485,6 +485,23 @@ fun main() {
             !BubbleTimeout.shouldHide(10, false, true, 99_000, 0) &&
             !BubbleTimeout.shouldHide(0, true, true, 99_000, 0) &&
             !BubbleTimeout.shouldHide(10, true, false, 99_000, 0))
+        // Record 114: the auto-hide clock refreshes while
+        // non-idle, so a long read-aloud does not expire
+        // the bubbles before speech even ends.
+        check("bubble refresh while speaking",
+            BubbleTimeout.refreshWhileActive(
+                AvatarState.SPEAKING, true))
+        check("bubble refresh while waiting/recording",
+            BubbleTimeout.refreshWhileActive(
+                AvatarState.WAITING, true) &&
+            BubbleTimeout.refreshWhileActive(
+                AvatarState.RECORDING, true))
+        check("bubble no refresh while idle",
+            !BubbleTimeout.refreshWhileActive(
+                AvatarState.IDLE, true))
+        check("bubble no refresh without bubbles",
+            !BubbleTimeout.refreshWhileActive(
+                AvatarState.SPEAKING, false))
         check("bubble timeout rows",
             SettingChoiceRows.bubbleTimeout(10)
                 .count { it.selected } == 1 &&
