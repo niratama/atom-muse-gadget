@@ -192,6 +192,97 @@ object SystemTtsPrefs {
         return (scaled + 20_000L).coerceIn(30_000L, 300_000L)
     }
 
+    /**
+     * Japanese voice names out of an engine's voice list
+     * (name to locale-language pairs, so this stays pure
+     * JVM): Japanese only, distinct, stable sorted order.
+     */
+    fun jaVoiceNames(
+        voices: List<Pair<String, String?>>
+    ): List<String> = voices
+        .filter { it.second == "ja" }
+        .map { it.first }
+        .distinct().sorted()
+
+    /** Outcome of a manual voice-list refresh (record 121). */
+    data class VoiceRefreshOutcome(
+        /** List to keep (fetched on success, previous on failure). */
+        val names: List<String>,
+        /** Whether [names] is known (vs not fetched yet). */
+        val known: Boolean,
+        val success: Boolean
+    )
+
+    /**
+     * Manual voice-list refresh (record 121): a fetched
+     * list (possibly empty — the engine really reports no
+     * Japanese voices) replaces the cache; a failed fetch
+     * (null) keeps the previous list and its known flag,
+     * so the settings voice list never regresses to
+     * "loading" or loses voices on a transient error.
+     */
+    fun voiceRefreshOutcome(
+        fetched: List<String>?,
+        previous: List<String>,
+        previousKnown: Boolean
+    ): VoiceRefreshOutcome = if (fetched != null) {
+        VoiceRefreshOutcome(fetched, known = true, success = true)
+    } else {
+        VoiceRefreshOutcome(previous, previousKnown, success = false)
+    }
+
+    /**
+     * Settings summary for the manual TTS maintenance row
+     * (record 121): bound engine + Japanese voice count,
+     * or the not-yet-known states. [engineName] is the
+     * bound engine package (null when none bound),
+     * [ready] its init state.
+     */
+    fun maintenanceSummary(
+        engineName: String?,
+        ready: Boolean,
+        jaVoiceCount: Int,
+        voicesKnown: Boolean
+    ): String = when {
+        engineName == null && !ready -> "未接続"
+        !ready -> "接続中…"
+        voicesKnown -> "$engineName・声${jaVoiceCount}件"
+        else -> "$engineName・声未取得"
+    }
+
+    /** Manual reconnect result (record 121), for Toast/log. */
+    fun reconnectMessage(
+        engineName: String?,
+        jaVoiceCount: Int,
+        fallback: Boolean
+    ): String = if (fallback) {
+        "優先エンジンが応答しないため" +
+            "${engineName ?: "別エンジン"}で再接続しました" +
+            "（声${jaVoiceCount}件）"
+    } else {
+        "TTSエンジンを再接続しました" +
+            "（${engineName ?: "不明"}・声${jaVoiceCount}件）"
+    }
+
+    /** Manual reconnect failure (record 121), for Toast/log. */
+    fun reconnectFailureMessage(): String =
+        "TTSエンジンに接続できませんでした。" +
+            "次の返信で再試行します"
+
+    /** Manual voice-list refresh result (record 121). */
+    fun voiceRefreshMessage(
+        outcome: VoiceRefreshOutcome,
+        engineName: String?
+    ): String = if (outcome.success) {
+        "音声リストを再取得しました" +
+            "（${engineName ?: "不明"}・声${outcome.names.size}件）"
+    } else if (outcome.known) {
+        "音声リストを取得できませんでした。" +
+            "既存の一覧（声${outcome.names.size}件）を保持します"
+    } else {
+        "音声リストを取得できませんでした"
+    }
+
     fun voiceLabel(name: String?): String {
         if (name.isNullOrEmpty()) return "既定"
         val tail = name

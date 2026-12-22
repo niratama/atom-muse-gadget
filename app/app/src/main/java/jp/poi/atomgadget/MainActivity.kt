@@ -378,6 +378,7 @@ class MainActivity : Activity() {
     private lateinit var ttsVoiceView: TextView
     private lateinit var ttsPitchView: TextView
     private lateinit var ttsRateView: TextView
+    private lateinit var ttsMaintenanceView: TextView
     private lateinit var nfcStateView: TextView
     private lateinit var geofenceStateView: TextView
     private lateinit var alarmStateView: TextView
@@ -2397,6 +2398,28 @@ class MainActivity : Activity() {
                             )
                         )
                 )
+            SettingChoiceKind.TTS_MAINTENANCE -> {
+                val rt = runtime
+                if (rt == null) {
+                    settingChoiceList.addView(listEmptyText(
+                        "サービスが開始されていないため、" +
+                            "TTSエンジンを操作できません。\n\n" +
+                            "設定に戻ってサービスを開始して" +
+                            "から選んでください。"
+                    ))
+                    return
+                }
+                if (ttsEngine() != SanottsPrefs.ENGINE_SYSTEM) {
+                    settingChoiceList.addView(listNoteText(
+                        "現在はsanoTTSを使用中です。再接続と" +
+                            "音声リスト再取得はシステムエンジンに" +
+                            "対して実行されます。"
+                    ))
+                }
+                SettingChoiceRows.ttsMaintenance(
+                    rt.ttsMaintenanceSummary()
+                )
+            }
             SettingChoiceKind.UPSIDE_ENABLED ->
                 SettingChoiceRows.onOff(
                     upsideEnabled(),
@@ -2505,6 +2528,44 @@ class MainActivity : Activity() {
                 else uiPrefs().edit()
                     .putFloat("tts_rate", value).apply()
                 refreshTtsUi()
+            }
+            SettingChoiceKind.TTS_MAINTENANCE -> {
+                // Rows only exist with a runtime (see above).
+                // Result arrives async (init / fallback);
+                // Toast it and refresh the status subtitle
+                // if this list is still showing.
+                val onResult: (String) -> Unit = { msg ->
+                    runOnUiThread {
+                        Toast.makeText(
+                            this, msg, Toast.LENGTH_LONG
+                        ).show()
+                        refreshTtsUi()
+                        if (screen == Screen.SETTING_CHOICE &&
+                            settingChoiceKind ==
+                            SettingChoiceKind.TTS_MAINTENANCE
+                        ) {
+                            rebuildSettingChoice(
+                                scrollToSelected = false
+                            )
+                        }
+                    }
+                }
+                when (row.value) {
+                    "reconnect" -> {
+                        Toast.makeText(
+                            this, "TTSエンジンを再接続しています…",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        rt?.reconnectSystemTtsManually(onResult)
+                    }
+                    "refresh_voices" -> {
+                        Toast.makeText(
+                            this, "音声リストを再取得しています…",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        rt?.refreshTtsVoicesManually(onResult)
+                    }
+                }
             }
             SettingChoiceKind.UPSIDE_ENABLED ->
                 setUpsideEnabled(row.value == "on")
@@ -3107,6 +3168,10 @@ class MainActivity : Activity() {
                     )
                 )
             )
+        }
+        if (::ttsMaintenanceView.isInitialized) {
+            ttsMaintenanceView.text =
+                runtime?.ttsMaintenanceSummary() ?: "未接続"
         }
     }
 
@@ -6361,6 +6426,15 @@ class MainActivity : Activity() {
         }
         ttsRateView = settingRow(list, "読み上げ速度", "1.00×") {
             showSettingChoice(SettingChoiceKind.TTS_RATE)
+        }
+        // Manual TTS maintenance (0.20.18, record 121):
+        // reconnect / voice-list refetch behind the same
+        // full-screen list, so a scroll mis-tap cannot
+        // fire it directly.
+        ttsMaintenanceView = settingRow(
+            list, "TTS再接続・音声リスト", "未接続"
+        ) {
+            showSettingChoice(SettingChoiceKind.TTS_MAINTENANCE)
         }
         // Choice list, not a tap-toggle (0.18.25,
         // record 87): scroll mis-taps flipped it OFF

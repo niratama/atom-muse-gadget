@@ -247,7 +247,7 @@ class GadgetRuntime(private val appContext: Context) {
         private const val CHUNK_MAGIC = 0xFE
         private const val CHUNK_HEADER_BYTES = 3
         private const val MAX_NOTIFY_CHUNK = 160
-        const val VERSION = "0.20.17"
+        const val VERSION = "0.20.18"
         const val SIDE_CHAT_LIST_WAIT_MS = 180_000L
         // Linux network.py CURRENT_CONNECTION_LABEL: the dummy
         // wifi_scan entry offered when already online.
@@ -916,6 +916,8 @@ class GadgetRuntime(private val appContext: Context) {
             speechWatchdog = null
             cancelTtsInitWatchdogLocked()
             ttsFallbackFor = null
+            ttsManualPending = null
+            ttsManualPrevVoices = null
             try { tts?.shutdown() } catch (e: Exception) { /* ignore */ }
             sanottsEngine?.stop()
             tts = null
@@ -4186,6 +4188,21 @@ class GadgetRuntime(private val appContext: Context) {
      */
     private var ttsInitWatchdog: Runnable? = null
     private var ttsFallbackFor: String? = null
+    /**
+     * Pending manual TTS maintenance result (record 121):
+     * "reconnect" or "refresh_voices" plus the UI callback
+     * to report to, set when the owner taps the settings
+     * action and completed by onInit (success, possibly
+     * via the record-110 fallback) or by the no-fallback
+     * init failure. A second tap replaces the first.
+     * Guarded by ttsLock; the callback only posts to the
+     * UI thread, so invoking it under the lock is safe.
+     */
+    private var ttsManualPending: Pair<String, (String) -> Unit>? =
+        null
+    /** Voice list before a manual refresh, restored on failure. */
+    private var ttsManualPrevVoices:
+        Pair<List<String>, Boolean>? = null
     /** Sequential reply speech (0.13.7); see SpeechQueue. */
     private val speechQueue = SpeechQueue()
     private val speechSeq = java.util.concurrent.atomic.AtomicLong(0)
@@ -4849,6 +4866,162 @@ class GadgetRuntime(private val appContext: Context) {
         return jaVoiceNames
     }
 
+    /** Settings summary for TTS maintenance (record 121). */
+    fun ttsMaintenanceSummary(): String = synchronized(ttsLock) {
+        SystemTtsPrefs.maintenanceSummary(
+            systemTtsEngineName, ttsReady,
+            jaVoiceNames.size, jaVoicesKnown
+        )
+    }
+
+    /**
+     * Manual system-TTS reconnect (record 121): the owner
+     * can now add voice models to chibi-tts casually and
+     * wants to pick them up without restarting the
+     * service. Tears the bound engine down and binds the
+     * current preferred engine fresh (forceCreate, so it
+     * also works while sanoTTS is selected — the system
+     * voice list still refreshes), reusing the issue-#1
+     * rebind: an active system utterance restarts from
+     * the beginning, waiting speech is kept, and a
+     * force-stopped preferred engine still falls back via
+     * the record-110 init watchdog. [onResult] gets one
+     * human-readable line on init success/failure.
+     */
+    fun reconnectSystemTtsManually(onResult: (String) -> Unit) {
+        synchronized(ttsLock) {
+            log(
+                "memo: TTS manual reconnect requested " +
+                    "(engine=${systemTtsEngineName ?: "none"}, " +
+                    "ready=$ttsReady, " +
+                    "waiting=${speechQueue.waitingCount()})"
+            )
+            ttsManualPending = "reconnect" to onResult
+            ttsManualPrevVoices = null
+            // The rebind binds whatever is preferred now;
+            // refresh the tracker baseline so the observer
+            // does not immediately rebind a second time.
+            defaultSynthTracker.observe(readDefaultSynth())
+            rebindSystemTtsLocked(
+                "manual reconnect",
+                restartActive = true, forceCreate = true
+            )
+        }
+    }
+
+    /**
+     * Manual voice-list refresh (record 121): re-query
+     * the bound engine's voices so a voice model added
+     * to chibi-tts shows up in the settings voice list
+     * (and can be auditioned there) without a reconnect.
+     * When no engine is ready yet, initialization is
+     * kicked off and the result reports from onInit. A
+     * failed query keeps the previous list.
+     */
+    fun refreshTtsVoicesManually(onResult: (String) -> Unit) {
+        synchronized(ttsLock) {
+            val engine = tts
+            if (engine == null || !ttsReady) {
+                log(
+                    "memo: TTS manual voice refresh: engine " +
+                        "not ready, initializing"
+                )
+                ttsManualPending = "refresh_voices" to onResult
+                ttsManualPrevVoices = jaVoiceNames to jaVoicesKnown
+                defaultSynthTracker.observe(readDefaultSynth())
+                if (engine == null) {
+                    ensureSystemTtsLocked()
+                }
+                // Init already in flight: onInit completes
+                // the pending result (watchdog/fallback
+                // included).
+                return
+            }
+            val fetched = try {
+                engine.voices?.let { voices ->
+                    SystemTtsPrefs.jaVoiceNames(
+                        voices.map {
+                            it.name to it.locale?.language
+                        }
+                    )
+                }
+            } catch (e: Exception) {
+                log("memo: TTS voices query failed: ${e.message}")
+                null
+            }
+            val outcome = SystemTtsPrefs.voiceRefreshOutcome(
+                fetched, jaVoiceNames, jaVoicesKnown
+            )
+            jaVoiceNames = outcome.names
+            jaVoicesKnown = outcome.known
+            if (outcome.success) {
+                // Re-apply tuning so a stored voice that
+                // just appeared (or vanished) takes effect.
+                applySystemTtsTuningLocked(engine)
+            }
+            val msg = SystemTtsPrefs.voiceRefreshMessage(
+                outcome, systemTtsEngineName
+            )
+            log(
+                "memo: TTS manual voice refresh " +
+                    "success=${outcome.success} " +
+                    "engine=${systemTtsEngineName ?: "?"} " +
+                    "jaVoices=${outcome.names.size}"
+            )
+            onResult(msg)
+        }
+    }
+
+    /**
+     * Complete a pending manual maintenance result
+     * (record 121). Caller holds ttsLock. [fallback]
+     * marks init success on a non-preferred engine.
+     */
+    private fun completeTtsManualLocked(
+        success: Boolean, fallback: Boolean
+    ) {
+        val pending = ttsManualPending ?: return
+        ttsManualPending = null
+        val prev = ttsManualPrevVoices
+        ttsManualPrevVoices = null
+        if (!success && pending.first == "refresh_voices" &&
+            prev != null
+        ) {
+            // Init failure cleared the cache; a failed
+            // refresh keeps the previous list (record 121).
+            jaVoiceNames = prev.first
+            jaVoicesKnown = prev.second
+        }
+        val msg = when {
+            !success && pending.first == "reconnect" ->
+                SystemTtsPrefs.reconnectFailureMessage()
+            !success -> SystemTtsPrefs.voiceRefreshMessage(
+                SystemTtsPrefs.voiceRefreshOutcome(
+                    null, jaVoiceNames, jaVoicesKnown
+                ),
+                systemTtsEngineName
+            )
+            pending.first == "reconnect" ->
+                SystemTtsPrefs.reconnectMessage(
+                    systemTtsEngineName, jaVoiceNames.size,
+                    fallback
+                )
+            else -> SystemTtsPrefs.voiceRefreshMessage(
+                SystemTtsPrefs.VoiceRefreshOutcome(
+                    jaVoiceNames, known = true, success = true
+                ),
+                systemTtsEngineName
+            )
+        }
+        log(
+            "memo: TTS manual ${pending.first} " +
+                "success=$success fallback=$fallback " +
+                "engine=${systemTtsEngineName ?: "none"} " +
+                "jaVoices=${jaVoiceNames.size}"
+        )
+        pending.second(msg)
+    }
+
     /** Select a system voice (null = engine default). */
     fun setTtsVoice(name: String?) {
         uiPrefs().edit().putString("tts_voice_name", name ?: "").apply()
@@ -4902,10 +5075,11 @@ class GadgetRuntime(private val appContext: Context) {
         } catch (e: Exception) {
             null
         }
-        val jaNames = voices
-            ?.filter { it.locale?.language == "ja" }
-            ?.map { it.name }
-            ?: emptyList()
+        val jaNames = voices?.let {
+            SystemTtsPrefs.jaVoiceNames(
+                it.map { v -> v.name to v.locale?.language }
+            )
+        } ?: emptyList()
         when (SystemTtsPrefs.voiceAction(wanted, jaNames)) {
             SystemTtsPrefs.VoiceAction.NAMED -> {
                 val voice = voices?.firstOrNull {
@@ -5341,7 +5515,8 @@ class GadgetRuntime(private val appContext: Context) {
      * which binds the new preferred engine then.
      */
     private fun rebindSystemTtsLocked(
-        reason: String, restartActive: Boolean
+        reason: String, restartActive: Boolean,
+        forceCreate: Boolean = false
     ) {
         val old = tts
         val systemSelected =
@@ -5360,8 +5535,13 @@ class GadgetRuntime(private val appContext: Context) {
                 speechWatchdog = null
             }
         }
-        val create = systemSelected && (old != null ||
-            requeued != null || speechQueue.waitingCount() > 0)
+        // forceCreate (manual reconnect, record 121):
+        // bind a fresh engine even with sanoTTS selected
+        // or nothing waiting, so the result is observable
+        // and the voice list refreshes.
+        val create = forceCreate || (systemSelected &&
+            (old != null || requeued != null ||
+                speechQueue.waitingCount() > 0))
         // A rebind (synth switch or speak error) retries
         // the preferred engine from scratch (record 110):
         // any init watchdog on the old instance and any
@@ -5569,6 +5749,7 @@ class GadgetRuntime(private val appContext: Context) {
             "memo: TTS init failed with no fallback; " +
                 "dropped $n queued, will retry on next reply"
         )
+        completeTtsManualLocked(success = false, fallback = false)
         updateSpeakingFace()
     }
 
@@ -5624,11 +5805,11 @@ class GadgetRuntime(private val appContext: Context) {
         // the full list once: which voice is actually in use
         // was unanswerable from logs before (0.17.1).
         jaVoiceNames = try {
-            created.voices
-                ?.filter { it.locale?.language == "ja" }
-                ?.map { it.name }
-                ?.distinct()?.sorted()
-                ?: emptyList()
+            created.voices?.let { voices ->
+                SystemTtsPrefs.jaVoiceNames(
+                    voices.map { it.name to it.locale?.language }
+                )
+            } ?: emptyList()
         } catch (e: Exception) {
             log("memo: TTS voices query failed: ${e.message}")
             emptyList()
@@ -5653,6 +5834,9 @@ class GadgetRuntime(private val appContext: Context) {
             )
         }
         pumpSpeechQueueLocked()
+        completeTtsManualLocked(
+            success = true, fallback = engineOverride != null
+        )
     }
 
     /** Submit the next queued utterance if the engine is idle. Caller holds ttsLock. */

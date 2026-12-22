@@ -508,6 +508,23 @@ fun main() {
             SettingChoiceRows.bubbleTimeout(10)
                 .first { it.selected }.value == "10" &&
             !SettingChoiceKind.BUBBLE_TIMEOUT.stayOpen)
+        // Manual TTS maintenance (0.20.18, record 121):
+        // action rows, none checked, list stays open so
+        // the result and refreshed status are visible.
+        check("tts maintenance kind stays open",
+            SettingChoiceKind.TTS_MAINTENANCE.stayOpen &&
+            SettingChoiceKind.TTS_MAINTENANCE.titleJa ==
+                "TTS再接続・音声リスト")
+        check("tts maintenance rows",
+            SettingChoiceRows.ttsMaintenance(
+                "jp.poi.chibitts・声3件"
+            ).let { rows ->
+                rows.size == 2 &&
+                    rows.none { it.selected } &&
+                    rows[0].value == "reconnect" &&
+                    rows[0].subtitle.contains("声3件") &&
+                    rows[1].value == "refresh_voices"
+            })
         check("main screen centered mode",
             MainScreenMode.centered(AvatarState.IDLE, false, false) &&
             MainScreenMode.centered(AvatarState.DARK, false, false) &&

@@ -2361,7 +2361,7 @@ class WifiSession(
         private const val VM_FILE_TIMEOUT_MS = 15_000L
         // Kept in step with GadgetRuntime.VERSION by hand (this
         // file stays Android-free for the JVM tests).
-        private const val USER_AGENT = "atomgadget/0.20.17 (Unihertz Atom; Android 9)"
+        private const val USER_AGENT = "atomgadget/0.20.18 (Unihertz Atom; Android 9)"
         private const val PING_INTERVAL_MS = 20_000L
         private const val MAX_REDIRECTS = 5
         private const val MAX_CONTROL_MESSAGE_BYTES = 256 * 1024

@@ -562,6 +562,13 @@ enum class SettingChoiceKind(
     TTS_VOICE("システム声", true),
     TTS_PITCH("声の高さ", true),
     TTS_RATE("読み上げ速度", true),
+    // Manual system-TTS maintenance (0.20.18, record
+    // 121): reconnect the engine / refetch its voice
+    // list on demand, for when the automatic rebind
+    // (issue #1) and init-timeout fallback (record 110)
+    // are not enough. Stays open so the result (Toast)
+    // and the refreshed status subtitle are visible.
+    TTS_MAINTENANCE("TTS再接続・音声リスト", true),
     // ON/OFF rows that used to toggle on the settings row
     // itself (0.18.25, record 87): a scroll mis-tap could
     // silently flip them (the upside-down setting was
@@ -706,6 +713,28 @@ object SettingChoiceRows {
             )
         }
     }
+
+    /**
+     * Manual TTS maintenance actions (record 121): two
+     * honest action rows like wifiSession, neither
+     * checked (they are verbs, not a state). [status] is
+     * the current engine/voice summary shown under the
+     * reconnect row so the effect is visible after the
+     * list rebuilds.
+     */
+    fun ttsMaintenance(status: String): List<SettingChoiceRow> =
+        listOf(
+            SettingChoiceRow(
+                "TTSエンジンを再接続する",
+                "現在: $status",
+                false, "reconnect"
+            ),
+            SettingChoiceRow(
+                "音声リストを再取得する",
+                "エンジンの声一覧を取り直して「システム声」に反映",
+                false, "refresh_voices"
+            )
+        )
 
     fun btShutterWake(
         current: BtShutter.WakeMode

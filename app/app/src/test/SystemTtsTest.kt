@@ -178,6 +178,81 @@ fun main() {
         SystemTtsPrefs.utteranceWatchdogMs(100, Float.NaN) ==
             SystemTtsPrefs.utteranceWatchdogMs(100, 1.0f))
 
+    // Manual maintenance (record 121): ja voice extraction,
+    // refresh outcome (failure keeps the previous list),
+    // status summary and result messages.
+    check("ja voice names filter/distinct/sort",
+        SystemTtsPrefs.jaVoiceNames(listOf(
+            "ja-jp-x-jac" to "ja",
+            "en-us-x-sfg" to "en",
+            "ja-jp-x-jad" to "ja",
+            "ja-jp-x-jac" to "ja",
+            "no-locale" to null
+        )) == listOf("ja-jp-x-jac", "ja-jp-x-jad"))
+    check("ja voice names empty",
+        SystemTtsPrefs.jaVoiceNames(emptyList()).isEmpty())
+    val refreshOk = SystemTtsPrefs.voiceRefreshOutcome(
+        listOf("a", "b", "c"), listOf("a"), previousKnown = true
+    )
+    check("voice refresh success replaces",
+        refreshOk.success && refreshOk.known &&
+            refreshOk.names == listOf("a", "b", "c"))
+    val refreshEmpty = SystemTtsPrefs.voiceRefreshOutcome(
+        emptyList(), listOf("a"), previousKnown = true
+    )
+    check("voice refresh empty is success",
+        refreshEmpty.success && refreshEmpty.known &&
+            refreshEmpty.names.isEmpty())
+    val refreshFail = SystemTtsPrefs.voiceRefreshOutcome(
+        null, listOf("a", "b"), previousKnown = true
+    )
+    check("voice refresh failure keeps previous",
+        !refreshFail.success && refreshFail.known &&
+            refreshFail.names == listOf("a", "b"))
+    val refreshFailUnknown = SystemTtsPrefs.voiceRefreshOutcome(
+        null, emptyList(), previousKnown = false
+    )
+    check("voice refresh failure stays unknown",
+        !refreshFailUnknown.success && !refreshFailUnknown.known)
+    check("maintenance summary unbound",
+        SystemTtsPrefs.maintenanceSummary(
+            null, ready = false, 0, voicesKnown = false
+        ) == "未接続")
+    check("maintenance summary connecting",
+        SystemTtsPrefs.maintenanceSummary(
+            "jp.poi.chibitts", ready = false, 0,
+            voicesKnown = false
+        ) == "接続中…")
+    check("maintenance summary ready",
+        SystemTtsPrefs.maintenanceSummary(
+            "jp.poi.chibitts", ready = true, 3,
+            voicesKnown = true
+        ) == "jp.poi.chibitts・声3件")
+    check("maintenance summary voices unknown",
+        SystemTtsPrefs.maintenanceSummary(
+            "jp.poi.chibitts", ready = true, 0,
+            voicesKnown = false
+        ) == "jp.poi.chibitts・声未取得")
+    check("reconnect message",
+        SystemTtsPrefs.reconnectMessage(
+            "jp.poi.chibitts", 3, fallback = false
+        ).contains("再接続しました") &&
+            SystemTtsPrefs.reconnectMessage(
+                "jp.poi.chibitts", 3, fallback = false
+            ).contains("声3件"))
+    check("reconnect fallback message",
+        SystemTtsPrefs.reconnectMessage(
+            "com.google.android.tts", 5, fallback = true
+        ).contains("優先エンジンが応答しないため"))
+    check("voice refresh message success",
+        SystemTtsPrefs.voiceRefreshMessage(
+            refreshOk, "jp.poi.chibitts"
+        ).contains("声3件"))
+    check("voice refresh message failure keeps",
+        SystemTtsPrefs.voiceRefreshMessage(
+            refreshFail, "jp.poi.chibitts"
+        ).contains("既存の一覧（声2件）を保持"))
+
     println("system-tts: $checks checks, failures=$failures")
     if (failures > 0) kotlin.system.exitProcess(1)
 }
