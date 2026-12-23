@@ -156,6 +156,36 @@ fun main() {
             AvatarState.IDLE, t0 + 300_000L, t0,
             alarmRinging = false))
 
+    // Screensaver delay setting (record 122).
+    check("screensaver delay normalize/labels",
+        ScreensaverDelay.normalize(30) == 30 &&
+        ScreensaverDelay.normalize(45) == 120 &&
+        ScreensaverDelay.normalize(0) == 0 &&
+        ScreensaverDelay.labelJa(30) == "30秒" &&
+        ScreensaverDelay.labelJa(60) == "1分" &&
+        ScreensaverDelay.labelJa(120) == "2分" &&
+        ScreensaverDelay.labelJa(600) == "10分" &&
+        ScreensaverDelay.labelJa(0) == "なし")
+    check("screensaver custom delay",
+        ScreensaverPolicy.shouldShow(
+            AvatarState.IDLE, t0 + 30_000L, t0, delaySec = 30) &&
+        !ScreensaverPolicy.shouldShow(
+            AvatarState.IDLE, t0 + 29_999L, t0, delaySec = 30) &&
+        !ScreensaverPolicy.shouldShow(
+            AvatarState.IDLE, t0 + 300_000L, t0, delaySec = 600))
+    check("screensaver never when delay 0",
+        !ScreensaverPolicy.shouldShow(
+            AvatarState.IDLE, t0 + 3_600_000L, t0, delaySec = 0) &&
+        !ScreensaverPolicy.shouldShow(
+            AvatarState.WORKING, t0 + 3_600_000L, t0, delaySec = 0))
+    check("screensaver delay rows one selected",
+        SettingChoiceRows.screensaverDelay(300).let { rows ->
+            rows.size == 6 &&
+            rows.count { it.selected } == 1 &&
+            rows.first { it.selected }.value == "300" &&
+            rows.first { it.selected }.title == "5分"
+        })
+
     // Waking override.
     check("waking overrides idle",
         WakingPolicy.effectiveState(AvatarState.IDLE, 100L, 3000L) ==

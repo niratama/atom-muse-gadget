@@ -222,8 +222,12 @@ object ScreensaverPolicy {
         state: AvatarState,
         nowMs: Long,
         lastInteractionMs: Long,
-        alarmRinging: Boolean = false
+        alarmRinging: Boolean = false,
+        delaySec: Int = ScreensaverDelay.DEFAULT_SEC
     ): Boolean {
+        // Record 122: configurable delay; 0 = never start.
+        val delay = ScreensaverDelay.normalize(delaySec)
+        if (delay == 0) return false
         // Record 83 #15: the ring timeout (5 min) is
         // longer than the idle delay (2 min), so without
         // this exclusion the screensaver dimmed over the
@@ -233,7 +237,25 @@ object ScreensaverPolicy {
         val quiet = state == AvatarState.IDLE ||
             state == AvatarState.DARK ||
             state == AvatarState.WORKING
-        return quiet && nowMs - lastInteractionMs >= IDLE_AFTER_MS
+        return quiet && nowMs - lastInteractionMs >= delay * 1000L
+    }
+}
+
+/**
+ * Screensaver start delay (0.20.19, record 122): how long
+ * without interaction before the clock screensaver starts.
+ * 0 = never start (the screen then follows the normal
+ * system timeout). Default keeps the old fixed 2 min.
+ */
+object ScreensaverDelay {
+    const val DEFAULT_SEC = 120
+    val CHOICES_SEC = listOf(30, 60, 120, 300, 600, 0)
+    fun normalize(sec: Int): Int =
+        if (sec in CHOICES_SEC) sec else DEFAULT_SEC
+    fun labelJa(sec: Int): String = when (normalize(sec)) {
+        0 -> "なし"
+        30 -> "30秒"
+        else -> "${normalize(sec) / 60}分"
     }
 }
 
@@ -578,6 +600,8 @@ enum class SettingChoiceKind(
     REON_MONITORING("温湿度の監視", false),
     // Bubble auto-hide delay (0.19.0, record 88/89).
     BUBBLE_TIMEOUT("フキダシ表示時間", false),
+    // Screensaver start delay (0.20.19, record 122).
+    SCREENSAVER_DELAY("スクリーンセーバー開始まで", false),
     // BT remote-shutter standby wake lock (0.20.13,
     // record 116): off / USB power only / always.
     BT_SHUTTER_WAKE("リモコンシャッター待機", false),
@@ -781,6 +805,20 @@ object SettingChoiceRows {
                     else -> "操作がなくなってから"
                 },
                 sec == BubbleTimeout.normalize(currentSec),
+                sec.toString()
+            )
+        }
+
+    fun screensaverDelay(currentSec: Int): List<SettingChoiceRow> =
+        ScreensaverDelay.CHOICES_SEC.map { sec ->
+            SettingChoiceRow(
+                ScreensaverDelay.labelJa(sec),
+                when {
+                    sec == ScreensaverDelay.DEFAULT_SEC -> "既定"
+                    sec == 0 -> "時計画面にしない"
+                    else -> "操作がなくなってから"
+                },
+                sec == ScreensaverDelay.normalize(currentSec),
                 sec.toString()
             )
         }

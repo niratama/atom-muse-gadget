@@ -333,6 +333,7 @@ class MainActivity : Activity() {
     private lateinit var cameraButtonCol: LinearLayout
     private lateinit var cameraButtonCircle: FrameLayout
     private lateinit var bubbleTimeoutView: TextView
+    private lateinit var screensaverDelayView: TextView
     /** Chip columns under the main bubble texts (98). */
     private lateinit var userChips: LinearLayout
     private lateinit var replyChips: LinearLayout
@@ -2436,6 +2437,9 @@ class MainActivity : Activity() {
                 )
             SettingChoiceKind.BUBBLE_TIMEOUT ->
                 SettingChoiceRows.bubbleTimeout(bubbleTimeoutSec())
+            SettingChoiceKind.SCREENSAVER_DELAY ->
+                SettingChoiceRows.screensaverDelay(
+                    screensaverDelaySec())
             SettingChoiceKind.BT_SHUTTER_WAKE ->
                 SettingChoiceRows.btShutterWake(btShutterWakeMode())
             SettingChoiceKind.BT_EARPHONE_SWAP ->
@@ -2581,6 +2585,22 @@ class MainActivity : Activity() {
                 refreshBubbleTimeoutSummary()
                 bubbleLastActivityMs =
                     SystemClock.uptimeMillis()
+            }
+            SettingChoiceKind.SCREENSAVER_DELAY -> {
+                uiPrefs().edit().putInt(
+                    "screensaver_delay_sec",
+                    ScreensaverDelay.normalize(
+                        row.value.toIntOrNull()
+                            ?: ScreensaverDelay.DEFAULT_SEC)
+                ).apply()
+                refreshScreensaverDelaySummary()
+                // Immediate effect (record 122): restart the
+                // idle clock from now, and drop a showing
+                // saver when the new delay is "never".
+                noteInteraction()
+                if (screensaverDelaySec() == 0) {
+                    hideScreensaver()
+                }
             }
             SettingChoiceKind.BT_SHUTTER_WAKE ->
                 setBtShutterWakeMode(
@@ -4111,7 +4131,8 @@ class MainActivity : Activity() {
         val should = resumed && screen == Screen.MAIN &&
             ScreensaverPolicy.shouldShow(
                 avatarState, nowMs, lastInteractionMs,
-                alarmRinging = alarmRingingShowing()
+                alarmRinging = alarmRingingShowing(),
+                delaySec = screensaverDelaySec()
             )
         if (should && !screensaverShowing) {
             screensaverShowing = true
@@ -4121,7 +4142,8 @@ class MainActivity : Activity() {
             Log.i("AtomGadget", "ui: screensaver on")
             applyBrightness()
         } else if (!should && screensaverShowing &&
-            (alarmRingingShowing() ||
+            (screensaverDelaySec() == 0 ||
+                alarmRingingShowing() ||
                 (avatarState != AvatarState.IDLE &&
                     avatarState != AvatarState.DARK &&
                     avatarState != AvatarState.WORKING))
@@ -5986,6 +6008,19 @@ class MainActivity : Activity() {
         uiPrefs().getInt(
             "bubble_timeout_sec", BubbleTimeout.DEFAULT_SEC))
 
+    private fun screensaverDelaySec(): Int =
+        ScreensaverDelay.normalize(
+            uiPrefs().getInt(
+                "screensaver_delay_sec",
+                ScreensaverDelay.DEFAULT_SEC))
+
+    private fun refreshScreensaverDelaySummary() {
+        if (::screensaverDelayView.isInitialized) {
+            screensaverDelayView.text =
+                ScreensaverDelay.labelJa(screensaverDelaySec())
+        }
+    }
+
     private fun refreshBubbleTimeoutSummary() {
         if (::bubbleTimeoutView.isInitialized) {
             bubbleTimeoutView.text =
@@ -6403,6 +6438,12 @@ class MainActivity : Activity() {
             BubbleTimeout.labelJa(bubbleTimeoutSec())
         ) {
             showSettingChoice(SettingChoiceKind.BUBBLE_TIMEOUT)
+        }
+        screensaverDelayView = settingRow(
+            list, "スクリーンセーバー開始まで",
+            ScreensaverDelay.labelJa(screensaverDelaySec())
+        ) {
+            showSettingChoice(SettingChoiceKind.SCREENSAVER_DELAY)
         }
         ttsStateView = settingRow(list, "読み上げ（TTS）", "ON") {
             showSettingChoice(SettingChoiceKind.TTS_ENABLED)
