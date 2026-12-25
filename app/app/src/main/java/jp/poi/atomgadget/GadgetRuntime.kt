@@ -1,6 +1,10 @@
 package jp.poi.atomgadget
 
 import android.Manifest
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothGatt
@@ -247,7 +251,19 @@ class GadgetRuntime(private val appContext: Context) {
         private const val CHUNK_MAGIC = 0xFE
         private const val CHUNK_HEADER_BYTES = 3
         private const val MAX_NOTIFY_CHUNK = 160
-        const val VERSION = "0.20.18"
+        const val VERSION = "0.20.22"
+        // Badge LED notification (0.20.21): own channel /
+        // id / request code, distinct from the resident
+        // service notification (id 1, request code 2).
+        // Channel id bumped in 0.20.22: an existing
+        // channel keeps its light colour, so the blue
+        // LED needs a fresh channel to take effect.
+        private const val BADGE_CHANNEL_ID = "chat_badge_blue"
+        private const val BADGE_NOTIFICATION_ID = 4
+        private const val BADGE_REQUEST_CODE = 4
+        // Same blue as the on-screen dot (0.20.22);
+        // was light blue 0xFF33B5E5 in 0.20.21.
+        private const val BADGE_LED_COLOR = ChatBadges.COLOR_ARGB
         const val SIDE_CHAT_LIST_WAIT_MS = 180_000L
         // Linux network.py CURRENT_CONNECTION_LABEL: the dummy
         // wifi_scan entry offered when already online.
@@ -391,6 +407,8 @@ class GadgetRuntime(private val appContext: Context) {
         fun onGeofencesChanged()
         /** Alarm ringing started (entry) / stopped (null). */
         fun onAlarmRinging(entry: Alarm.Entry?)
+        /** Chat badge set changed (0.20.21, stage 3). */
+        fun onBadgesChanged()
     }
 
     @Volatile var uiListener: UiListener? = null
@@ -788,6 +806,10 @@ class GadgetRuntime(private val appContext: Context) {
         registerTtsSynthObserver()
         startHeadset()
         startBtShutter()
+        // Badge LED (0.20.21): re-post / clear the LED
+        // notification from the persisted badge set so a
+        // restart neither loses nor strands it.
+        syncBadgeNotification()
         log(AecProbe.availabilityLog(aecAvailability()))
         log("app started; identity suffix=$suffix name=$deviceName node=$nodeId")
         log("device identity: device_id=$deviceId mac=$macAddress")
@@ -3717,7 +3739,8 @@ class GadgetRuntime(private val appContext: Context) {
                 Geofence.SET_COMMAND to Geofence.setSpec(),
                 Geofence.CANCEL_COMMAND to Geofence.cancelSpec(),
                 Geofence.LIST_COMMAND to Geofence.listSpec(),
-                ReonTag.COMMAND to ReonTag.spec()
+                ReonTag.COMMAND to ReonTag.spec(),
+                ChatBadges.COMMAND to ChatBadges.spec()
             )
         )
     )
@@ -3768,6 +3791,7 @@ class GadgetRuntime(private val appContext: Context) {
             )
         )
         ReonTag.COMMAND -> reonTagRead()
+        ChatBadges.COMMAND -> displayBadge(params)
         else -> null
     }
 
@@ -3828,11 +3852,16 @@ class GadgetRuntime(private val appContext: Context) {
             // submitSend claim the turn, after which the
             // drain posted in parallel, failed, and dropped
             // the whole queue.
+            // A list-request turn ran subscribed to the
+            // dedicated list chat (0.20.20); restore the
+            // conversation subscription before draining
+            // queued items addressed to it.
+            restoreListChatOverride()
             drainSendQueue()
             refreshAvatar()
             scheduleWakeLockRelease()
         },
-        chatSessionId = { sideChatId() },
+        chatSessionId = { effectiveChatId() },
         speakAllReplies = { isSpeakAllRepliesEnabled() },
         log = { msg -> log(msg) }
     )
@@ -4388,6 +4417,8 @@ class GadgetRuntime(private val appContext: Context) {
             notifySendQueue()
         }
         uiPrefs().edit().putString("side_chat_session_id", id).apply()
+        // Opening a chat clears its badge (0.20.21).
+        clearBadgeOnOpen(id)
         synchronized(historyLock) {
             // Invalidate any in-flight history fetch: it belongs
             // to the previous chat and must not overwrite the
@@ -4426,10 +4457,180 @@ class GadgetRuntime(private val appContext: Context) {
             uiPrefs().getString("side_chat_list_json", null)
         )
 
+    // ------------------------------------------------- chat badges (0.20.21)
+    //
+    // Stage 3 of the UI reorganization (record 123/125):
+    // display.badge marks a chat as having moved since
+    // the owner last looked (point only). The set lives
+    // in ui prefs; the LED rides a dedicated low-
+    // importance notification (lights on, no sound) so
+    // it works screen-off without touching the resident
+    // service notification. Vibrate/sound are stored
+    // settings only (dummy) until the silent-mode audio
+    // rework. Logs carry the short id prefix and the
+    // badge count only, never chat names.
+    private val badgeLock = Any()
+
+    /** Current badge set ("" = main chat). */
+    fun chatBadges(): Set<String> = synchronized(badgeLock) {
+        ChatBadges.decodeStored(
+            uiPrefs().getString("chat_badges", null)
+        )
+    }
+
+    private fun saveBadges(badges: Set<String>) {
+        uiPrefs().edit()
+            .putString("chat_badges", ChatBadges.encode(badges))
+            .apply()
+    }
+
+    /** display.badge invoke handler. */
+    private fun displayBadge(
+        params: Map<String, Any?>
+    ): Map<String, Any?> {
+        val request = ChatBadges.parseRequest(params)
+            ?: return linkedMapOf(
+                "ok" to false, "error" to "invalid_params"
+            )
+        val next = synchronized(badgeLock) {
+            val applied = ChatBadges.apply(
+                ChatBadges.decodeStored(
+                    uiPrefs().getString("chat_badges", null)
+                ),
+                request, sideChatId()
+            )
+            saveBadges(applied)
+            applied
+        }
+        log(
+            "mg: display.badge " +
+                (if (request.clear) "clear" else "set") +
+                " chat=" +
+                (if (request.chatId.isEmpty()) "main"
+                 else request.chatId.take(8) + "…") +
+                " badges=${next.size}"
+        )
+        syncBadgeNotification()
+        uiListener?.onBadgesChanged()
+        return linkedMapOf(
+            "ok" to true, "badges" to next.size,
+            "badged" to (request.chatId in next)
+        )
+    }
+
+    /** Opening a chat clears its badge (setSideChatId). */
+    private fun clearBadgeOnOpen(chatId: String) {
+        val changed = synchronized(badgeLock) {
+            val current = ChatBadges.decodeStored(
+                uiPrefs().getString("chat_badges", null)
+            )
+            val next = ChatBadges.clearedOnOpen(current, chatId)
+            if (next != current) {
+                saveBadges(next)
+                true
+            } else false
+        }
+        if (changed) {
+            log(
+                "mg: badge cleared on open chat=" +
+                    (if (chatId.isEmpty()) "main"
+                     else chatId.take(8) + "…")
+            )
+            syncBadgeNotification()
+            uiListener?.onBadgesChanged()
+        }
+    }
+
+    /**
+     * LED notification sync: posted while any badge is
+     * set, cancelled when the set empties. Channel is
+     * low-importance with lights enabled and no sound;
+     * the notification itself carries setLights. Whether
+     * the Atom LED honours colour/pattern and blinks
+     * screen-off is a device check (record 125).
+     */
+    private fun syncBadgeNotification() {
+        try {
+            val mgr = appContext.getSystemService(
+                Context.NOTIFICATION_SERVICE
+            ) as NotificationManager
+            if (chatBadges().isEmpty()) {
+                mgr.cancel(BADGE_NOTIFICATION_ID)
+                return
+            }
+            if (mgr.getNotificationChannel(
+                    BADGE_CHANNEL_ID
+                ) == null
+            ) {
+                mgr.createNotificationChannel(
+                    NotificationChannel(
+                        BADGE_CHANNEL_ID,
+                        "チャットの新着",
+                        NotificationManager.IMPORTANCE_LOW
+                    ).apply {
+                        description =
+                            "サイドチャットの新着バッジ（LED）"
+                        enableLights(true)
+                        lightColor = BADGE_LED_COLOR
+                        setSound(null, null)
+                        enableVibration(false)
+                        setShowBadge(false)
+                    }
+                )
+            }
+            val open = PendingIntent.getActivity(
+                appContext, BADGE_REQUEST_CODE,
+                Intent(appContext, MainActivity::class.java),
+                PendingIntent.FLAG_UPDATE_CURRENT or
+                    PendingIntent.FLAG_IMMUTABLE
+            )
+            val notification = Notification.Builder(
+                appContext, BADGE_CHANNEL_ID
+            )
+                .setSmallIcon(
+                    android.R.drawable.stat_notify_chat
+                )
+                .setContentTitle("チャットに新着があります")
+                .setContentText(
+                    "左フリックの一覧で点の付いた" +
+                        "チャットを開くと消えます"
+                )
+                .setContentIntent(open)
+                .setOngoing(true)
+                .setLights(BADGE_LED_COLOR, 1000, 2000)
+                .build()
+            mgr.notify(BADGE_NOTIFICATION_ID, notification)
+        } catch (e: Exception) {
+            log("mg: badge LED sync failed: ${e.message}")
+        }
+    }
+
     // Deadline for the pending list-request reply (0.14.4);
     // 0 = none. The next presented reply inside the window
     // is parsed as the list instead of shown/spoken raw.
     @Volatile private var sideChatListPendingUntilMs = 0L
+
+    /**
+     * True while a list-request turn runs (0.20.20): the
+     * subscription (and only it — the persisted target
+     * chat is untouched) points at the dedicated list
+     * chat so its large JSON reply neither pollutes the
+     * conversation chat nor needs showing/speaking.
+     * Restored at turn end, before the queue drains.
+     */
+    @Volatile private var listChatOverride = false
+
+    /** Subscription target: list chat during a list turn. */
+    private fun effectiveChatId(): String =
+        if (listChatOverride) SideChatList.LIST_CHAT_ID
+        else sideChatId()
+
+    private fun restoreListChatOverride() {
+        if (!listChatOverride) return
+        listChatOverride = false
+        log("chat: list chat override restored")
+        wifiSession.reconnectSubscribe("list request done")
+    }
 
     // ------------------------------------------------- send queue (0.15.4)
     //
@@ -4572,27 +4773,48 @@ class GadgetRuntime(private val appContext: Context) {
     }
 
     /**
-     * Ask Muse for the side-chat list (0.14.4): posts
-     * SideChatList.PROMPT as a text turn in the current
-     * chat (the subscription must match the reply's chat).
-     * Queued behind an in-flight turn (0.15.4); the reply
-     * window arms when it actually sends. False only when
-     * refused (queue full / session down while idle).
+     * Ask Muse for the side-chat list (0.14.4; dedicated
+     * list chat since 0.20.20, record 124): posts
+     * SideChatList.PROMPT as a text turn in the dedicated
+     * list chat, temporarily retargeting the subscription
+     * there so the reply is captured; restored at turn
+     * end. Only while idle — retargeting mid-turn would
+     * lose the running turn's reply, and queueing behind
+     * it would hold the override across other chats'
+     * turns. False when busy / already requesting /
+     * session down. Socket writes run on a worker thread
+     * (the caller is the settings/chats UI).
      */
     fun requestSideChatList(): Boolean {
-        val result = submitSend(
-            SendQueue.Item(
-                SendQueue.Kind.TEXT,
-                text = SideChatList.PROMPT,
-                sideChatListRequest = true,
-                sessionId = sideChatId()
-            )
-        )
-        if (result == SubmitResult.SENT) {
-            log("chat: side chat list requested")
-            updateStatus("サイドチャット一覧を依頼中…")
+        if (listChatOverride || memoTurnInFlight ||
+            sendQueueCount() > 0 || !wifiSession.isUp()
+        ) {
+            return false
         }
-        return result != SubmitResult.REFUSED
+        listChatOverride = true
+        Thread({
+            wifiSession.reconnectSubscribe("list request")
+            val result = submitSend(
+                SendQueue.Item(
+                    SendQueue.Kind.TEXT,
+                    text = SideChatList.PROMPT,
+                    sideChatListRequest = true,
+                    sessionId = SideChatList.LIST_CHAT_ID
+                )
+            )
+            if (result == SubmitResult.SENT) {
+                log("chat: side chat list requested (dedicated chat)")
+                updateStatus("サイドチャット一覧を依頼中…")
+            } else {
+                // No turn will end to restore the override.
+                sideChatListPendingUntilMs = 0L
+                restoreListChatOverride()
+            }
+        }, "side-chat-list-request").also {
+            it.isDaemon = true
+            it.start()
+        }
+        return true
     }
 
     /**
@@ -4652,6 +4874,10 @@ class GadgetRuntime(private val appContext: Context) {
      * local history (fallback). Counts only in the log.
      */
     fun refreshChatHistory(reason: String) {
+        // During a list turn the fetch would read the
+        // dedicated chat's history into the current
+        // chat's store (0.20.20).
+        if (listChatOverride) return
         val targetChatId: String
         val generation: Long
         synchronized(historyLock) {
@@ -5197,6 +5423,10 @@ class GadgetRuntime(private val appContext: Context) {
      * Length-only log, never the content.
      */
     private fun applyTranscript(text: String) {
+        // List-request prompt is machinery (0.20.20).
+        if (sideChatListPendingUntilMs > 0L &&
+            System.currentTimeMillis() <= sideChatListPendingUntilMs
+        ) return
         if (text.isEmpty() || text == lastTranscriptText) return
         lastTranscriptText = text
         log("ui: transcript updated (len=${text.length})")
@@ -5259,11 +5489,11 @@ class GadgetRuntime(private val appContext: Context) {
         // applyTranscript when it already arrived early.
         // UiListener.onReply keeps its single-text signature.
         userText?.let { applyTranscript(it) }
-        // Side-chat list import (0.14.4): the reply to our
-        // list request is JSON machinery, not conversation —
-        // store it, present a one-line summary, skip history
-        // and raw-JSON TTS. Parse failure falls through to
-        // normal presentation so nothing is swallowed.
+        // Side-chat list import (0.14.4; dedicated chat
+        // 0.20.20): the reply is JSON machinery, not
+        // conversation — store it, skip history, bubble
+        // and TTS entirely. Parse failure is suppressed
+        // too, with a status line.
         if (sideChatListPendingUntilMs > 0L &&
             System.currentTimeMillis() <= sideChatListPendingUntilMs
         ) {
@@ -5282,21 +5512,22 @@ class GadgetRuntime(private val appContext: Context) {
                     )
                     .apply()
                 log("chat: side chat list imported entries=${entries.size}")
-                val summary =
-                    "サイドチャット一覧を更新しました（${entries.size}件）"
-                lastReplyText = summary
-                uiListener?.onReply(summary)
+                // Import only (0.20.20): no bubble, no TTS;
+                // the chats page rebuilds in place.
                 uiListener?.onSideChatListUpdated()
-                updateStatus("返信受信")
-                wakeScreenBriefly()
-                speakReply(summary)
+                updateStatus(
+                    "サイドチャット一覧を更新しました（${entries.size}件）"
+                )
                 return
             }
+            // Unparseable machinery reply: suppress rather
+            // than show/speak raw JSON (0.20.20).
             log(
                 "chat: reply inside list window unparseable " +
-                    "(len=${text.length}); window kept, " +
-                    "presenting normally"
+                    "(len=${text.length}); suppressed"
             )
+            updateStatus("サイドチャット一覧の取得に失敗しました")
+            return
         }
         // Embed tokens ([[hatch_widget:...]]) are chat-UI
         // machinery: never shown or spoken (0.13.6). A reply

@@ -188,9 +188,11 @@ import java.util.Locale
  */
 class MainActivity : Activity() {
 
+    // Pages since 0.20.20 (record 124): CHATS | MAIN |
+    // MENU; SETTINGS and the lists are overlays.
     private enum class Screen {
-        MENU, MAIN, HISTORY, SETTINGS, LOG, CAMERA,
-        CHAT_PICKER, NFC_LIST, SETTING_CHOICE, TOKEN_INPUT,
+        CHATS, MAIN, MENU, HISTORY, SETTINGS, LOG, CAMERA,
+        NFC_LIST, SETTING_CHOICE, TOKEN_INPUT,
         GEOFENCE_LIST, ALARM_LIST, REON_SCAN, VM_IMAGE,
         MEDIA_VIEWER
     }
@@ -199,14 +201,16 @@ class MainActivity : Activity() {
     // tap gate (record 83 #19).
     @Volatile private var screen = Screen.MAIN
     /** Page a full-screen list overlay returns to (0.18.9):
-     *  the picker opens from menu or settings, NFC from
-     *  settings. Header back and system back both use it. */
+     *  NFC / choice / token / REON / VM image from settings,
+     *  geofence / alarm from the menu page (0.20.20).
+     *  Header back and system back both use it. */
     private var listReturnScreen = Screen.MAIN
-    private lateinit var menuView: View
+    private lateinit var chatsView: View
+    private lateinit var chatsList: LinearLayout
+    private lateinit var chatsScroll: ScrollView
     private lateinit var mainView: View
-    private lateinit var chatPickerView: View
-    private lateinit var chatPickerList: LinearLayout
-    private lateinit var chatPickerScroll: ScrollView
+    private lateinit var menuView: View
+    private lateinit var menuList: LinearLayout
     private lateinit var nfcListView: View
     private lateinit var nfcList: LinearLayout
     private lateinit var nfcListScroll: ScrollView
@@ -334,6 +338,9 @@ class MainActivity : Activity() {
     private lateinit var cameraButtonCircle: FrameLayout
     private lateinit var bubbleTimeoutView: TextView
     private lateinit var screensaverDelayView: TextView
+    private lateinit var chatNameHeaderView: TextView
+    private lateinit var chatNameHeaderSettingView: TextView
+    private lateinit var badgeAlertView: TextView
     /** Chip columns under the main bubble texts (98). */
     private lateinit var userChips: LinearLayout
     private lateinit var replyChips: LinearLayout
@@ -372,7 +379,6 @@ class MainActivity : Activity() {
     private lateinit var headsetConnView: TextView
     private lateinit var accessibilityStateView: TextView
     private lateinit var replyFontSizeView: TextView
-    private lateinit var sideChatView: TextView
     private lateinit var ttsStateView: TextView
     private lateinit var speakAllStateView: TextView
     private lateinit var ttsEngineView: TextView
@@ -381,8 +387,6 @@ class MainActivity : Activity() {
     private lateinit var ttsRateView: TextView
     private lateinit var ttsMaintenanceView: TextView
     private lateinit var nfcStateView: TextView
-    private lateinit var geofenceStateView: TextView
-    private lateinit var alarmStateView: TextView
     private lateinit var serviceStateView: TextView
     private lateinit var btShutterStateView: TextView
     private lateinit var btEarphoneSwapView: TextView
@@ -620,7 +624,6 @@ class MainActivity : Activity() {
             setAvatar(rt.avatarState)
             setConfirmEnabled(rt.confirmEnabled)
             refreshTtsUi()
-            refreshAlarmSummary()
             // Alarm launch handled: drop the extra so a
             // later resume (or a manual service stop)
             // does not restart the service for a stale
@@ -717,24 +720,29 @@ class MainActivity : Activity() {
             if (screen == Screen.HISTORY) rebuildHistory()
         }
         override fun onSideChatListUpdated() = runOnUiThread {
-            refreshSideChatSummary()
-            // A refresh requested from the picker lands while
-            // it may still be open; rebuild in place (0.18.9).
-            if (screen == Screen.CHAT_PICKER) rebuildChatPicker()
+            // A refresh requested from the chats page lands
+            // while it may still be open; rebuild in place.
+            if (screen == Screen.CHATS) rebuildChatList()
         }
         override fun onSendQueueChanged(count: Int) = runOnUiThread {
             sendQueueCount = count
             updateStateLabel(avatarState)
         }
         override fun onAlarmsChanged() = runOnUiThread {
-            refreshAlarmSummary()
+            if (screen == Screen.MENU) rebuildMenu()
             if (screen == Screen.ALARM_LIST) rebuildAlarmList()
         }
         override fun onGeofencesChanged() = runOnUiThread {
-            refreshGeofenceSummary()
+            if (screen == Screen.MENU) rebuildMenu()
             if (screen == Screen.GEOFENCE_LIST) {
                 rebuildGeofenceList()
             }
+        }
+        override fun onBadgesChanged() = runOnUiThread {
+            // Badge set changed (0.20.21): refresh the
+            // list dots/order and the page-marker dot.
+            if (screen == Screen.CHATS) rebuildChatList()
+            refreshPageDots()
         }
         override fun onAlarmRinging(entry: Alarm.Entry?) =
             runOnUiThread { showAlarmRinging(entry) }
@@ -758,8 +766,8 @@ class MainActivity : Activity() {
                 dismissAllDialogs()
             }
             if (active && !voiceRecording &&
-                (screen == Screen.MENU || screen == Screen.SETTINGS ||
-                    screen == Screen.CHAT_PICKER ||
+                (screen == Screen.CHATS || screen == Screen.MENU ||
+                    screen == Screen.SETTINGS ||
                     screen == Screen.NFC_LIST ||
                     screen == Screen.GEOFENCE_LIST ||
                     screen == Screen.ALARM_LIST ||
@@ -1063,7 +1071,6 @@ class MainActivity : Activity() {
         refreshLocationState()
         refreshTtsUi()
         refreshNfcSummary()
-        refreshGeofenceSummary()
         refreshReonSummary()
         refreshBtShutterSummary()
         if (screen == Screen.CAMERA) startCameraIfReady()
@@ -1762,7 +1769,7 @@ class MainActivity : Activity() {
                     .apply()
             }
         }
-        refreshGeofenceSummary()
+        if (screen == Screen.MENU) rebuildMenu()
         if (::geofenceList.isInitialized &&
             screen == Screen.GEOFENCE_LIST
         ) {
@@ -1771,15 +1778,9 @@ class MainActivity : Activity() {
         return updated
     }
 
-    private fun refreshGeofenceSummary() {
-        if (!::geofenceStateView.isInitialized) return
-        geofenceStateView.text =
-            Geofence.summary(geofenceEntries())
-    }
-
-    /** Settings > エリアリマインダー: full-screen list. */
+    /** Menu > エリアリマインダー: full-screen list. */
     private fun showGeofenceList() {
-        listReturnScreen = Screen.SETTINGS
+        listReturnScreen = Screen.MENU
         showScreen(Screen.GEOFENCE_LIST)
     }
 
@@ -1833,15 +1834,9 @@ class MainActivity : Activity() {
         return { ms -> fmt.format(Date(ms)) }
     }
 
-    private fun refreshAlarmSummary() {
-        if (!::alarmStateView.isInitialized) return
-        alarmStateView.text =
-            Alarm.summary(alarmEntries(), alarmTimeFormat())
-    }
-
-    /** Settings > アラーム: full-screen list. */
+    /** Menu > アラーム: full-screen list. */
     private fun showAlarmList() {
-        listReturnScreen = Screen.SETTINGS
+        listReturnScreen = Screen.MENU
         showScreen(Screen.ALARM_LIST)
     }
 
@@ -1900,7 +1895,6 @@ class MainActivity : Activity() {
                             this, "アラームを取消しました",
                             Toast.LENGTH_SHORT
                         ).show()
-                        refreshAlarmSummary()
                         rebuildAlarmList()
                     }
                     .setNegativeButton("戻る", null)
@@ -2446,6 +2440,11 @@ class MainActivity : Activity() {
                 SettingChoiceRows.btEarphoneSwap(
                     btEarphoneSwapped()
                 )
+            SettingChoiceKind.CHAT_NAME_HEADER ->
+                SettingChoiceRows.chatNameHeader(
+                    chatNameHeaderEnabled())
+            SettingChoiceKind.BADGE_ALERT ->
+                SettingChoiceRows.badgeAlert(badgeAlertMode())
         }
         for (row in rows) {
             settingChoiceList.addView(listRow(
@@ -2608,6 +2607,23 @@ class MainActivity : Activity() {
                 )
             SettingChoiceKind.BT_EARPHONE_SWAP ->
                 setBtEarphoneSwapped(row.value == "swapped")
+            SettingChoiceKind.CHAT_NAME_HEADER -> {
+                uiPrefs().edit().putBoolean(
+                    "chat_name_header", row.value == "on"
+                ).apply()
+                refreshChatNameHeaderSetting()
+                refreshChatNameHeader()
+            }
+            SettingChoiceKind.BADGE_ALERT -> {
+                // Stored only for now: vibrate/sound are
+                // dummies until the silent-mode audio
+                // rework (0.20.21).
+                uiPrefs().edit().putString(
+                    "badge_alert_mode",
+                    BadgeAlertMode.normalize(row.value)
+                ).apply()
+                refreshBadgeAlertSummary()
+            }
         }
         if (kind.stayOpen) {
             // Move the check in place; the sample preview
@@ -2966,8 +2982,8 @@ class MainActivity : Activity() {
             }
             screen == Screen.MEDIA_VIEWER -> closeMediaViewer()
             screen == Screen.LOG -> showScreen(Screen.SETTINGS)
-            screen == Screen.CHAT_PICKER ||
-                screen == Screen.NFC_LIST ||
+            screen == Screen.SETTINGS -> showScreen(Screen.MENU)
+            screen == Screen.NFC_LIST ||
                 screen == Screen.GEOFENCE_LIST ||
                 screen == Screen.ALARM_LIST ||
                 screen == Screen.SETTING_CHOICE ||
@@ -3014,8 +3030,8 @@ class MainActivity : Activity() {
         // consumed flick swallows UP so no click fires under it.
         if (ev.action == MotionEvent.ACTION_UP && !flickConsumed &&
             !alarmRingingShowing() &&
-            (screen == Screen.MENU || screen == Screen.MAIN ||
-                screen == Screen.SETTINGS) &&
+            (screen == Screen.CHATS || screen == Screen.MAIN ||
+                screen == Screen.MENU) &&
             !voiceRecording && avatarState != AvatarState.RECORDING
         ) {
             val target = PagerPolicy.target(
@@ -4249,54 +4265,50 @@ class MainActivity : Activity() {
         runtime?.sideChatId()
             ?: uiPrefs().getString("side_chat_session_id", "") ?: ""
 
+    private fun chatBadges(): Set<String> =
+        runtime?.chatBadges()
+            ?: ChatBadges.decodeStored(
+                uiPrefs().getString("chat_badges", null)
+            )
+
     private fun sideChatEntries(): List<SideChatEntry> =
         runtime?.sideChatList()
             ?: SideChatList.decodeStored(
                 uiPrefs().getString("side_chat_list_json", null)
             )
 
-    private fun refreshSideChatSummary() {
-        if (::sideChatView.isInitialized) {
-            sideChatView.text =
-                SideChatList.labelFor(sideChatEntries(), sideChatId())
-        }
-    }
-
     /**
-     * Side-chat picker (0.14.4, full-screen since 0.18.9):
-     * menu button / settings row opens the imported list
-     * as large rows; the current chat carries a check.
-     * Switching reuses setSideChatId and returns to the
-     * opening page. 一覧を更新 asks Muse for a fresh JSON
-     * list (reply is imported by the runtime and rebuilds
-     * this list in place); UUID手入力 keeps the old paste
-     * dialog as fallback.
+     * Chats page (0.20.20, record 124; picker since
+     * 0.14.4, full-screen rows since 0.18.9): the left
+     * page itself is the imported list as large rows;
+     * the current chat carries a check. Tapping a row
+     * switches (setSideChatId) and returns to main.
+     * 一覧を更新 asks Muse for a fresh JSON list in the
+     * dedicated list chat (reply imported by the runtime,
+     * rebuilding this list in place); UUID手入力 keeps
+     * the old paste dialog as fallback. Row order
+     * (0.20.21, stage
+     * 2/3): selected > badged > imported JSON order
+     * (roughly update order); badged rows carry a dot.
      */
-    private fun showSideChatPicker() {
-        listReturnScreen = when (screen) {
-            Screen.SETTINGS, Screen.MENU -> screen
-            else -> Screen.MAIN
-        }
-        showScreen(Screen.CHAT_PICKER)
-    }
-
-    private fun rebuildChatPicker() {
-        if (!::chatPickerList.isInitialized) return
-        chatPickerList.removeAllViews()
+    private fun rebuildChatList() {
+        if (!::chatsList.isInitialized) return
+        chatsList.removeAllViews()
         val rows = ChatPickerRows.build(
-            sideChatEntries(), sideChatId()
+            sideChatEntries(), sideChatId(), chatBadges()
         )
         for (row in rows) {
-            chatPickerList.addView(listRow(
+            chatsList.addView(listRow(
                 title = row.title,
                 subtitle = row.subtitle,
-                selected = row.selected
+                selected = row.selected,
+                badge = row.badge
             ) {
                 when (row.kind) {
                     ChatPickerRow.Kind.MAIN,
                     ChatPickerRow.Kind.CHAT -> {
                         applySideChatId(row.chatId)
-                        showScreen(listReturnScreen)
+                        showScreen(Screen.MAIN)
                     }
                     ChatPickerRow.Kind.REFRESH -> {
                         val ok = runtime?.requestSideChatList()
@@ -4315,9 +4327,9 @@ class MainActivity : Activity() {
         // Keep the current chat in view on open: rows are
         // uniform, so scroll by index * row height.
         val selectedIdx = rows.indexOfFirst { it.selected }
-        if (selectedIdx > 0 && ::chatPickerScroll.isInitialized) {
-            chatPickerScroll.post {
-                chatPickerScroll.scrollTo(
+        if (selectedIdx > 0 && ::chatsScroll.isInitialized) {
+            chatsScroll.post {
+                chatsScroll.scrollTo(
                     0,
                     selectedIdx *
                         dp(FullScreenList.ROW_MIN_HEIGHT_DP + 1)
@@ -4336,13 +4348,14 @@ class MainActivity : Activity() {
                 .remove("chat_history")
                 .apply()
         }
-        refreshSideChatSummary()
         Toast.makeText(
             this,
             if (id.isEmpty()) "メインの会話に切り替えました"
             else "「${SideChatList.labelFor(sideChatEntries(), id)}」に切り替えました",
             Toast.LENGTH_SHORT
         ).show()
+        refreshChatNameHeader()
+        refreshPageDots()
     }
 
     /**
@@ -4370,19 +4383,18 @@ class MainActivity : Activity() {
                     .remove("chat_history")
                     .apply()
             }
-            refreshSideChatSummary()
             Toast.makeText(
                 this,
                 if (id.isEmpty()) "メインの会話に切り替えました"
                 else "サイドチャットに切り替えました",
                 Toast.LENGTH_SHORT
             ).show()
-            // Opened from the full-screen picker (0.18.9):
-            // a successful switch leaves the list, like a
-            // row tap. Invalid input keeps the dialog (and
+            // Opened from the chats page: a successful
+            // switch leaves the list for main, like a row
+            // tap. Invalid input keeps the dialog (and
             // never reaches here).
-            if (screen == Screen.CHAT_PICKER) {
-                showScreen(listReturnScreen)
+            if (screen == Screen.CHATS) {
+                showScreen(Screen.MAIN)
             }
         }
         showTrackedDialog(
@@ -4726,28 +4738,26 @@ class MainActivity : Activity() {
 
     // ---------------------------------------------------------- screens
     private fun pageOf(s: Screen): UiPage = when (s) {
-        Screen.MENU -> UiPage.MENU
-        Screen.SETTINGS, Screen.LOG, Screen.NFC_LIST,
-        Screen.GEOFENCE_LIST, Screen.REON_SCAN,
-        Screen.VM_IMAGE, Screen.ALARM_LIST,
-        Screen.SETTING_CHOICE, Screen.TOKEN_INPUT ->
-            UiPage.SETTINGS
-        // Picker is an overlay over its opening page.
-        Screen.CHAT_PICKER -> pageOf(listReturnScreen)
+        Screen.CHATS -> UiPage.CHATS
+        Screen.MENU, Screen.SETTINGS, Screen.LOG,
+        Screen.NFC_LIST, Screen.GEOFENCE_LIST,
+        Screen.REON_SCAN, Screen.VM_IMAGE,
+        Screen.ALARM_LIST, Screen.SETTING_CHOICE,
+        Screen.TOKEN_INPUT -> UiPage.MENU
         else -> UiPage.MAIN
     }
 
     private fun screenOf(page: UiPage): Screen = when (page) {
-        UiPage.MENU -> Screen.MENU
+        UiPage.CHATS -> Screen.CHATS
         UiPage.MAIN -> Screen.MAIN
-        UiPage.SETTINGS -> Screen.SETTINGS
+        UiPage.MENU -> Screen.MENU
     }
 
     /**
      * Page marker (0.18.4): a thin segmented bar instead of
      * dots, to save vertical height. Current page segment
-     * is accent, others muted; unread-reply badge is a
-     * small red dot after the bar.
+     * is accent, others muted; unread badge is a small
+     * blue dot after the bar (0.20.22, matching Web).
      */
     private fun refreshPageDots() {
         if (!::pageMarkerView.isInitialized) return
@@ -4757,12 +4767,16 @@ class MainActivity : Activity() {
                 if (p == page) COLOR_ACCENT else COLOR_MUTED, 2f
             )
         }
+        // One dot for both signals (0.20.21): a reply
+        // arrived off-main, or some chat carries a
+        // new-activity badge. Detail lives in the list.
         pageMarkerBadge.visibility =
-            if (unreadReplyBadge && page != UiPage.MAIN)
-                View.VISIBLE else View.GONE
+            if ((unreadReplyBadge || chatBadges().isNotEmpty()) &&
+                page != UiPage.MAIN
+            ) View.VISIBLE else View.GONE
         pageMarkerView.visibility =
-            if (screen == Screen.MENU || screen == Screen.MAIN ||
-                screen == Screen.SETTINGS
+            if (screen == Screen.CHATS || screen == Screen.MAIN ||
+                screen == Screen.MENU
             ) View.VISIBLE else View.GONE
     }
 
@@ -4796,6 +4810,8 @@ class MainActivity : Activity() {
             stopReonScan()
         }
         if (next == Screen.MAIN) unreadReplyBadge = false
+        chatsView.visibility =
+            if (next == Screen.CHATS) View.VISIBLE else View.GONE
         menuView.visibility =
             if (next == Screen.MENU) View.VISIBLE else View.GONE
         mainView.visibility =
@@ -4808,9 +4824,6 @@ class MainActivity : Activity() {
             if (next == Screen.LOG) View.VISIBLE else View.GONE
         cameraView.visibility =
             if (next == Screen.CAMERA) View.VISIBLE else View.GONE
-        chatPickerView.visibility =
-            if (next == Screen.CHAT_PICKER) View.VISIBLE
-            else View.GONE
         nfcListView.visibility =
             if (next == Screen.NFC_LIST) View.VISIBLE
             else View.GONE
@@ -4864,10 +4877,7 @@ class MainActivity : Activity() {
                 refreshLocationState()
                 refreshTtsUi()
                 replyFontSizeView.text = replyFontSize().labelJa
-                refreshSideChatSummary()
                 refreshNfcSummary()
-                refreshGeofenceSummary()
-                refreshAlarmSummary()
                 refreshReonSummary()
                 refreshServiceSummary()
                 if (runtime == null) {
@@ -4883,7 +4893,8 @@ class MainActivity : Activity() {
                 logScroll.post { logScroll.fullScroll(View.FOCUS_DOWN) }
             }
             Screen.CAMERA -> startCameraIfReady()
-            Screen.CHAT_PICKER -> rebuildChatPicker()
+            Screen.CHATS -> rebuildChatList()
+            Screen.MENU -> rebuildMenu()
             Screen.NFC_LIST -> rebuildNfcList()
             Screen.GEOFENCE_LIST -> rebuildGeofenceList()
             Screen.ALARM_LIST -> rebuildAlarmList()
@@ -4904,7 +4915,7 @@ class MainActivity : Activity() {
             // Opened by openMediaViewer, which sets up the
             // content before showing the screen (98).
             Screen.MEDIA_VIEWER -> Unit
-            Screen.MAIN, Screen.MENU -> Unit
+            Screen.MAIN -> Unit
         }
         refreshPageDots()
         // Video only plays on the main screen (0.14.0).
@@ -5270,6 +5281,23 @@ class MainActivity : Activity() {
         return bar
     }
 
+    /**
+     * Pager-page title bar (0.20.20): like [headerBar] but
+     * no back chevron — pages are reached by flick, and
+     * system back returns to main.
+     */
+    private fun pageHeader(title: String): View =
+        TextView(this).apply {
+            text = title
+            textSize = 18f
+            includeFontPadding = false
+            setTextColor(COLOR_TEXT)
+            gravity = Gravity.CENTER_VERTICAL
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(dp(16), 0, dp(16), 0)
+            minimumHeight = dp(56)
+        }
+
     /** Parts of a full-screen list overlay (0.18.9). */
     private class ListScreen(
         val view: View,
@@ -5308,6 +5336,29 @@ class MainActivity : Activity() {
         return ListScreen(col, list, scroll, titleView)
     }
 
+    /** Pager page scaffold (0.20.20): title + scrolling rows. */
+    private fun pageListView(title: String): ListScreen {
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(COLOR_BG)
+        }
+        val titleView = TextView(this)
+        col.addView(pageHeader(title))
+        val list = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(4), 0, dp(16))
+        }
+        val scroll = ScrollView(this)
+        scroll.addView(list)
+        col.addView(
+            scroll,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
+            )
+        )
+        return ListScreen(col, list, scroll, titleView)
+    }
+
     /**
      * One large list row (0.18.9): optional accent check
      * (current chat), title + muted subtitle, chevron.
@@ -5320,6 +5371,11 @@ class MainActivity : Activity() {
         title: String,
         subtitle: String,
         selected: Boolean,
+        // Greyed placeholder rows (menu Note / voice mode,
+        // 0.20.20): muted, no chevron, not clickable.
+        enabled: Boolean = true,
+        // New-activity dot (0.20.21, chat list rows).
+        badge: Boolean = false,
         onClick: () -> Unit
     ): View {
         val row = LinearLayout(this).apply {
@@ -5328,11 +5384,15 @@ class MainActivity : Activity() {
             minimumHeight = dp(FullScreenList.ROW_MIN_HEIGHT_DP)
             setPadding(dp(8), dp(10), dp(16), dp(10))
             if (selected) setBackgroundColor(COLOR_SURFACE)
-            isClickable = true
-            isFocusable = true
-            contentDescription =
-                if (selected) "$title（現在地）" else title
-            setOnClickListener { onClick() }
+            if (!enabled) alpha = 0.45f
+            isClickable = enabled
+            isFocusable = enabled
+            contentDescription = when {
+                selected -> "$title（現在地）"
+                badge -> "$title（新着あり）"
+                else -> title
+            }
+            if (enabled) setOnClickListener { onClick() }
         }
         row.addView(TextView(this).apply {
             text = if (selected) "✓" else ""
@@ -5372,12 +5432,23 @@ class MainActivity : Activity() {
                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
             )
         )
-        row.addView(TextView(this).apply {
-            text = "›"
-            textSize = 22f
-            setTextColor(COLOR_MUTED)
-            includeFontPadding = false
-        })
+        if (badge) {
+            // Point only, no count (0.20.21).
+            row.addView(View(this).apply {
+                background = filledCircleBg(COLOR_BADGE)
+                contentDescription = "新着あり"
+            }, LinearLayout.LayoutParams(dp(10), dp(10)).apply {
+                leftMargin = dp(8)
+            })
+        }
+        if (enabled) {
+            row.addView(TextView(this).apply {
+                text = "›"
+                textSize = 22f
+                setTextColor(COLOR_MUTED)
+                includeFontPadding = false
+            })
+        }
         // Row + divider as one unit for the list column.
         val wrap = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -5502,16 +5573,18 @@ class MainActivity : Activity() {
         val root = FrameLayout(this).apply {
             setBackgroundColor(COLOR_BG)
         }
-        menuView = buildMenuView()
+        val chats = pageListView("チャット")
+        chatsView = chats.view
+        chatsList = chats.list
+        chatsScroll = chats.scroll
         mainView = buildMainView()
+        val menu = pageListView("メニュー")
+        menuView = menu.view
+        menuList = menu.list
         historyView = buildHistoryView()
         settingsView = buildSettingsView()
         logScreenView = buildLogView()
         cameraView = buildCameraView()
-        val picker = fullScreenListView("チャット切り替え")
-        chatPickerView = picker.view
-        chatPickerList = picker.list
-        chatPickerScroll = picker.scroll
         val nfc = fullScreenListView("NFCタグ")
         nfcListView = nfc.view
         nfcList = nfc.list
@@ -5541,13 +5614,13 @@ class MainActivity : Activity() {
         buildTokenInputForm()
         vmImageView = buildVmImageView()
         mediaViewerView = buildMediaViewerView()
-        root.addView(menuView, matchParent())
+        root.addView(chatsView, matchParent())
         root.addView(mainView, matchParent())
+        root.addView(menuView, matchParent())
         root.addView(historyView, matchParent())
         root.addView(settingsView, matchParent())
         root.addView(logScreenView, matchParent())
         root.addView(cameraView, matchParent())
-        root.addView(chatPickerView, matchParent())
         root.addView(nfcListView, matchParent())
         root.addView(geofenceListView, matchParent())
         root.addView(alarmListView, matchParent())
@@ -5574,7 +5647,7 @@ class MainActivity : Activity() {
             }
         }
         pageMarkerBadge = View(this).apply {
-            background = roundedBg(COLOR_RECORDING, 4f)
+            background = roundedBg(COLOR_BADGE, 4f)
             visibility = View.GONE
         }
         pageMarkerView.addView(
@@ -5597,12 +5670,12 @@ class MainActivity : Activity() {
         alarmRingingView = buildAlarmRingingView()
         alarmRingingView.visibility = View.GONE
         root.addView(alarmRingingView, matchParent())
+        chatsView.visibility = View.GONE
         menuView.visibility = View.GONE
         historyView.visibility = View.GONE
         settingsView.visibility = View.GONE
         logScreenView.visibility = View.GONE
         cameraView.visibility = View.GONE
-        chatPickerView.visibility = View.GONE
         nfcListView.visibility = View.GONE
         geofenceListView.visibility = View.GONE
         alarmListView.visibility = View.GONE
@@ -5624,44 +5697,37 @@ class MainActivity : Activity() {
         FrameLayout.LayoutParams.MATCH_PARENT
     )
 
-    /** Left page (0.18.0): low-frequency icon menu. */
-    private fun buildMenuView(): View {
-        val col = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(dp(16), dp(48), dp(16), dp(16))
+    /**
+     * Menu page rows (0.20.20, record 124): settings as
+     * one item (overlay), Note / voice mode greyed until
+     * those features land, area reminders and alarms
+     * direct. Rebuilt on entry and when their summaries
+     * change while showing.
+     */
+    private fun rebuildMenu() {
+        if (!::menuList.isInitialized) return
+        menuList.removeAllViews()
+        val rows = MenuPageRows.build(
+            Geofence.summary(geofenceEntries()),
+            Alarm.summary(alarmEntries(), alarmTimeFormat())
+        )
+        for (row in rows) {
+            menuList.addView(listRow(
+                title = row.title,
+                subtitle = row.subtitle,
+                selected = false,
+                enabled = row.enabled
+            ) {
+                when (row.kind) {
+                    MenuPageRow.Kind.SETTINGS ->
+                        showScreen(Screen.SETTINGS)
+                    MenuPageRow.Kind.GEOFENCE -> showGeofenceList()
+                    MenuPageRow.Kind.ALARM -> showAlarmList()
+                    MenuPageRow.Kind.NOTE,
+                    MenuPageRow.Kind.VOICE_MODE -> Unit
+                }
+            })
         }
-        col.addView(TextView(this).apply {
-            text = "メニュー"
-            textSize = 18f
-            setTextColor(COLOR_TEXT)
-            setTypeface(typeface, Typeface.BOLD)
-            gravity = Gravity.CENTER
-        })
-        val row = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            setPadding(0, dp(32), 0, 0)
-        }
-        val (chatBtn, _) = roundButton(
-            "ic_chat", "チャット切替", true, 64, showLabel = true
-        ) {
-            showSideChatPicker()
-        }
-        // Note placeholder until the Note feature lands (TODO).
-        val (noteBtn, _) = roundButton(
-            "ic_speech_to_text", "Note（準備中）", false, 64, showLabel = true
-        ) {}
-        for (btn in listOf(chatBtn, noteBtn)) {
-            row.addView(
-                btn,
-                LinearLayout.LayoutParams(
-                    0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
-                ).apply { gravity = Gravity.TOP }
-            )
-        }
-        col.addView(row)
-        return col
     }
 
     private fun buildMainView(): View {
@@ -6001,6 +6067,32 @@ class MainActivity : Activity() {
                 leftMargin = dp(8); topMargin = dp(8)
             }
         )
+
+        // Selected-chat name at the top while idle
+        // (0.20.21, stage 2; setting, default OFF).
+        // Overlay so the centered avatar never shifts;
+        // side margins keep it clear of the headset icon.
+        chatNameHeaderView = TextView(this).apply {
+            textSize = 14f
+            setTextColor(COLOR_MUTED)
+            gravity = Gravity.CENTER
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            visibility = View.GONE
+            isClickable = false
+        }
+        frame.addView(
+            chatNameHeaderView,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            ).apply {
+                topMargin = dp(10)
+                leftMargin = dp(48)
+                rightMargin = dp(48)
+            }
+        )
         return frame
     }
 
@@ -6013,6 +6105,44 @@ class MainActivity : Activity() {
             uiPrefs().getInt(
                 "screensaver_delay_sec",
                 ScreensaverDelay.DEFAULT_SEC))
+
+    private fun chatNameHeaderEnabled(): Boolean =
+        uiPrefs().getBoolean("chat_name_header", false)
+
+    private fun badgeAlertMode(): String =
+        BadgeAlertMode.normalize(
+            uiPrefs().getString("badge_alert_mode", null))
+
+    private fun refreshChatNameHeaderSetting() {
+        if (::chatNameHeaderSettingView.isInitialized) {
+            chatNameHeaderSettingView.text =
+                if (chatNameHeaderEnabled()) "ON" else "OFF"
+        }
+    }
+
+    private fun refreshBadgeAlertSummary() {
+        if (::badgeAlertView.isInitialized) {
+            badgeAlertView.text =
+                BadgeAlertMode.labelJa(badgeAlertMode())
+        }
+    }
+
+    /** Idle-only selected-chat name header (0.20.21). */
+    private fun refreshChatNameHeader() {
+        if (!::chatNameHeaderView.isInitialized) return
+        val show = ChatNameHeader.shouldShow(
+            chatNameHeaderEnabled(), runtimeAvatarState,
+            bubblesShowing, pairingConfirm
+        )
+        if (show) {
+            val id = sideChatId()
+            chatNameHeaderView.text =
+                if (id.isEmpty()) "メイン"
+                else SideChatList.labelFor(sideChatEntries(), id)
+        }
+        chatNameHeaderView.visibility =
+            if (show) View.VISIBLE else View.GONE
+    }
 
     private fun refreshScreensaverDelaySummary() {
         if (::screensaverDelayView.isInitialized) {
@@ -6082,6 +6212,7 @@ class MainActivity : Activity() {
 
     /** Centered idle vs avatar-top layout (0.19.0). */
     private fun updateMainLayoutMode() {
+        refreshChatNameHeader()
         if (!::topSpacer.isInitialized) return
         val centered = MainScreenMode.centered(
             runtimeAvatarState, bubblesShowing, pairingConfirm)
@@ -6365,7 +6496,7 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(COLOR_BG)
         }
-        col.addView(headerBar("設定"))
+        col.addView(headerBar("設定", Screen.MENU))
         val list = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(0, 0, 0, dp(12))
@@ -6399,13 +6530,6 @@ class MainActivity : Activity() {
         wifiStateView = settingRow(list, "Wi-Fiセッション", "未開始") {
             showSettingChoice(SettingChoiceKind.WIFI_SESSION)
         }
-        sideChatView = settingRow(
-            list, "サイドチャット",
-            SideChatList.labelFor(sideChatEntries(), sideChatId())
-        ) {
-            showSideChatPicker()
-        }
-
         list.addView(sectionHeader("権限"))
         micStateView = settingRow(list, "マイク権限", "") {
             openAppSettings()
@@ -6444,6 +6568,21 @@ class MainActivity : Activity() {
             ScreensaverDelay.labelJa(screensaverDelaySec())
         ) {
             showSettingChoice(SettingChoiceKind.SCREENSAVER_DELAY)
+        }
+        // Idle chat-name header (0.20.21, default OFF)
+        // and badge alert mode (LED only; vibrate/sound
+        // are dummies until the audio rework).
+        chatNameHeaderSettingView = settingRow(
+            list, "待機中のチャット名表示",
+            if (chatNameHeaderEnabled()) "ON" else "OFF"
+        ) {
+            showSettingChoice(SettingChoiceKind.CHAT_NAME_HEADER)
+        }
+        badgeAlertView = settingRow(
+            list, "バッジ通知",
+            BadgeAlertMode.labelJa(badgeAlertMode())
+        ) {
+            showSettingChoice(SettingChoiceKind.BADGE_ALERT)
         }
         ttsStateView = settingRow(list, "読み上げ（TTS）", "ON") {
             showSettingChoice(SettingChoiceKind.TTS_ENABLED)
@@ -6508,17 +6647,9 @@ class MainActivity : Activity() {
         }
         refreshNfcSummary()
 
-        list.addView(sectionHeader("エリアリマインダー"))
-        geofenceStateView = settingRow(list, "登録エリア", "") {
-            showGeofenceList()
-        }
-        refreshGeofenceSummary()
-
-        list.addView(sectionHeader("アラーム"))
-        alarmStateView = settingRow(list, "登録アラーム", "") {
-            showAlarmList()
-        }
-        refreshAlarmSummary()
+        // Area reminders / alarms moved to the menu page
+        // (0.20.20); the settings duplicates are deleted
+        // (2026-12-25 owner decision).
 
         list.addView(sectionHeader("REON Tag"))
         // Choice list, not a tap-toggle (0.18.25,
@@ -7702,6 +7833,8 @@ class MainActivity : Activity() {
         private val COLOR_MUTED = Color.rgb(0x9A, 0xA5, 0xB1)
         private val COLOR_ACCENT = Color.rgb(0x4D, 0xD0, 0xC4)
         private val COLOR_RECORDING = Color.rgb(0xFF, 0x40, 0x40)
+        // New-activity blue dot (0.20.22), shared with LED.
+        private val COLOR_BADGE = ChatBadges.COLOR_ARGB
         private val COLOR_WARN = Color.rgb(0xFF, 0xC1, 0x07)
         private val COLOR_BUTTON = Color.rgb(0x4D, 0xD0, 0xC4)
         private val COLOR_BUTTON_OFF = Color.rgb(0x37, 0x47, 0x4F)

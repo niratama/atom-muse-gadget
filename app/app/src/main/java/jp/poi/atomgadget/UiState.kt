@@ -382,6 +382,22 @@ data class SideChatEntry(val name: String, val id: String)
 object SideChatList {
     const val MAX_ENTRIES = 64
 
+    /**
+     * Dedicated chat for list requests (0.20.20, record
+     * 123/124): the JSON list is large, so the request and
+     * its reply live in their own side chat instead of
+     * polluting the conversation chat. A constant, not a
+     * setting (record 124 decision): it is machinery the
+     * owner created once for this gadget, and a settings
+     * row would invite pointing it at a real chat. The
+     * runtime temporarily retargets the subscription to
+     * this chat while the request turn runs and restores
+     * it at turn end; the reply is imported only, never
+     * shown or spoken. Excluded from the picker rows.
+     */
+    const val LIST_CHAT_ID =
+        "2facf55b-1a22-47d6-9a38-4485a1eeaf34"
+
     const val PROMPT =
         "サイドチャットのID一覧をJSON形式 " +
             "[{\"name\":\"サイドチャット名\",\"id\":\"サイドチャットID\"},...] " +
@@ -499,7 +515,9 @@ data class ChatPickerRow(
     /** True for the chat the gadget currently talks to. */
     val selected: Boolean,
     /** Target chat id for MAIN/CHAT rows ("" = main). */
-    val chatId: String = ""
+    val chatId: String = "",
+    /** New-activity dot (0.20.21, stage 3): point only. */
+    val badge: Boolean = false
 ) {
     enum class Kind { MAIN, CHAT, REFRESH, MANUAL }
 }
@@ -514,26 +532,63 @@ data class ChatPickerRow(
  */
 object ChatPickerRows {
     fun build(
-        entries: List<SideChatEntry>, currentId: String
+        entries: List<SideChatEntry>, currentId: String,
+        badges: Set<String> = emptySet()
     ): List<ChatPickerRow> {
-        val rows = ArrayList<ChatPickerRow>()
-        rows.add(
+        // Order (0.20.21, stage 2): selected first, then
+        // badged chats, then the imported JSON order
+        // (measured 2026-12-25 to be roughly update
+        // order). Main is not in the JSON; within one
+        // rank it keeps its old head position. The sort
+        // is stable, so JSON order survives inside a rank.
+        data class Candidate(
+            val row: ChatPickerRow, val index: Int
+        )
+        val candidates = ArrayList<Candidate>()
+        candidates.add(Candidate(
             ChatPickerRow(
                 ChatPickerRow.Kind.MAIN, "メイン",
-                if (currentId.isEmpty()) "現在地" else "メインの会話",
-                selected = currentId.isEmpty(), chatId = ""
-            )
-        )
-        for (e in entries) {
+                when {
+                    currentId.isEmpty() -> "現在地"
+                    "" in badges -> "新着あり"
+                    else -> "メインの会話"
+                },
+                selected = currentId.isEmpty(), chatId = "",
+                badge = "" in badges && currentId.isNotEmpty()
+            ), -1
+        ))
+        entries.forEachIndexed { i, e ->
+            // The dedicated list chat is machinery, not a
+            // conversation target (0.20.20).
+            if (e.id == SideChatList.LIST_CHAT_ID) {
+                return@forEachIndexed
+            }
             val selected = e.id == currentId
-            rows.add(
+            val badge = e.id in badges && !selected
+            candidates.add(Candidate(
                 ChatPickerRow(
                     ChatPickerRow.Kind.CHAT, e.name,
-                    if (selected) "現在地" else SideChatId.label(e.id),
-                    selected = selected, chatId = e.id
-                )
-            )
+                    when {
+                        selected -> "現在地"
+                        badge -> "新着あり"
+                        else -> SideChatId.label(e.id)
+                    },
+                    selected = selected, chatId = e.id,
+                    badge = badge
+                ), i
+            ))
         }
+        fun rank(row: ChatPickerRow): Int = when {
+            row.selected -> 0
+            row.badge -> 1
+            else -> 2
+        }
+        val rows = candidates
+            .sortedWith(compareBy(
+                { rank(it.row) }, { it.index }
+            ))
+            .map { it.row }
+            .toMutableList()
         rows.add(
             ChatPickerRow(
                 ChatPickerRow.Kind.REFRESH, "一覧を更新",
@@ -541,7 +596,10 @@ object ChatPickerRows {
             )
         )
         val manualKnown = currentId.isEmpty() ||
-            entries.any { it.id == currentId }
+            entries.any {
+                it.id == currentId &&
+                    it.id != SideChatList.LIST_CHAT_ID
+            }
         rows.add(
             ChatPickerRow(
                 ChatPickerRow.Kind.MANUAL, "UUIDを手入力…",
@@ -552,6 +610,172 @@ object ChatPickerRows {
         )
         return rows
     }
+}
+
+/**
+ * Chat badges (0.20.21, UI reorg stage 3): a point-only
+ * "this chat moved since you last looked" mark per chat,
+ * set by the display.badge invoke (the hourly kiosk-sync
+ * run compares the chat list order against the dedicated
+ * list chat and badges everything above it) and cleared
+ * when the chat is opened on the device. No counts (the
+ * app/Web show none either, 2026-12-23 decision). The
+ * set persists in ui prefs so it survives restart and
+ * screen-off; "" is the main chat. Pure transitions so
+ * the rules are unit-tested; the runtime owns storage,
+ * the LED notification and the invoke plumbing.
+ */
+object ChatBadges {
+    const val COMMAND = "display.badge"
+    const val MAX_BADGES = 64
+
+    /**
+     * Badge dot colour (0.20.22): blue, matching the
+     * Web new-activity dot (owner request 2026-12-26).
+     * Shared by the list row, the page marker and the
+     * notification LED so all three read as one signal.
+     */
+    const val COLOR_ARGB = 0xFF1D9BF0.toInt()
+
+    /** Parsed display.badge params. */
+    data class Request(val chatId: String, val clear: Boolean)
+
+    /**
+     * Params: chat_id (required string, "" = main),
+     * clear (optional bool, default false). A name may
+     * ride along for the caller's sake; it is neither
+     * stored nor logged. Null = invalid request.
+     */
+    fun parseRequest(params: Map<String, Any?>): Request? {
+        val raw = params["chat_id"] as? String ?: return null
+        val chatId = SideChatId.normalize(raw) ?: return null
+        // normalize extracts a UUID from pasted text; an
+        // invoke must name the chat exactly (or ""), so
+        // reject anything that is not already canonical.
+        if (raw.trim() != chatId) return null
+        val clear = when (val v = params["clear"]) {
+            null -> false
+            is Boolean -> v
+            else -> return null
+        }
+        return Request(chatId, clear)
+    }
+
+    /**
+     * Apply one request. The currently open chat never
+     * carries a badge (it is being looked at); a set
+     * request for it also drops any stale mark.
+     */
+    fun apply(
+        current: Set<String>, request: Request,
+        currentChatId: String
+    ): Set<String> {
+        val next = LinkedHashSet(current)
+        if (request.clear || request.chatId == currentChatId) {
+            next.remove(request.chatId)
+        } else if (next.size < MAX_BADGES ||
+            request.chatId in next
+        ) {
+            next.add(request.chatId)
+        }
+        return next
+    }
+
+    /** Opening a chat clears its badge. */
+    fun clearedOnOpen(
+        current: Set<String>, chatId: String
+    ): Set<String> =
+        if (chatId in current) current - chatId else current
+
+    /** Persisted form: JSON array of chat ids ("" = main). */
+    fun encode(badges: Set<String>): String =
+        MiniJson.stringify(badges.toList())
+
+    fun decodeStored(text: String?): Set<String> {
+        if (text.isNullOrEmpty()) return emptySet()
+        val list = try {
+            MiniJson.parse(text) as? List<*>
+        } catch (_: Exception) {
+            null
+        } ?: return emptySet()
+        val out = LinkedHashSet<String>()
+        for (item in list) {
+            val id = item as? String ?: continue
+            if (id.isEmpty() ||
+                SideChatId.isValidStored(id)
+            ) {
+                out.add(id.lowercase())
+            }
+            if (out.size >= MAX_BADGES) break
+        }
+        return out
+    }
+
+    /** commands_v2 declaration for display.badge. */
+    fun spec(): Map<String, Any?> = linkedMapOf(
+        "description" to
+            "Mark a chat as having new activity on this " +
+            "device: a dot in the chat list plus the " +
+            "notification LED. Point only, no count. " +
+            "Opening the chat on the device clears it; " +
+            "the currently open chat is never badged.",
+        "required" to linkedMapOf(
+            "chat_id" to linkedMapOf(
+                "type" to "string",
+                "description" to
+                    "Chat id to badge (empty string = main chat)"
+            )
+        ),
+        "optional" to linkedMapOf(
+            "clear" to linkedMapOf(
+                "type" to "boolean",
+                "description" to
+                    "True removes the badge instead of setting it"
+            ),
+            "name" to linkedMapOf(
+                "type" to "string",
+                "description" to
+                    "Chat name for the caller's records; " +
+                    "not stored or shown by the device"
+            )
+        ),
+        "timeout_ms" to 5000
+    )
+}
+
+/**
+ * Badge alert mode setting (0.20.21): LED only for now.
+ * Vibrate / sound choices are stored but deliberately
+ * do nothing yet (dummy) — they land together with the
+ * silent-mode handling in the audio rework TODO, so the
+ * setting surface exists without half-wired behaviour.
+ */
+object BadgeAlertMode {
+    const val LED = "led"
+    const val LED_VIBRATE = "led_vibrate"
+    const val LED_SOUND = "led_sound"
+    val CHOICES = listOf(LED, LED_VIBRATE, LED_SOUND)
+    fun normalize(value: String?): String =
+        if (value in CHOICES) value!! else LED
+    fun labelJa(value: String?): String = when (normalize(value)) {
+        LED_VIBRATE -> "LED＋バイブ（準備中）"
+        LED_SOUND -> "LED＋音（準備中）"
+        else -> "LEDのみ"
+    }
+}
+
+/**
+ * Main-screen chat-name header (0.20.21, stage 2):
+ * while idle, optionally show the selected chat's name
+ * at the top of the main screen (setting, default OFF,
+ * 2026-12-25 decision). Never over recording / bubbles.
+ */
+object ChatNameHeader {
+    fun shouldShow(
+        enabled: Boolean, state: AvatarState,
+        bubblesShowing: Boolean, pairingConfirm: Boolean
+    ): Boolean = enabled && !bubblesShowing &&
+        !pairingConfirm && state == AvatarState.IDLE
 }
 
 /**
@@ -607,7 +831,14 @@ enum class SettingChoiceKind(
     BT_SHUTTER_WAKE("リモコンシャッター待機", false),
     // BT earphone double-tap left/right swap (0.20.16,
     // record 119).
-    BT_EARPHONE_SWAP("イヤホンボタン左右", false)
+    BT_EARPHONE_SWAP("イヤホンボタン左右", false),
+    // Selected-chat name at the main-screen top while
+    // idle (0.20.21, stage 2; default OFF).
+    CHAT_NAME_HEADER("待機中のチャット名表示", false),
+    // Badge alert mode (0.20.21, stage 3): LED only;
+    // vibrate/sound are stored dummies until the
+    // silent-mode audio rework.
+    BADGE_ALERT("バッジ通知", false)
 }
 
 /** One row of a settings selection list (0.18.10). */
@@ -823,6 +1054,31 @@ object SettingChoiceRows {
             )
         }
 
+    fun chatNameHeader(enabled: Boolean): List<SettingChoiceRow> =
+        onOff(
+            enabled,
+            "待機中、メイン画面の上端に選択中の" +
+                "チャット名を表示",
+            "表示しない（既定）"
+        )
+
+    fun badgeAlert(current: String?): List<SettingChoiceRow> {
+        val cur = BadgeAlertMode.normalize(current)
+        return BadgeAlertMode.CHOICES.map { mode ->
+            SettingChoiceRow(
+                BadgeAlertMode.labelJa(mode),
+                when (mode) {
+                    BadgeAlertMode.LED ->
+                        "新着バッジで通知LEDだけ点滅（既定）"
+                    BadgeAlertMode.LED_VIBRATE ->
+                        "バイブは準備中。現在はLEDのみ"
+                    else -> "音は準備中。現在はLEDのみ"
+                },
+                mode == cur, mode
+            )
+        }
+    }
+
     fun pitch(current: Float): List<SettingChoiceRow> {
         val cur = SystemTtsPrefs.normalizePitch(current)
         return SystemTtsPrefs.PITCH_STEPS.map { step ->
@@ -890,8 +1146,59 @@ object ConnectionSettings {
                 "（次回開始時に使われます）。"
 }
 
-/** Pager pages (0.18.0): [menu | main | settings]. */
-enum class UiPage { MENU, MAIN, SETTINGS }
+/**
+ * Pager pages: [chats | main | menu] since the 0.20.20
+ * reorganization (record 123/124); before that
+ * [menu | main | settings]. Settings is now an overlay
+ * opened from the menu page.
+ */
+enum class UiPage { CHATS, MAIN, MENU }
+
+/** One row of the menu page (0.20.20, record 124). */
+data class MenuPageRow(
+    val kind: Kind,
+    val title: String,
+    val subtitle: String,
+    /** False = greyed placeholder (Note / realtime). */
+    val enabled: Boolean
+) {
+    enum class Kind { SETTINGS, NOTE, VOICE_MODE, GEOFENCE, ALARM }
+}
+
+/**
+ * Menu page rows in display order (0.20.20): settings as
+ * one item, Note and the voice-memo/realtime toggle as
+ * greyed placeholders until those features land
+ * (2026-12-25 owner decision), then the area reminders
+ * and alarms that used to sit inside settings. Summaries
+ * are passed in so this stays pure.
+ */
+object MenuPageRows {
+    fun build(
+        geofenceSummary: String, alarmSummary: String
+    ): List<MenuPageRow> = listOf(
+        MenuPageRow(
+            MenuPageRow.Kind.SETTINGS, "設定",
+            "接続・権限・表示・音声など", enabled = true
+        ),
+        MenuPageRow(
+            MenuPageRow.Kind.NOTE, "Note",
+            "準備中", enabled = false
+        ),
+        MenuPageRow(
+            MenuPageRow.Kind.VOICE_MODE, "音声モード",
+            "ボイスメモ（リアルタイム準備中）", enabled = false
+        ),
+        MenuPageRow(
+            MenuPageRow.Kind.GEOFENCE, "エリアリマインダー",
+            geofenceSummary, enabled = true
+        ),
+        MenuPageRow(
+            MenuPageRow.Kind.ALARM, "アラーム",
+            alarmSummary, enabled = true
+        )
+    )
+}
 
 /**
  * Horizontal-flick pager (0.18.0). A flick counts only when

@@ -58,28 +58,45 @@ fun main() {
         ReplyFontSize.SMALL.textSp < ReplyFontSize.MEDIUM.textSp &&
         ReplyFontSize.MEDIUM.textSp < ReplyFontSize.LARGE.textSp)
 
-    // Pager flick (0.18.0): horizontal-dominant only, no wrap.
-    check("pager left flick to settings",
-        PagerPolicy.target(UiPage.MAIN, -100f, 10f, 48f) == UiPage.SETTINGS)
-    check("pager right flick to menu",
-        PagerPolicy.target(UiPage.MAIN, 100f, -10f, 48f) == UiPage.MENU)
+    // Pager flick (0.18.0; pages chats|main|menu since
+    // 0.20.20): horizontal-dominant only, no wrap.
+    check("pager left flick to menu",
+        PagerPolicy.target(UiPage.MAIN, -100f, 10f, 48f) == UiPage.MENU)
+    check("pager right flick to chats",
+        PagerPolicy.target(UiPage.MAIN, 100f, -10f, 48f) == UiPage.CHATS)
     check("pager back to main",
-        PagerPolicy.target(UiPage.MENU, -100f, 0f, 48f) == UiPage.MAIN &&
-        PagerPolicy.target(UiPage.SETTINGS, 100f, 0f, 48f) == UiPage.MAIN)
+        PagerPolicy.target(UiPage.CHATS, -100f, 0f, 48f) == UiPage.MAIN &&
+        PagerPolicy.target(UiPage.MENU, 100f, 0f, 48f) == UiPage.MAIN)
     check("pager ends do not wrap",
-        PagerPolicy.target(UiPage.MENU, 100f, 0f, 48f) == null &&
-        PagerPolicy.target(UiPage.SETTINGS, -100f, 0f, 48f) == null)
+        PagerPolicy.target(UiPage.CHATS, 100f, 0f, 48f) == null &&
+        PagerPolicy.target(UiPage.MENU, -100f, 0f, 48f) == null)
     check("pager tap ignored",
         PagerPolicy.target(UiPage.MAIN, 10f, 2f, 48f) == null)
     check("pager vertical scroll ignored",
-        PagerPolicy.target(UiPage.SETTINGS, -60f, 80f, 48f) == null &&
+        PagerPolicy.target(UiPage.MENU, -60f, 80f, 48f) == null &&
         PagerPolicy.target(UiPage.MAIN, -90f, 60f, 48f) == null)
     check("pager exactly 2x counts",
-        PagerPolicy.target(UiPage.MAIN, -100f, 50f, 48f) == UiPage.SETTINGS)
+        PagerPolicy.target(UiPage.MAIN, -100f, 50f, 48f) == UiPage.MENU)
     check("pager badge off-main only",
+        PagerPolicy.badgeOnReply(UiPage.CHATS) &&
         PagerPolicy.badgeOnReply(UiPage.MENU) &&
-        PagerPolicy.badgeOnReply(UiPage.SETTINGS) &&
         !PagerPolicy.badgeOnReply(UiPage.MAIN))
+    // Menu page rows (0.20.20): settings / Note grey /
+    // voice mode grey / geofence / alarm, summaries in.
+    run {
+        val rows = MenuPageRows.build("2件", "なし")
+        check("menu rows order",
+            rows.map { it.kind } == listOf(
+                MenuPageRow.Kind.SETTINGS, MenuPageRow.Kind.NOTE,
+                MenuPageRow.Kind.VOICE_MODE,
+                MenuPageRow.Kind.GEOFENCE, MenuPageRow.Kind.ALARM
+            ))
+        check("menu placeholders greyed",
+            !rows[1].enabled && !rows[2].enabled &&
+            rows[0].enabled && rows[3].enabled && rows[4].enabled)
+        check("menu summaries passed through",
+            rows[3].subtitle == "2件" && rows[4].subtitle == "なし")
+    }
     check("reply font sizes",
         ReplyFontSize.SMALL.textSp == 15f &&
         ReplyFontSize.MEDIUM.textSp == 18f &&
@@ -333,12 +350,14 @@ fun main() {
                 ChatPickerRow.Kind.MANUAL
             ))
         val sideRows = ChatPickerRows.build(entries, b)
+        // Stage 2 order (0.20.21): selected first.
         check("picker current side chat checked",
             sideRows.single { it.selected }.title == "Tips" &&
             sideRows.single { it.selected }.subtitle == "現在地" &&
-            !sideRows.first().selected)
+            sideRows.first().selected)
         check("picker unselected subtitle short id",
-            sideRows[1].subtitle == "123e4567…")
+            sideRows.single { it.title == "Atom" }
+                .subtitle == "123e4567…")
         val manualId = "123e4567-e89b-12d3-a456-426614174099"
         val manualRows = ChatPickerRows.build(entries, manualId)
         check("picker manual id outside list selects none",
@@ -348,6 +367,17 @@ fun main() {
         check("picker empty list still has actions",
             emptyRows.size == 3 && emptyRows.first().selected &&
             emptyRows.last().kind == ChatPickerRow.Kind.MANUAL)
+        // Dedicated list chat is machinery (0.20.20):
+        // never a picker row, even when current.
+        val withList = ChatPickerRows.build(
+            entries + SideChatEntry(
+                "Atomサイドチャット一覧", SideChatList.LIST_CHAT_ID
+            ), SideChatList.LIST_CHAT_ID
+        )
+        check("picker excludes dedicated list chat",
+            withList.none {
+                it.chatId == SideChatList.LIST_CHAT_ID
+            } && withList.none { it.selected })
     }
 
     // Settings selection lists (0.18.10): one checked row
@@ -567,6 +597,112 @@ fun main() {
             !MainScreenMode.centered(AvatarState.IDLE, false, true) &&
             MainScreenMode.cameraLarge(true) &&
             !MainScreenMode.cameraLarge(false))
+    }
+
+
+    // UI reorg stage 2/3 (0.20.21, record 125): list
+    // order selected > badged > JSON order, badge
+    // transitions, idle chat-name header, dummy alert.
+    run {
+        val a = "123e4567-e89b-12d3-a456-426614174000"
+        val b = "123e4567-e89b-12d3-a456-426614174001"
+        val c = "123e4567-e89b-12d3-a456-426614174002"
+        val entries = listOf(
+            SideChatEntry("A", a), SideChatEntry("B", b),
+            SideChatEntry("C", c)
+        )
+        val ordered = ChatPickerRows.build(
+            entries, c, setOf(a, ""))
+        check("order selected > badged > json",
+            ordered.take(5).map { it.title } ==
+                listOf("C", "メイン", "A", "B", "一覧を更新"))
+        check("order badge dots point only",
+            ordered.single { it.title == "A" }.badge &&
+            ordered.single { it.title == "メイン" }.badge &&
+            !ordered.single { it.title == "B" }.badge &&
+            !ordered.single { it.title == "C" }.badge &&
+            ordered.single { it.title == "A" }
+                .subtitle == "新着あり")
+        val plain = ChatPickerRows.build(entries, "")
+        check("order no badges keeps json order",
+            plain.take(4).map { it.title } ==
+                listOf("メイン", "A", "B", "C"))
+        val stale = ChatPickerRows.build(entries, a, setOf(a))
+        check("order selected never badged",
+            stale.first().title == "A" && !stale.first().badge)
+
+        check("badge parse main and clear",
+            ChatBadges.parseRequest(
+                mapOf("chat_id" to "")) ==
+                ChatBadges.Request("", false) &&
+            ChatBadges.parseRequest(
+                mapOf("chat_id" to a, "clear" to true)) ==
+                ChatBadges.Request(a, true))
+        check("badge parse rejects junk",
+            ChatBadges.parseRequest(emptyMap()) == null &&
+            ChatBadges.parseRequest(
+                mapOf("chat_id" to "nope")) == null &&
+            ChatBadges.parseRequest(
+                mapOf("chat_id" to "x $a")) == null &&
+            ChatBadges.parseRequest(
+                mapOf("chat_id" to a, "clear" to "yes")) == null)
+        var badges = ChatBadges.apply(
+            emptySet(), ChatBadges.Request(a, false), c)
+        badges = ChatBadges.apply(
+            badges, ChatBadges.Request("", false), c)
+        check("badge apply set", badges == setOf(a, ""))
+        check("badge apply skips open chat",
+            ChatBadges.apply(
+                badges, ChatBadges.Request(c, false), c) ==
+                badges &&
+            ChatBadges.apply(
+                badges, ChatBadges.Request(a, false), a) ==
+                setOf(""))
+        check("badge clear and open-clear",
+            ChatBadges.apply(
+                badges, ChatBadges.Request(a, true), c) ==
+                setOf("") &&
+            ChatBadges.clearedOnOpen(badges, "") == setOf(a) &&
+            ChatBadges.clearedOnOpen(badges, c) == badges)
+        check("badge encode decode round-trip",
+            ChatBadges.decodeStored(
+                ChatBadges.encode(badges)) == badges &&
+            ChatBadges.decodeStored(null).isEmpty() &&
+            ChatBadges.decodeStored("garbage").isEmpty() &&
+            ChatBadges.decodeStored(
+                "[\"\",\"bad\",\"$b\"]") == setOf("", b))
+        check("badge colour is blue (0.20.22)",
+            ChatBadges.COLOR_ARGB == 0xFF1D9BF0.toInt() &&
+            (ChatBadges.COLOR_ARGB and 0xFF) >
+                ((ChatBadges.COLOR_ARGB shr 16) and 0xFF))
+        check("badge spec shape",
+            ChatBadges.spec()["description"] is String &&
+            (ChatBadges.spec()["required"] as Map<*, *>)
+                .containsKey("chat_id"))
+
+        check("chat name header idle only, default off path",
+            ChatNameHeader.shouldShow(
+                true, AvatarState.IDLE, false, false) &&
+            !ChatNameHeader.shouldShow(
+                false, AvatarState.IDLE, false, false) &&
+            !ChatNameHeader.shouldShow(
+                true, AvatarState.RECORDING, false, false) &&
+            !ChatNameHeader.shouldShow(
+                true, AvatarState.IDLE, true, false) &&
+            !ChatNameHeader.shouldShow(
+                true, AvatarState.IDLE, false, true))
+        val headerRows = SettingChoiceRows.chatNameHeader(false)
+        check("chat name header choice rows",
+            headerRows.size == 2 &&
+            headerRows.single { it.selected }.value == "off")
+        val alertRows = SettingChoiceRows.badgeAlert(null)
+        check("badge alert dummy rows",
+            alertRows.size == 3 &&
+            alertRows.single { it.selected }.value ==
+                BadgeAlertMode.LED &&
+            alertRows[1].subtitle.contains("準備中") &&
+            BadgeAlertMode.normalize("junk") ==
+                BadgeAlertMode.LED)
     }
 
     println("ui: $checks checks, failures=$failures")

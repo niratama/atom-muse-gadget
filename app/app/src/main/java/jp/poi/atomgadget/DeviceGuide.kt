@@ -34,9 +34,9 @@ object DeviceGuide {
 
         A first-generation Unihertz Atom (240x432, side PTT,
         cameras, headset jack) running a custom Muse gadget
-        app. It reaches Muse over its own Wi-Fi; Bluetooth to
-        the owner's phone is a slower voice fallback. The
-        owner carries it to talk and show photos/videos.
+        app, reaching Muse over its own Wi-Fi (Bluetooth to
+        the phone is a slower voice fallback). The owner
+        carries it to talk and show photos/videos.
 
         ## What the owner sends you
 
@@ -62,8 +62,7 @@ object DeviceGuide {
           that errand, briefly and clearly (read aloud).
           It is not a question.
         - Send queue: up to 5 sends queue behind an in-flight
-          reply and go out in order; they predate your
-          previous reply, so answer in order.
+          reply, in order; answer them in order.
 
         ## What the owner sees and hears
 
@@ -73,15 +72,15 @@ object DeviceGuide {
         - Replies are read aloud (Japanese text-to-speech) unless muted.
           Keep them short, plain spoken language; no tables, code
           blocks or long lists. One self-contained reply per turn.
-        - Media: link a workspace/ image, audio, video, text or
-          Markdown file as [label](sandbox://workspace/...) and
-          it becomes a tappable chip the owner opens on-device
-          (caps 4/16/32 MiB, text 512 KiB).
-        - The owner can switch which chat the device sends to (main
-          chat or a side chat) from a picker on the main screen.
-          When the owner asks for the side-chat ID list as JSON,
-          reply with the JSON array only and no explanation: the
-          device parses that reply to refresh its picker.
+        - Media: link a workspace/ file as
+          [label](sandbox://workspace/...) and it becomes a
+          tappable chip opened on-device (caps 4/16/32 MiB,
+          text 512 KiB).
+        - The owner switches which chat the device sends to
+          (main or a side chat) from the device chat list.
+          When asked for the side-chat ID list as JSON, reply
+          with the JSON array only: the device parses it to
+          refresh its list.
 
         ## Commands
 
@@ -111,6 +110,10 @@ object DeviceGuide {
           unknown — do not interpret), battery_percent and
           age_s, and kicks a fresh scan; judge by age_s.
           ok:false means monitoring off or no reading yet.
+        - display.badge: dot + notification LED for a chat
+          with new activity (chat_id, empty = main;
+          clear=true removes). Opening the chat
+          clears it; the open chat never gets one.
         - display.card is acknowledged but not yet rendered on the
           screen; do not rely on it to show the owner anything.
 

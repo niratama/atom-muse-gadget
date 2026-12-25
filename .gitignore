@@ -26,3 +26,6 @@ app/.manual-build/
 
 # VOICEVOX spike binaries (branch voicevox-spike; app/fetch-voicevox.sh there)
 app/voicevox/
+
+# badge check runtime state (kiosk sync piggyback)
+badge-check-state.json
