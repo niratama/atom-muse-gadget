@@ -44,6 +44,12 @@ Atom 自身の Wi-Fi から Noise セッションを張ってボイスメモを�
   起こす運用です
 - **読み上げ**: システム TTS（声・高さ・速度を設定で調整可能）と
   sanoTTS-jp（端末内合成、設定で切替。既定はシステム）。
+  システム TTS 側は端末の優先エンジンを使うため、優先エンジンに
+  別アプリの TTS エンジンを選べばその声で読み上げられます。
+  開発者の実機では、優先エンジンに
+  [chibi-tts-android](https://github.com/niratama/chibi-tts-android)
+  （チビTTS、話者 yamato）を選んで実使用中です。
+  Google TTS はフォールバックとして使われます。
   端末の優先 TTS エンジンの切替・更新には自動で追従し、
   優先エンジンが初期化に応答しないときは10秒で見切って
   別エンジンへフォールバックします。設定から手動再接続と
@@ -162,7 +168,8 @@ invoke の params は BLE・Wi-Fi 両経路でハンドラまで通ります。
 ### プロトコルと参照実装
 
 - [facebookincubator/muse-gadget-sdk](https://github.com/facebookincubator/muse-gadget-sdk)
-  （Apache License 2.0）— プロトコル仕様と ESP32 / Linux 参照実装の
+  （Apache License 2.0、ローカル参照コミット `6a1630e`）—
+  プロトコル仕様と ESP32 / Linux 参照実装の
   出典。本リポジトリのコードは、その仕様・参照実装を調査して
   Android（Kotlin）向けに再実装したもので、ペアリングと
   デバイスセッションのロジックは ESP32 / Python 参照実装の
@@ -170,7 +177,8 @@ invoke の params は BLE・Wi-Fi 両経路でハンドラまで通ります。
 - [meta/muse-gadget-sdk](https://github.com/meta/muse-gadget-sdk)
   （Apache License 2.0）— 新しい公式リポジトリ。リアルタイム通話の
   実装形（Noise セッション上の `/voice/realtime`、半二重
-  フォールバック）の確認に使いました
+  フォールバック）の確認に使いました。公式repoの更新は
+  2026-12-26 に main `7765e00` まで確認済みです
 
 ### 同梱・組み込みの第三者コンポーネント
 
@@ -208,13 +216,14 @@ invoke の params は BLE・Wi-Fi 両経路でハンドラまで通ります。
 - [obviyus/rpp-web](https://github.com/obviyus/rpp-web)（MIT）—
   REON POCKET TAG の BLE 広告形式の調査元
 - [niratama/chibi-tts-android](https://github.com/niratama/chibi-tts-android)
-  （コード・モデル・辞書すべて Apache-2.0）— システム TTS
-  エンジンとして差し替えて使う別アプリ。本アプリには
-  同梱していません
+  （コード・モデル・辞書すべて Apache-2.0）— Android 標準の
+  TTS サービスとして動作する別アプリ。端末の優先 TTS エンジンに
+  選ぶと、本アプリの読み上げがその声になります（開発者の実機で
+  話者 yamato を実使用中）。本アプリには同梱していません
 - gpsnmeajp さんの Muse Gadget SDK 調査レポート
   （[gist](https://gist.github.com/gpsnmeajp/55b116ce7731f58eb90121767b32061c)）—
   SDK の細部の調査参考。ライセンス表記は確認できていません
-- tomorrow56 さんの Qiita 記事、szkm555 さんの note 記事 —
+- [tomorrow56 さんの Qiita 記事](https://qiita.com/tomorrow56/items/97c90ce2b552d64f6a05)、
+  [szkm555 さんの note 記事](https://note.com/szkm555/n/n07b6b19a9b58) —
   ボイスメモ方式と字幕のみの標準仕様、読み上げは端末側
-  フックという整理の参考。記事 URL とライセンス表記は
-  記録に残っていないため、ここでは名前のみ挙げます
+  フックという整理の参考。ライセンス表記は確認できていません
