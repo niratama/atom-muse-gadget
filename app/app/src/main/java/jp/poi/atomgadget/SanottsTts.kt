@@ -196,7 +196,8 @@ class SanottsEngine(
      * utterance was submitted — aborts before speaking.
      */
     fun speak(
-        text: String, gen: Long, alarmUsage: Boolean = false
+        text: String, gen: Long, alarmUsage: Boolean = false,
+        preferredDevice: android.media.AudioDeviceInfo? = null
     ): Boolean {
         if (isStale(gen)) return false
         if (!ensureInit()) return false
@@ -248,6 +249,19 @@ class SanottsEngine(
         var anySpoken = false
         var drained = false
         try {
+            // Pin to the BT earphone when the caller
+            // found one (0.20.23, record 126) so replies
+            // cannot fall back to the loudspeaker.
+            if (preferredDevice != null) {
+                val ok = try {
+                    at.setPreferredDevice(preferredDevice)
+                } catch (e: Exception) { false }
+                log(
+                    "sanotts: pin bt-a2dp ok=$ok routed=" +
+                        (at.routedDevice?.type?.toString()
+                            ?: "null")
+                )
+            }
             at.play()
             for ((i, seg) in segments.withIndex()) {
                 if (isStale(gen)) break

@@ -341,6 +341,8 @@ class MainActivity : Activity() {
     private lateinit var chatNameHeaderView: TextView
     private lateinit var chatNameHeaderSettingView: TextView
     private lateinit var badgeAlertView: TextView
+    private lateinit var silentModeView: TextView
+    private lateinit var btEarphoneMicView: TextView
     /** Chip columns under the main bubble texts (98). */
     private lateinit var userChips: LinearLayout
     private lateinit var replyChips: LinearLayout
@@ -2445,6 +2447,12 @@ class MainActivity : Activity() {
                     chatNameHeaderEnabled())
             SettingChoiceKind.BADGE_ALERT ->
                 SettingChoiceRows.badgeAlert(badgeAlertMode())
+            SettingChoiceKind.SILENT_MODE ->
+                SettingChoiceRows.silentMode(
+                    silentModeBehavior())
+            SettingChoiceKind.BT_EARPHONE_MIC ->
+                SettingChoiceRows.btEarphoneMic(
+                    btEarphoneMicEnabled())
         }
         for (row in rows) {
             settingChoiceList.addView(listRow(
@@ -2615,14 +2623,24 @@ class MainActivity : Activity() {
                 refreshChatNameHeader()
             }
             SettingChoiceKind.BADGE_ALERT -> {
-                // Stored only for now: vibrate/sound are
-                // dummies until the silent-mode audio
-                // rework (0.20.21).
                 uiPrefs().edit().putString(
                     "badge_alert_mode",
                     BadgeAlertMode.normalize(row.value)
                 ).apply()
                 refreshBadgeAlertSummary()
+            }
+            SettingChoiceKind.SILENT_MODE -> {
+                uiPrefs().edit().putString(
+                    "silent_mode_behavior",
+                    AudioPolicy.normalizeBehavior(row.value)
+                ).apply()
+                refreshSilentModeSummary()
+            }
+            SettingChoiceKind.BT_EARPHONE_MIC -> {
+                uiPrefs().edit().putBoolean(
+                    "bt_earphone_mic", row.value == "on"
+                ).apply()
+                refreshBtEarphoneMicSummary()
             }
         }
         if (kind.stayOpen) {
@@ -2935,6 +2953,37 @@ class MainActivity : Activity() {
     }
 
     private fun beepNfc() {
+        // Manner mode (0.20.23): vibrate instead.
+        val am = getSystemService(
+            android.content.Context.AUDIO_SERVICE
+        ) as? android.media.AudioManager
+        val earphone = headsetPlugged || try {
+            am?.getDevices(
+                android.media.AudioManager
+                    .GET_DEVICES_OUTPUTS
+            )?.any {
+                AudioPolicy.isEarphoneOutputType(it.type)
+            } ?: false
+        } catch (e: Exception) { false }
+        if (AudioPolicy.decide(
+                AudioPolicy.SoundKind.BEEP,
+                am?.ringerMode
+                    ?: AudioPolicy.RINGER_NORMAL,
+                silentModeBehavior(), earphone
+            ) == AudioPolicy.Decision.VIBRATE
+        ) {
+            try {
+                (getSystemService(
+                    android.content.Context.VIBRATOR_SERVICE
+                ) as? android.os.Vibrator)?.vibrate(
+                    android.os.VibrationEffect
+                        .createWaveform(
+                            longArrayOf(0, 80), -1
+                        )
+                )
+            } catch (e: Exception) { /* ignore */ }
+            return
+        }
         Thread {
             var track: AudioTrack? = null
             try {
@@ -6120,6 +6169,29 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun silentModeBehavior(): String =
+        AudioPolicy.normalizeBehavior(
+            uiPrefs().getString(
+                "silent_mode_behavior", null))
+
+    private fun btEarphoneMicEnabled(): Boolean =
+        uiPrefs().getBoolean("bt_earphone_mic", true)
+
+    private fun refreshSilentModeSummary() {
+        if (::silentModeView.isInitialized) {
+            silentModeView.text =
+                AudioPolicy.behaviorLabelJa(
+                    silentModeBehavior())
+        }
+    }
+
+    private fun refreshBtEarphoneMicSummary() {
+        if (::btEarphoneMicView.isInitialized) {
+            btEarphoneMicView.text =
+                if (btEarphoneMicEnabled()) "ON" else "OFF"
+        }
+    }
+
     private fun refreshBadgeAlertSummary() {
         if (::badgeAlertView.isInitialized) {
             badgeAlertView.text =
@@ -6570,8 +6642,8 @@ class MainActivity : Activity() {
             showSettingChoice(SettingChoiceKind.SCREENSAVER_DELAY)
         }
         // Idle chat-name header (0.20.21, default OFF)
-        // and badge alert mode (LED only; vibrate/sound
-        // are dummies until the audio rework).
+        // and badge alert mode (vibrate/sound real
+        // since 0.20.23).
         chatNameHeaderSettingView = settingRow(
             list, "待機中のチャット名表示",
             if (chatNameHeaderEnabled()) "ON" else "OFF"
@@ -6583,6 +6655,22 @@ class MainActivity : Activity() {
             BadgeAlertMode.labelJa(badgeAlertMode())
         ) {
             showSettingChoice(SettingChoiceKind.BADGE_ALERT)
+        }
+        // Silent-mode behaviour + BT earphone mic
+        // (0.20.23, record 126).
+        silentModeView = settingRow(
+            list, "マナーモード時の音",
+            AudioPolicy.behaviorLabelJa(
+                silentModeBehavior())
+        ) {
+            showSettingChoice(SettingChoiceKind.SILENT_MODE)
+        }
+        btEarphoneMicView = settingRow(
+            list, "BTイヤホンマイク",
+            if (btEarphoneMicEnabled()) "ON" else "OFF"
+        ) {
+            showSettingChoice(
+                SettingChoiceKind.BT_EARPHONE_MIC)
         }
         ttsStateView = settingRow(list, "読み上げ（TTS）", "ON") {
             showSettingChoice(SettingChoiceKind.TTS_ENABLED)
@@ -6681,6 +6769,13 @@ class MainActivity : Activity() {
             runtime?.let {
                 AecProbe.availabilitySummary(it.aecAvailability())
             } ?: "未取得"
+        )
+        // Audio in/out state (0.20.23, record 126):
+        // ringer, wired, BT A2DP/SCO at a glance for
+        // routing checks with the earphones on.
+        settingRow(
+            list, "音声入出力",
+            runtime?.audioRouteSummary() ?: "未取得"
         )
         upsideSummary = settingRow(
             list, "逆さ演出（手動）", "現在 portrait・タップで再生→回転"

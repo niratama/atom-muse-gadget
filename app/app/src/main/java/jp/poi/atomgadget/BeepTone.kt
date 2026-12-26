@@ -23,18 +23,28 @@ object BeepTone {
         START("start", listOf(880 to 150)),
         STOP("stop", listOf(660 to 120, 0 to 80, 660 to 120)),
         NACK("nack", listOf(220 to 250)),
+        // Badge sound (0.20.23): rising two-tone,
+        // distinct from start/stop feedback.
+        BADGE("badge", listOf(1046 to 120, 0 to 60, 1568 to 160)),
     }
 
-    /** Render one beep kind to mono PCM16 samples. */
-    fun render(kind: Kind): ShortArray {
+    /**
+     * Render one beep kind to mono PCM16 samples.
+     * [sampleRate] is 44.1 kHz normally; during SCO
+     * the downlink is 8 kHz mono (0.20.27, record
+     * 130), so the beep is rendered at that rate.
+     */
+    fun render(
+        kind: Kind, sampleRate: Int = SAMPLE_RATE
+    ): ShortArray {
         var total = 0
-        for ((_, ms) in kind.segments) total += SAMPLE_RATE * ms / 1000
+        for ((_, ms) in kind.segments) total += sampleRate * ms / 1000
         val out = ShortArray(total)
         var pos = 0
         for ((freq, ms) in kind.segments) {
-            val n = SAMPLE_RATE * ms / 1000
+            val n = sampleRate * ms / 1000
             if (freq > 0) {
-                val fade = min(SAMPLE_RATE * FADE_MS / 1000, n / 2)
+                val fade = min(sampleRate * FADE_MS / 1000, n / 2)
                 for (i in 0 until n) {
                     val env = when {
                         fade <= 0 -> 1.0
@@ -42,7 +52,7 @@ object BeepTone {
                         i >= n - fade -> (n - 1 - i).toDouble() / fade
                         else -> 1.0
                     }
-                    val v = sin(2.0 * PI * freq * i / SAMPLE_RATE) *
+                    val v = sin(2.0 * PI * freq * i / sampleRate) *
                         AMPLITUDE * env
                     out[pos + i] = v.toInt().toShort()
                 }

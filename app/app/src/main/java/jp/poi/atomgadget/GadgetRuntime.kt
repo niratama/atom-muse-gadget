@@ -30,6 +30,7 @@ import android.database.ContentObserver
 import android.hardware.input.InputManager
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
+import android.media.AudioFocusRequest
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.AudioAttributes
@@ -251,7 +252,7 @@ class GadgetRuntime(private val appContext: Context) {
         private const val CHUNK_MAGIC = 0xFE
         private const val CHUNK_HEADER_BYTES = 3
         private const val MAX_NOTIFY_CHUNK = 160
-        const val VERSION = "0.20.22"
+        const val VERSION = "0.20.33"
         // Badge LED notification (0.20.21): own channel /
         // id / request code, distinct from the resident
         // service notification (id 1, request code 2).
@@ -1962,6 +1963,28 @@ class GadgetRuntime(private val appContext: Context) {
             // session (record 118); follows BT audio presence
             // and wired plug state from here on.
             startBtMediaDiag()
+            // SCO link state for the BT earphone mic
+            // (0.20.23, record 126).
+            appContext.registerReceiver(
+                scoReceiver,
+                IntentFilter(
+                    AudioManager
+                        .ACTION_SCO_AUDIO_STATE_UPDATED
+                )
+            )
+            // HFP vendor AT diagnostic (0.20.26,
+            // record 129); log-only.
+            try {
+                appContext.registerReceiver(
+                    vendorHeadsetReceiver,
+                    IntentFilter(
+                        android.bluetooth.BluetoothHeadset
+                            .ACTION_VENDOR_SPECIFIC_HEADSET_EVENT
+                    )
+                )
+            } catch (e: Exception) {
+                log("btvendor: register failed: ${e.message}")
+            }
             refreshHeadsetDetail()
         } catch (e: Exception) {
             log("headset: plug detection start failed: ${e.message}")
@@ -1975,6 +1998,12 @@ class GadgetRuntime(private val appContext: Context) {
         try { appContext.unregisterReceiver(headsetPlugReceiver) }
         catch (e: Exception) { /* ignore */ }
         stopBtMediaDiag()
+        try { appContext.unregisterReceiver(scoReceiver) }
+        catch (e: Exception) { /* ignore */ }
+        try {
+            appContext.unregisterReceiver(vendorHeadsetReceiver)
+        } catch (e: Exception) { /* ignore */ }
+        stopBtSco("service stop")
         releaseHeadsetWakeLock("service stop")
     }
 
@@ -2832,6 +2861,509 @@ class GadgetRuntime(private val appContext: Context) {
         }
     }
 
+    // --------------------------------- audio policy (0.20.23)
+    //
+    // Silent-mode (manner) handling + BT earphone
+    // in/out routing (record 126). Decisions are the
+    // pure AudioPolicy; this side reads the ringer
+    // mode / device list and acts. Alarms always
+    // sound; reply speech, beeps and badge sound
+    // degrade to vibration in manner mode when the
+    // setting follows the ringer (default).
+
+    private fun audioManager(): AudioManager? =
+        appContext.getSystemService(Context.AUDIO_SERVICE)
+            as? AudioManager
+
+    private fun ringerMode(): Int =
+        audioManager()?.ringerMode
+            ?: AudioPolicy.RINGER_NORMAL
+
+    fun silentModeBehavior(): String =
+        AudioPolicy.normalizeBehavior(
+            uiPrefs().getString("silent_mode_behavior", null)
+        )
+
+    fun btEarphoneMicEnabled(): Boolean =
+        uiPrefs().getBoolean("bt_earphone_mic", true)
+
+    /**
+     * Wired or BT earphone connected (0.20.33,
+     * record 136): manner mode may still sound
+     * then, because nothing reaches the room.
+     */
+    private fun earphoneConnected(): Boolean =
+        headsetPlugged || outputDevices().any {
+            AudioPolicy.isEarphoneOutputType(it.type)
+        }
+
+    private fun audioDecision(
+        kind: AudioPolicy.SoundKind
+    ): AudioPolicy.Decision = AudioPolicy.decide(
+        kind, ringerMode(), silentModeBehavior(),
+        earphoneConnected()
+    )
+
+    /** Short vibration instead of a sound (manner). */
+    private fun vibratePattern(
+        timings: LongArray, why: String
+    ) {
+        try {
+            val vibrator = appContext.getSystemService(
+                Context.VIBRATOR_SERVICE
+            ) as? Vibrator ?: return
+            vibrator.vibrate(
+                VibrationEffect.createWaveform(timings, -1),
+                AudioAttributes.Builder()
+                    .setUsage(
+                        AudioAttributes
+                            .USAGE_ASSISTANCE_SONIFICATION
+                    )
+                    .setContentType(
+                        AudioAttributes
+                            .CONTENT_TYPE_SONIFICATION
+                    )
+                    .build()
+            )
+            log("audio: vibrate ($why, " +
+                "ringer=${AudioPolicy.ringerLabelJa(ringerMode())})")
+        } catch (e: Exception) {
+            log("audio: vibrate failed: ${e.message}")
+        }
+    }
+
+    /** Output devices by type, empty on failure. */
+    private fun outputDevices(): List<AudioDeviceInfo> =
+        try {
+            audioManager()
+                ?.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+                ?.toList() ?: emptyList()
+        } catch (e: Exception) { emptyList() }
+
+    private fun inputDevices(): List<AudioDeviceInfo> =
+        try {
+            audioManager()
+                ?.getDevices(AudioManager.GET_DEVICES_INPUTS)
+                ?.toList() ?: emptyList()
+        } catch (e: Exception) { emptyList() }
+
+    /**
+     * Pin our own AudioTracks to the BT earphone
+     * (A2DP) when present and nothing wired is
+     * plugged in (record 126): USAGE_MEDIA alone
+     * left the 2026-12-23 case on the loudspeaker.
+     * Returns the pinned type name for logging.
+     */
+    private fun pinOutputToBt(track: AudioTrack): String {
+        val outs = outputDevices()
+        val type = AudioPolicy.preferredOutputType(
+            wiredPlugged = headsetPlugged,
+            btA2dpPresent = outs.any {
+                it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
+            }
+        ) ?: return "default"
+        val dev = outs.firstOrNull { it.type == type }
+            ?: return "default"
+        val ok = try {
+            track.setPreferredDevice(dev)
+        } catch (e: Exception) { false }
+        return "bt-a2dp(ok=$ok)"
+    }
+
+    /**
+     * Pin a beep track: SCO device while the SCO
+     * link is up (A2DP suspended then), else the
+     * record-126 A2DP pin. Returns a log label.
+     */
+    private fun pinBeepOutput(
+        track: AudioTrack, sco: Boolean
+    ): String {
+        if (!sco) return pinOutputToBt(track)
+        val outs = outputDevices()
+        val type = AudioPolicy.beepOutputType(
+            wiredPlugged = headsetPlugged,
+            btA2dpPresent = outs.any {
+                it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
+            },
+            scoConnected = true
+        ) ?: return "default"
+        val dev = outs.firstOrNull { it.type == type }
+            ?: return "bt-sco(absent)"
+        val ok = try {
+            track.setPreferredDevice(dev)
+        } catch (e: Exception) { false }
+        return "bt-sco(ok=$ok)"
+    }
+
+    /** A2DP output device to pin tracks to, if any. */
+    private fun btA2dpOutputDevice(): AudioDeviceInfo? {
+        val outs = outputDevices()
+        val type = AudioPolicy.preferredOutputType(
+            wiredPlugged = headsetPlugged,
+            btA2dpPresent = outs.any {
+                it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
+            }
+        ) ?: return null
+        return outs.firstOrNull { it.type == type }
+    }
+
+    /** One-line audio state for the debug settings row. */
+    fun audioRouteSummary(): String {
+        val outs = outputDevices()
+        val btA2dp = outs.any {
+            it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
+        }
+        val scoAvail = try {
+            audioManager()?.isBluetoothScoAvailableOffCall
+                ?: false
+        } catch (e: Exception) { false }
+        return "マナー=${AudioPolicy.ringerLabelJa(ringerMode())}" +
+            "・有線=${if (headsetPlugged) "接続" else "なし"}" +
+            "・BT出力=${if (btA2dp) "A2DP" else "なし"}" +
+            "・SCO=${if (scoConnected) "接続中"
+                else if (scoAvail) "利用可" else "不可"}" +
+            "・BTマイク=${if (btEarphoneMicEnabled()) "ON" else "OFF"}"
+    }
+
+    // BT SCO mic link (0.20.23): brought up only for
+    // the duration of a recording that chose it, so
+    // A2DP playback quality / battery are untouched
+    // the rest of the time. State changes arrive on
+    // ACTION_SCO_AUDIO_STATE_UPDATED and are logged.
+    // 0.20.24: the recorder waits for the link to
+    // connect before starting (awaitBtSco) -- pinning
+    // the SCO input before link-up captured digital
+    // silence for the whole turn in the 2026-12-26
+    // field test, and 0.20.23 also lacked the
+    // MODIFY_AUDIO_SETTINGS permission, so the link
+    // never came up at all.
+    @Volatile private var scoConnected = false
+    // SCO link-up budget before builtin fallback.
+    private val SCO_CONNECT_TIMEOUT_MS = 2_500L
+    @Volatile private var scoWanted = false
+    // Audio focus held only while SCO is wanted
+    // (0.20.28, record 131).
+    private var scoFocusRequest: AudioFocusRequest? = null
+    // Downlink silence keepalive (0.20.32,
+    // record 135): held for the whole SCO
+    // recording; see AudioPolicy constants.
+    @Volatile private var scoKeepaliveStop = true
+    private var scoKeepaliveTrack: AudioTrack? = null
+    private var scoKeepaliveThread: Thread? = null
+    @Volatile private var scoKeepaliveWrites = 0L
+    private val scoFocusListener =
+        AudioManager.OnAudioFocusChangeListener { change ->
+            log("audio: SCO focus change=$change " +
+                "wanted=$scoWanted connected=$scoConnected")
+        }
+    private val scoReceiver = object : BroadcastReceiver() {
+        override fun onReceive(
+            context: Context?, intent: Intent?
+        ) {
+            if (intent?.action !=
+                AudioManager.ACTION_SCO_AUDIO_STATE_UPDATED
+            ) return
+            val state = intent.getIntExtra(
+                AudioManager.EXTRA_SCO_AUDIO_STATE,
+                AudioManager.SCO_AUDIO_STATE_ERROR
+            )
+            scoConnected =
+                state == AudioManager.SCO_AUDIO_STATE_CONNECTED
+            // 0.20.25 (record 128): while SCO is up the
+            // earphone 1-press arrives as an HFP hangup,
+            // not MEDIA_PLAY (dumpsys EVENT_TYPE_HANGUP_
+            // CALL 14:54:18 / 14:54:39 on 2026-12-26,
+            // no btmedia line), so the link drop is the
+            // toggle-stop click. NEXT/PREVIOUS still
+            // arrive as AVRCP media keys during SCO.
+            if (state ==
+                    AudioManager.SCO_AUDIO_STATE_DISCONNECTED &&
+                AudioPolicy.scoHangupEndsToggle(
+                    scoWanted, headsetToggle.recording)
+            ) {
+                log("audio: SCO dropped mid-toggle; " +
+                    "treating as earphone 1-press stop")
+                executeWorker {
+                    endToggleTurn(
+                        "bt earphone hangup (1-press)",
+                        beep = true)
+                }
+            }
+            log(
+                "audio: SCO state=" + when (state) {
+                    AudioManager.SCO_AUDIO_STATE_CONNECTED ->
+                        "connected"
+                    AudioManager.SCO_AUDIO_STATE_CONNECTING ->
+                        "connecting"
+                    AudioManager.SCO_AUDIO_STATE_DISCONNECTED ->
+                        "disconnected"
+                    else -> "error($state)"
+                } + " wanted=$scoWanted"
+            )
+        }
+    }
+
+    // HFP vendor-specific AT event diagnostic
+    // (0.20.26, record 129): during SCO the earphone
+    // 1-press arrives as AT+CHUP (HFP), consumed by
+    // Telecom/HeadsetStateMachine, never as
+    // MEDIA_PLAY (record 128). Some stacks surface
+    // vendor AT commands (e.g. +IPHONEACCEV battery)
+    // as ACTION_VENDOR_SPECIFIC_HEADSET_EVENT
+    // broadcasts; log cmd/type/arg-count only (no
+    // device address, no arg values) to learn
+    // whether button presses are visible here at
+    // all. Diagnostic only; the SCO-drop toggle
+    // stop stays the working path.
+    private val vendorHeadsetReceiver =
+        object : BroadcastReceiver() {
+            override fun onReceive(
+                context: Context?, intent: Intent?
+            ) {
+                if (intent?.action !=
+                    android.bluetooth.BluetoothHeadset
+                        .ACTION_VENDOR_SPECIFIC_HEADSET_EVENT
+                ) return
+                val cmd = intent.getStringExtra(
+                    android.bluetooth.BluetoothHeadset
+                        .EXTRA_VENDOR_SPECIFIC_HEADSET_EVENT_CMD
+                )
+                val type = intent.getIntExtra(
+                    android.bluetooth.BluetoothHeadset
+                        .EXTRA_VENDOR_SPECIFIC_HEADSET_EVENT_CMD_TYPE,
+                    -1
+                )
+                val args = intent.getSerializableExtra(
+                    android.bluetooth.BluetoothHeadset
+                        .EXTRA_VENDOR_SPECIFIC_HEADSET_EVENT_ARGS
+                ) as? Array<*>
+                log(
+                    "btvendor: cmd=${cmd?.take(32)} " +
+                        "type=$type args=${args?.size ?: -1} " +
+                        "scoWanted=$scoWanted " +
+                        "scoConnected=$scoConnected"
+                )
+            }
+        }
+
+    private fun startBtSco(tag: String): Boolean {
+        val am = audioManager() ?: return false
+        scoWanted = true
+        scoConnected = false
+        return try {
+            // Next single variable (0.20.28, record
+            // 131): request transient-exclusive focus
+            // with voice-communication attributes
+            // before bringing SCO up. A denial is
+            // logged but does not block recording, so
+            // the capture-stats ratio stays comparable.
+            val focusRequest = AudioFocusRequest.Builder(
+                AudioPolicy.SCO_FOCUS_GAIN
+            ).setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(
+                        AudioAttributes
+                            .USAGE_VOICE_COMMUNICATION)
+                    .setContentType(
+                        AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+            ).setOnAudioFocusChangeListener(
+                scoFocusListener
+            ).build()
+            scoFocusRequest = focusRequest
+            val focusResult =
+                am.requestAudioFocus(focusRequest)
+            log("$tag: SCO focus request result=" +
+                "$focusResult gain=" +
+                "${AudioPolicy.SCO_FOCUS_GAIN}")
+            am.mode = AudioManager.MODE_IN_COMMUNICATION
+            am.startBluetoothSco()
+            am.isBluetoothScoOn = true
+            log("$tag: SCO start requested " +
+                "(connected=$scoConnected)")
+            true
+        } catch (e: Exception) {
+            // 0.20.24: a failed start (e.g. the missing
+            // MODIFY_AUDIO_SETTINGS of 0.20.23) must not
+            // leave scoWanted set -- the recorder would
+            // pin the dead SCO input and capture silence
+            // for the whole turn (2026-12-26 field test:
+            // 9.4 s at peak 5/32767).
+            scoWanted = false
+            abandonScoFocus(am, tag)
+            log("$tag: SCO start failed: ${e.message}")
+            false
+        }
+    }
+
+    private fun abandonScoFocus(
+        am: AudioManager, tag: String
+    ) {
+        val request = scoFocusRequest ?: return
+        scoFocusRequest = null
+        try {
+            val result = am.abandonAudioFocusRequest(request)
+            log("$tag: SCO focus abandoned result=$result")
+        } catch (e: Exception) {
+            log("$tag: SCO focus abandon failed: " +
+                "${e.message}")
+        }
+    }
+
+    /**
+     * Wait (worker thread, recorder not started yet)
+     * for the SCO audio link to actually connect.
+     * Pinning the SCO input before the link is up
+     * fed digital silence on this stack, so the
+     * recording only starts once connected; on
+     * timeout the caller falls back to the builtin
+     * mic instead of recording silence. The toggle
+     * start beep fires after this returns, so the
+     * user hears when to speak.
+     */
+    private fun awaitBtSco(tag: String): Boolean {
+        val deadline = System.currentTimeMillis() +
+            SCO_CONNECT_TIMEOUT_MS
+        while (!scoConnected &&
+            System.currentTimeMillis() < deadline
+        ) {
+            try {
+                Thread.sleep(50)
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+                break
+            }
+        }
+        log("$tag: SCO await connected=$scoConnected")
+        return scoConnected
+    }
+
+    /**
+     * Stream digital silence on the SCO downlink
+     * for the whole recording (0.20.32, record
+     * 135). Failure only logs: recording proceeds
+     * exactly as before, so the capture-stats
+     * ratio stays comparable either way.
+     */
+    private fun startScoKeepalive(tag: String) {
+        if (scoKeepaliveThread?.isAlive == true) return
+        scoKeepaliveStop = false
+        scoKeepaliveWrites = 0L
+        val rate = AudioPolicy.SCO_KEEPALIVE_RATE_HZ
+        val chunk = ShortArray(
+            AudioPolicy.SCO_KEEPALIVE_CHUNK_SAMPLES)
+        val track = try {
+            val minBuf = AudioTrack.getMinBufferSize(
+                rate, AudioFormat.CHANNEL_OUT_MONO,
+                AudioFormat.ENCODING_PCM_16BIT)
+            AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(
+                            AudioAttributes
+                                .USAGE_VOICE_COMMUNICATION)
+                        .setContentType(
+                            AudioAttributes
+                                .CONTENT_TYPE_SPEECH)
+                        .build()
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setSampleRate(rate)
+                        .setEncoding(
+                            AudioFormat
+                                .ENCODING_PCM_16BIT)
+                        .setChannelMask(
+                            AudioFormat
+                                .CHANNEL_OUT_MONO)
+                        .build()
+                )
+                .setBufferSizeInBytes(
+                    maxOf(minBuf, chunk.size * 2 * 4))
+                .setTransferMode(
+                    AudioTrack.MODE_STREAM)
+                .build()
+        } catch (e: Exception) {
+            log("$tag: SCO keepalive start failed: " +
+                "${e.message}")
+            scoKeepaliveStop = true
+            return
+        }
+        scoKeepaliveTrack = track
+        val pinned = pinBeepOutput(track, true)
+        try {
+            track.play()
+        } catch (e: Exception) {
+            log("$tag: SCO keepalive play failed: " +
+                "${e.message}")
+            stopScoKeepalive(tag)
+            return
+        }
+        log("$tag: SCO keepalive started rate=$rate " +
+            "routed=" + (track.routedDevice?.let {
+                audioDeviceTypeName(it.type)
+            } ?: "null") + " pin=$pinned")
+        scoKeepaliveThread = Thread({
+            while (!scoKeepaliveStop) {
+                val n = try {
+                    track.write(chunk, 0, chunk.size)
+                } catch (e: Exception) {
+                    if (!scoKeepaliveStop) {
+                        log("$tag: SCO keepalive " +
+                            "write threw: ${e.message}")
+                    }
+                    break
+                }
+                if (n <= 0) {
+                    if (!scoKeepaliveStop) {
+                        log("$tag: SCO keepalive " +
+                            "write error $n; stopping")
+                    }
+                    break
+                }
+                scoKeepaliveWrites++
+            }
+        }, "sco-keepalive").apply {
+            isDaemon = true; start()
+        }
+    }
+
+    private fun stopScoKeepalive(tag: String) {
+        val track = scoKeepaliveTrack ?: return
+        scoKeepaliveStop = true
+        scoKeepaliveTrack = null
+        try { track.pause() } catch (e: Exception) { }
+        try { track.flush() } catch (e: Exception) { }
+        try { track.stop() } catch (e: Exception) { }
+        try { track.release() } catch (e: Exception) { }
+        val thread = scoKeepaliveThread
+        scoKeepaliveThread = null
+        try { thread?.join(500) } catch (e: Exception) { }
+        log("$tag: SCO keepalive stopped " +
+            "writes=$scoKeepaliveWrites")
+    }
+
+    private fun stopBtSco(tag: String) {
+        stopScoKeepalive(tag)
+        if (!scoWanted && scoFocusRequest == null) return
+        scoWanted = false
+        val am = audioManager() ?: return
+        try {
+            am.isBluetoothScoOn = false
+            am.stopBluetoothSco()
+            if (am.mode ==
+                AudioManager.MODE_IN_COMMUNICATION
+            ) {
+                am.mode = AudioManager.MODE_NORMAL
+            }
+            log("$tag: SCO stopped")
+        } catch (e: Exception) {
+            log("$tag: SCO stop failed: ${e.message}")
+        } finally {
+            abandonScoFocus(am, tag)
+        }
+    }
+
     /**
      * Short earphone beep for screen-off feedback: 880 Hz on
      * start, 660 Hz double-beep on stop, 220 Hz NACK when a
@@ -2846,22 +3378,59 @@ class GadgetRuntime(private val appContext: Context) {
      * after the beep is the natural rhythm anyway.
      */
     private fun beep(kind: BeepTone.Kind) {
-        log("headset: beep ${kind.label}")
+        // Manner mode (0.20.23): vibrate the same
+        // rhythm instead of sounding, unless the
+        // setting says always sound.
+        if (audioDecision(AudioPolicy.SoundKind.BEEP) ==
+            AudioPolicy.Decision.VIBRATE
+        ) {
+            vibratePattern(
+                when (kind) {
+                    BeepTone.Kind.START ->
+                        longArrayOf(0, 80)
+                    BeepTone.Kind.STOP ->
+                        longArrayOf(0, 70, 80, 70)
+                    BeepTone.Kind.NACK ->
+                        longArrayOf(0, 220)
+                    BeepTone.Kind.BADGE ->
+                        longArrayOf(0, 70, 90, 70)
+                },
+                "beep ${kind.label}"
+            )
+            return
+        }
+        // 0.20.27 (record 130): while SCO is up,
+        // A2DP is suspended, so an A2DP-pinned
+        // USAGE_MEDIA beep never reaches the
+        // earphone (start beep inaudible,
+        // 2026-12-26 16:40). Ride the SCO downlink
+        // instead: voice-communication usage, SCO
+        // device pin, 8 kHz rendering.
+        val sco = scoConnected
+        val rate = AudioPolicy.beepSampleRateHz(sco)
+        log("headset: beep ${kind.label} sco=$sco")
         Thread {
             var track: AudioTrack? = null
             try {
-                val pcm = BeepTone.render(kind)
+                val pcm = BeepTone.render(kind, rate)
                 val bytes = pcm.size * 2
                 track = AudioTrack.Builder()
                     .setAudioAttributes(
                         AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setUsage(
+                                if (sco) {
+                                    AudioAttributes
+                                        .USAGE_VOICE_COMMUNICATION
+                                } else {
+                                    AudioAttributes.USAGE_MEDIA
+                                }
+                            )
                             .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
                             .build()
                     )
                     .setAudioFormat(
                         AudioFormat.Builder()
-                            .setSampleRate(BeepTone.SAMPLE_RATE)
+                            .setSampleRate(rate)
                             .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                             .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                             .build()
@@ -2870,9 +3439,16 @@ class GadgetRuntime(private val appContext: Context) {
                     .setTransferMode(AudioTrack.MODE_STATIC)
                     .build()
                 track.write(pcm, 0, pcm.size)
+                val pinned = pinBeepOutput(track, sco)
                 track.play()
+                log(
+                    "headset: beep routed=" +
+                        (track.routedDevice?.let {
+                            audioDeviceTypeName(it.type)
+                        } ?: "null") + " pin=$pinned"
+                )
                 // Static mode: wait out the buffer, then release.
-                Thread.sleep(pcm.size * 1000L / BeepTone.SAMPLE_RATE + 100)
+                Thread.sleep(pcm.size * 1000L / rate + 100)
             } catch (e: Exception) {
                 log("headset: beep failed: ${e.message}")
             } finally {
@@ -4041,34 +4617,167 @@ class GadgetRuntime(private val appContext: Context) {
         )
     }
 
-    private fun preferHeadsetMic(recorder: AudioRecord, tag: String) {
-        if (!headsetPlugged || !headsetMicPresent) return
-        try {
-            val am = appContext.getSystemService(Context.AUDIO_SERVICE)
-                as? AudioManager ?: return
-            val dev = am.getDevices(AudioManager.GET_DEVICES_INPUTS)
-                .firstOrNull { it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET }
-            if (dev == null) {
-                log("$tag: headset mic plugged but no wired input device listed")
-                return
-            }
-            val ok = recorder.setPreferredDevice(dev)
-            log("$tag: setPreferredDevice(wired headset mic)=$ok")
-        } catch (e: Exception) {
-            log("$tag: setPreferredDevice failed: ${e.message}")
-        }
+    /**
+     * Choose and prefer the recording mic (0.20.23,
+     * record 126): wired headset mic first (proven),
+     * then the BT earphone mic over SCO when enabled
+     * and a BT audio device is present, else builtin.
+     * Returns the chosen route; BT_SCO also brings
+     * the SCO link up (stopped by [stopBtSco] when
+     * the recording ends). setPreferredDevice is a
+     * preference, so a link that never connects
+     * degrades to whatever the stack routes instead
+     * of silence; the route logs show the truth.
+     */
+    /**
+     * Route choice alone, before the recorder exists;
+     * callers hand the route to [captureSource] and
+     * [preferMic]. (0.20.24-0.20.26 used the
+     * VOICE_COMMUNICATION source for SCO; 0.20.27
+     * records SCO with plain MIC, record 130.)
+     */
+    private fun micRouteChoice(
+        tag: String
+    ): AudioPolicy.MicRoute {
+        val am = audioManager()
+        val btPresent = detectBtAudio().first
+        val scoAvail = try {
+            am?.isBluetoothScoAvailableOffCall ?: false
+        } catch (e: Exception) { false }
+        val route = AudioPolicy.micRoute(
+            wiredMicPresent = headsetPlugged &&
+                headsetMicPresent,
+            btAudioPresent = btPresent,
+            btMicEnabled = btEarphoneMicEnabled(),
+            scoAvailableOffCall = scoAvail
+        )
+        log(
+            "$tag: mic route choice=$route " +
+                "wired=$headsetPlugged/$headsetMicPresent " +
+                "bt=$btPresent scoAvail=$scoAvail " +
+                "btMicSetting=${btEarphoneMicEnabled()}"
+        )
+        return route
     }
 
-    private fun logAudioRoute(recorder: AudioRecord, tag: String) {
+    /**
+     * Route choice + SCO link-up, resolved BEFORE the
+     * recorder exists (0.20.26, record 129): the
+     * capture rate depends on the final route (SCO
+     * records at 8 kHz, see AudioPolicy.captureRateHz),
+     * so a failed SCO start must fall back to BUILTIN
+     * before AudioRecord creation, not after.
+     */
+    private fun resolveMicRoute(
+        tag: String
+    ): AudioPolicy.MicRoute {
+        val route = micRouteChoice(tag)
+        if (route != AudioPolicy.MicRoute.BT_SCO) return route
+        if (!startBtSco(tag) || !awaitBtSco(tag)) {
+            // Never record a SCO input that is not
+            // carrying audio: that records silence
+            // for the whole turn.
+            stopBtSco(tag)
+            log("$tag: SCO unavailable; " +
+                "falling back to builtin mic")
+            return AudioPolicy.MicRoute.BUILTIN
+        }
+        // Link is up: hold the downlink open with
+        // silence for the recording (record 135).
+        startScoKeepalive(tag)
+        return route
+    }
+
+    private fun captureSource(
+        route: AudioPolicy.MicRoute
+    ): Int =
+        // 0.20.31 (record 134): SCO route records
+        // with VOICE_RECOGNITION, the next single
+        // variable. MIC (0.20.27-0.20.30) carried
+        // the wearer's voice but read-starved at
+        // ratio 0.31-0.45 through rate, focus,
+        // buffer and priority changes, and the
+        // 2026-12-26 17:34-17:36 test-audio turns
+        // arrived at peak 94-156 / rms 7-12 and
+        // were discarded by the silence guard.
+        // VOICE_RECOGNITION is the source tuned
+        // for ASR (no AGC/NS assumptions on some
+        // HALs); other routes keep plain MIC.
+        if (route == AudioPolicy.MicRoute.BT_SCO) {
+            MediaRecorder.AudioSource
+                .VOICE_RECOGNITION
+        } else {
+            MediaRecorder.AudioSource.MIC
+        }
+
+    private fun preferMic(
+        recorder: AudioRecord, tag: String,
+        route: AudioPolicy.MicRoute
+    ): AudioPolicy.MicRoute {
+        when (route) {
+            AudioPolicy.MicRoute.WIRED -> {
+                val dev = inputDevices().firstOrNull {
+                    it.type ==
+                        AudioDeviceInfo.TYPE_WIRED_HEADSET
+                }
+                if (dev == null) {
+                    log("$tag: headset mic plugged but " +
+                        "no wired input device listed")
+                } else {
+                    val ok = try {
+                        recorder.setPreferredDevice(dev)
+                    } catch (e: Exception) { false }
+                    log("$tag: setPreferredDevice" +
+                        "(wired headset mic)=$ok")
+                }
+            }
+            AudioPolicy.MicRoute.BT_SCO -> {
+                // Link already up (resolveMicRoute);
+                // do NOT pin the SCO input with
+                // setPreferredDevice (0.20.25, record
+                // 128): setBluetoothScoOn already forces
+                // FOR_RECORD/FOR_COMMUNICATION to BT_SCO
+                // (dumpsys audio). Let the stack route;
+                // the route log verifies.
+                log("$tag: SCO input via stack routing " +
+                    "(no preferred-device pin)")
+            }
+            AudioPolicy.MicRoute.BUILTIN -> Unit
+        }
+        return route
+    }
+
+    private fun logAudioRoute(recorder: AudioRecord, tag: String, route: AudioPolicy.MicRoute) {
         val routed = try {
             recorder.routedDevice?.let { audioDeviceTypeName(it.type) } ?: "null"
         } catch (e: Exception) {
             "error:${e.message}"
         }
         log(
-            "$tag: route source=MIC routed=$routed " +
-                "headsetPlugged=$headsetPlugged headsetMic=$headsetMicPresent"
+            "$tag: route source=" +
+                "${if (route == AudioPolicy.MicRoute.BT_SCO) "VOICE_RECOGNITION" else "MIC"}" +
+                " routed=$routed " +
+                "headsetPlugged=$headsetPlugged " +
+                "headsetMic=$headsetMicPresent " +
+                "scoWanted=$scoWanted scoConnected=$scoConnected"
         )
+        // SCO connects ~1 s after the request; log
+        // where the recorder actually sits then, so a
+        // head-on-builtin / body-on-earphone split (or
+        // a link that never came up) is visible.
+        if (scoWanted) {
+            avatarHandler.postDelayed({
+                val late = try {
+                    recorder.routedDevice?.let {
+                        audioDeviceTypeName(it.type)
+                    } ?: "null"
+                } catch (e: Exception) { "released" }
+                log(
+                    "$tag: route recheck routed=$late " +
+                        "scoConnected=$scoConnected"
+                )
+            }, 1_200L)
+        }
     }
 
     // AEC availability probe (0.20.17, record 120): ahead
@@ -4146,6 +4855,8 @@ class GadgetRuntime(private val appContext: Context) {
         AudioDeviceInfo.TYPE_WIRED_HEADSET -> "wired-headset"
         AudioDeviceInfo.TYPE_WIRED_HEADPHONES -> "wired-headphones"
         AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> "bluetooth-sco"
+        AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> "bluetooth-a2dp"
+        AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "builtin-speaker"
         AudioDeviceInfo.TYPE_USB_DEVICE -> "usb-device"
         AudioDeviceInfo.TYPE_USB_HEADSET -> "usb-headset"
         else -> "type$type"
@@ -4168,6 +4879,28 @@ class GadgetRuntime(private val appContext: Context) {
         var thread: Thread? = null
         val startedMs = System.currentTimeMillis()
         val levels = LevelStats()
+        // Final mic route / capture rate (0.20.26,
+        // record 129): SCO records at 8 kHz and is
+        // upsampled x2 into the 16 kHz PCM stream.
+        var route = AudioPolicy.MicRoute.BUILTIN
+        var rateHz = CAPTURE_RATE_HZ
+        // Raw read statistics: the 2026-12-26 SCO
+        // turns delivered far fewer samples than
+        // wall time (0.7 s in a 7.7 s hold), so log
+        // reads/samples/wall to see starvation
+        // directly instead of inferring it.
+        var reads = 0
+        var readSamples = 0L
+        var firstReadMs = 0L
+        var lastReadMs = 0L
+        var maxReadGapMs = 0L
+        // Delivered-but-zero samples and long read
+        // gaps (0.20.30, record 133): the 17:21 WAV
+        // had real speech, then ~2 s of exact zeros,
+        // so distinguish HAL-supplied silence from
+        // samples that never arrived.
+        var zeroSamples = 0L
+        var longGaps = 0
     }
 
     @Volatile private var memoCapture: MemoSession? = null
@@ -4245,19 +4978,24 @@ class GadgetRuntime(private val appContext: Context) {
         val session = MemoSession()
         memoCapture = session
         fun fail(reason: String) {
+            stopBtSco("memo")
             log("memo: capture not started: $reason")
             if (memoCapture === session) memoCapture = null
             try { session.recorder?.release() } catch (e: Exception) { /* ignore */ }
             session.recorder = null
         }
+        val micRoute = resolveMicRoute("memo")
+        session.route = micRoute
+        session.rateHz = AudioPolicy.captureRateHz(micRoute)
         val minBuf = AudioRecord.getMinBufferSize(
-            CAPTURE_RATE_HZ, AudioFormat.CHANNEL_IN_MONO,
+            session.rateHz, AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT
         )
-        val bufBytes = maxOf(minBuf, CAPTURE_RATE_HZ * 2 / 5) // 200 ms
+        val bufBytes = AudioPolicy.captureBufferBytes(
+            micRoute, session.rateHz, minBuf)
         val recorder = try {
             AudioRecord(
-                MediaRecorder.AudioSource.MIC, CAPTURE_RATE_HZ,
+                captureSource(micRoute), session.rateHz,
                 AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
                 bufBytes
             )
@@ -4270,7 +5008,7 @@ class GadgetRuntime(private val appContext: Context) {
             fail("AudioRecord not initialized (state=${recorder.state})")
             return
         }
-        preferHeadsetMic(recorder, "memo")
+        preferMic(recorder, "memo", micRoute)
         try {
             recorder.startRecording()
         } catch (e: Exception) {
@@ -4281,19 +5019,36 @@ class GadgetRuntime(private val appContext: Context) {
             fail("not recording after startRecording (state=${recorder.recordingState})")
             return
         }
-        logAudioRoute(recorder, "memo")
+        logAudioRoute(recorder, "memo", micRoute)
         probeAecCreate(recorder)
         acquireWakeLock()
         session.thread = Thread({ memoCaptureLoop(session) }, "memo-capture")
             .apply { isDaemon = true; start() }
-        log("memo: recording started (16 kHz mono PCM16, cap ${VoiceMemo.MAX_RECORD_MS / 1000}s)")
+        log("memo: recording started (${session.rateHz} Hz mono PCM16" +
+            (if (session.rateHz != CAPTURE_RATE_HZ)
+                " -> upsample x2 to $CAPTURE_RATE_HZ Hz" else "") +
+            ", route=$micRoute, bufBytes=$bufBytes" +
+            " minBuf=$minBuf, cap ${VoiceMemo.MAX_RECORD_MS / 1000}s)")
         updateStatus("録音中（Wi-Fiボイスメモ）")
         notifyRecording(true, 0f, session.startedMs)
     }
 
     private fun memoCaptureLoop(session: MemoSession) {
         val recorder = session.recorder ?: return
-        val samples = ShortArray(CAPTURE_RATE_HZ / 10) // 100 ms
+        if (session.route == AudioPolicy.MicRoute.BT_SCO) {
+            // SCO delivery gaps run ~264 ms average
+            // (record 133); keep the reader schedulable
+            // so a late wakeup cannot add overflow
+            // drops on top of the HAL's own pacing.
+            try {
+                android.os.Process.setThreadPriority(
+                    android.os.Process
+                        .THREAD_PRIORITY_URGENT_AUDIO)
+            } catch (e: Exception) { /* ignore */ }
+        }
+        val samples = ShortArray(session.rateHz / 10) // 100 ms
+        val upsampled = ShortArray(samples.size * 2)
+        val upsampler = Upsampler2x()
         val maxBytes = (VoiceMemo.MAX_RECORD_MS / 1000).toInt() * CAPTURE_RATE_HZ * 2
         while (!session.stopRequested) {
             val n = try {
@@ -4306,16 +5061,45 @@ class GadgetRuntime(private val appContext: Context) {
                 if (!session.stopRequested) log("memo: capture read error $n; stopping")
                 break
             }
-            val chunkPeak = session.levels.add(samples, n)
+            val nowMs = System.currentTimeMillis()
+            if (session.firstReadMs == 0L) {
+                session.firstReadMs = nowMs
+            } else {
+                val gap = nowMs - session.lastReadMs
+                if (gap > session.maxReadGapMs) {
+                    session.maxReadGapMs = gap
+                }
+                if (gap > 200) session.longGaps++
+            }
+            session.lastReadMs = nowMs
+            session.reads++
+            session.readSamples += n
+            for (i in 0 until n) {
+                if (samples[i].toInt() == 0) {
+                    session.zeroSamples++
+                }
+            }
+            // SCO 8 kHz -> 16 kHz (0.20.26, record 129);
+            // native routes pass through unchanged.
+            val out: ShortArray
+            val outCount: Int
+            if (session.rateHz == CAPTURE_RATE_HZ) {
+                out = samples
+                outCount = n
+            } else {
+                out = upsampled
+                outCount = upsampler.process(samples, n, upsampled)
+            }
+            val chunkPeak = session.levels.add(out, outCount)
             notifyRecording(
                 true, LevelStats.meterFraction(chunkPeak), session.startedMs
             )
             synchronized(session.pcm) {
                 if (session.pcm.size() < maxBytes) {
-                    val le = ByteArray(n * 2)
-                    for (i in 0 until n) {
-                        le[i * 2] = (samples[i].toInt() and 0xff).toByte()
-                        le[i * 2 + 1] = ((samples[i].toInt() ushr 8) and 0xff).toByte()
+                    val le = ByteArray(outCount * 2)
+                    for (i in 0 until outCount) {
+                        le[i * 2] = (out[i].toInt() and 0xff).toByte()
+                        le[i * 2 + 1] = ((out[i].toInt() ushr 8) and 0xff).toByte()
                     }
                     session.pcm.write(le, 0, minOf(le.size, maxBytes - session.pcm.size()))
                 }
@@ -4327,6 +5111,7 @@ class GadgetRuntime(private val appContext: Context) {
     private fun stopMemoCapture(send: Boolean) {
         val session = memoCapture ?: return
         memoCapture = null
+        stopBtSco("memo")
         session.stopRequested = true
         try { session.recorder?.stop() } catch (e: Exception) { /* ignore */ }
         session.thread?.join(1000)
@@ -4335,8 +5120,35 @@ class GadgetRuntime(private val appContext: Context) {
         notifyRecording(false, 0f, session.startedMs)
         val pcm = synchronized(session.pcm) { session.pcm.toByteArray() }
         val seconds = pcm.size / 2.0 / CAPTURE_RATE_HZ
+        // Read-starvation diagnostic (0.20.26, record
+        // 129): samples delivered vs wall time at the
+        // capture rate; ratio ~1.0 is realtime.
+        val readWallMs = if (session.firstReadMs == 0L) 0L
+            else session.lastReadMs - session.firstReadMs
+        val expectedSamples =
+            readWallMs * session.rateHz / 1000
+        log(
+            "memo: capture stats route=${session.route} " +
+                "rate=${session.rateHz} reads=${session.reads} " +
+                "samples=${session.readSamples} " +
+                "expected~$expectedSamples wallMs=$readWallMs " +
+                "maxReadGapMs=${session.maxReadGapMs} " +
+                "longGaps=${session.longGaps} " +
+                "zeroSamples=${session.zeroSamples}"
+        )
         if (!send) {
             log("memo: recording discarded (${pcm.size}B PCM, ${session.levels.summary()})")
+            releaseWakeLockIfIdle()
+            return
+        }
+        if (AudioPolicy.isDigitalSilence(
+                session.levels.peak, session.levels.rms)) {
+            // Dead input path (record 128): do not post
+            // silence and earn a hallucinated transcript.
+            log("memo: recording is digital silence " +
+                "(${pcm.size}B PCM, ${session.levels.summary()}); not posting")
+            updateStatus("音が入っていませんでした")
+            beep(BeepTone.Kind.NACK)
             releaseWakeLockIfIdle()
             return
         }
@@ -4465,9 +5277,9 @@ class GadgetRuntime(private val appContext: Context) {
     // in ui prefs; the LED rides a dedicated low-
     // importance notification (lights on, no sound) so
     // it works screen-off without touching the resident
-    // service notification. Vibrate/sound are stored
-    // settings only (dummy) until the silent-mode audio
-    // rework. Logs carry the short id prefix and the
+    // service notification. Vibrate/sound per the
+    // badge-alert setting (0.20.23). Logs carry the
+    // short id prefix and the
     // badge count only, never chat names.
     private val badgeLock = Any()
 
@@ -4492,13 +5304,17 @@ class GadgetRuntime(private val appContext: Context) {
             ?: return linkedMapOf(
                 "ok" to false, "error" to "invalid_params"
             )
+        var newlyBadged = false
         val next = synchronized(badgeLock) {
-            val applied = ChatBadges.apply(
-                ChatBadges.decodeStored(
-                    uiPrefs().getString("chat_badges", null)
-                ),
-                request, sideChatId()
+            val before = ChatBadges.decodeStored(
+                uiPrefs().getString("chat_badges", null)
             )
+            val applied = ChatBadges.apply(
+                before, request, sideChatId()
+            )
+            newlyBadged = !request.clear &&
+                request.chatId !in before &&
+                request.chatId in applied
             saveBadges(applied)
             applied
         }
@@ -4511,6 +5327,7 @@ class GadgetRuntime(private val appContext: Context) {
                 " badges=${next.size}"
         )
         syncBadgeNotification()
+        if (newlyBadged) badgeAlert()
         uiListener?.onBadgesChanged()
         return linkedMapOf(
             "ok" to true, "badges" to next.size,
@@ -4538,6 +5355,40 @@ class GadgetRuntime(private val appContext: Context) {
             )
             syncBadgeNotification()
             uiListener?.onBadgesChanged()
+        }
+    }
+
+    /**
+     * Badge vibrate/sound (0.20.23, record 126; the
+     * setting was a stored dummy in 0.20.21). Fires
+     * once per newly badged chat, not on re-set or
+     * clear. Sound degrades to vibration in manner
+     * mode when following the ringer; LED-only mode
+     * stays silent even then.
+     */
+    private fun badgeAlert() {
+        val mode = BadgeAlertMode.normalize(
+            uiPrefs().getString("badge_alert_mode", null)
+        )
+        when (mode) {
+            BadgeAlertMode.LED_VIBRATE ->
+                vibratePattern(
+                    longArrayOf(0, 70, 90, 70), "badge"
+                )
+            BadgeAlertMode.LED_SOUND -> {
+                if (audioDecision(
+                        AudioPolicy.SoundKind.BADGE
+                    ) == AudioPolicy.Decision.VIBRATE
+                ) {
+                    vibratePattern(
+                        longArrayOf(0, 70, 90, 70),
+                        "badge (manner)"
+                    )
+                } else {
+                    beep(BeepTone.Kind.BADGE)
+                }
+            }
+            else -> log("mg: badge alert LED only")
         }
     }
 
@@ -5277,7 +6128,10 @@ class GadgetRuntime(private val appContext: Context) {
             ttsEngine() != SanottsPrefs.ENGINE_SYSTEM
         ) return
         flushSpeechQueue("TTS tuning preview")
-        speakReply("こんにちは、ごまです。声の調整をしています。")
+        speakReply(
+            "こんにちは、ごまです。声の調整をしています。",
+            userInitiated = true
+        )
     }
 
     /**
@@ -5582,9 +6436,29 @@ class GadgetRuntime(private val appContext: Context) {
      * utterance finishes. PTT/recording start flushes the
      * queue (user interrupt).
      */
-    private fun speakReply(text: String, force: Boolean = false) {
+    private fun speakReply(
+        text: String, force: Boolean = false,
+        userInitiated: Boolean = false
+    ) {
         if (!force && !isTtsEnabled()) {
             log("memo: TTS off; reply shown only (len=${text.length})")
+            return
+        }
+        // Manner mode (0.20.23, record 126): replies
+        // are shown only and the device vibrates once,
+        // unless the setting always sounds. Alarms
+        // (force) and explicit previews the owner just
+        // tapped (userInitiated) still speak.
+        if (!force && !userInitiated &&
+            audioDecision(AudioPolicy.SoundKind.SPEECH) ==
+                AudioPolicy.Decision.VIBRATE
+        ) {
+            log(
+                "memo: manner mode; reply shown only " +
+                    "(len=${text.length}, " +
+                    "ringer=${AudioPolicy.ringerLabelJa(ringerMode())})"
+            )
+            vibratePattern(longArrayOf(0, 90), "reply")
             return
         }
         // Plain-speech shaping (0.13.6): Markdown/URLs dropped,
@@ -5890,6 +6764,24 @@ class GadgetRuntime(private val appContext: Context) {
             TextToSpeech(appContext, listener)
         }
         createdRef = created
+        // Pin the utterance attributes to media/speech
+        // (0.20.23, record 126): with no attributes the
+        // engine picks its own usage, and the
+        // 2026-12-23 case had replies on the loudspeaker
+        // while BT earphones were connected. Media
+        // usage is what A2DP routing keys on.
+        try {
+            created.setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(
+                        AudioAttributes.CONTENT_TYPE_SPEECH
+                    )
+                    .build()
+            )
+        } catch (e: Exception) {
+            log("memo: TTS setAudioAttributes failed: ${e.message}")
+        }
         tts = created
         ttsReady = false
         if (pendingInitStatus != null) {
@@ -6100,7 +6992,10 @@ class GadgetRuntime(private val appContext: Context) {
                         // not silence the label.
                         engine.speak(
                             item.text, gen,
-                            alarmUsage = item.forced
+                            alarmUsage = item.forced,
+                            preferredDevice =
+                                if (item.forced) null
+                                else btA2dpOutputDevice()
                         )
                     } catch (e: Throwable) {
                         log("sanotts: speak threw: ${e.message}"); false
@@ -6139,15 +7034,19 @@ class GadgetRuntime(private val appContext: Context) {
             // Forced alarm speech on STREAM_ALARM (#15):
             // the default media stream is silent at media
             // volume 0.
-            val params = if (item.forced) {
-                android.os.Bundle().apply {
-                    putInt(
-                        TextToSpeech.Engine.KEY_PARAM_STREAM,
+            // Explicit stream (0.20.23): alarm for
+            // forced label speech, media otherwise, so
+            // no engine default can park replies on a
+            // non-A2DP stream (record 126).
+            val params = android.os.Bundle().apply {
+                putInt(
+                    TextToSpeech.Engine.KEY_PARAM_STREAM,
+                    if (item.forced) {
                         android.media.AudioManager.STREAM_ALARM
-                    )
-                }
-            } else {
-                null
+                    } else {
+                        android.media.AudioManager.STREAM_MUSIC
+                    }
+                )
             }
             val r = try {
                 engine.speak(
@@ -6162,7 +7061,11 @@ class GadgetRuntime(private val appContext: Context) {
             log(
                 "memo: TTS speak submitted (len=${item.text.length}, " +
                     "waiting=${speechQueue.waitingCount()}, result=$r, " +
-                    "engine=${systemTtsEngineName ?: "?"}, $tuning)"
+                    "engine=${systemTtsEngineName ?: "?"}, $tuning, " +
+                    "btA2dp=${outputDevices().any {
+                        it.type ==
+                            AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
+                    }}, wired=$headsetPlugged)"
             )
             if (r == TextToSpeech.SUCCESS) {
                 armSpeechWatchdogLocked(item)
@@ -6709,6 +7612,11 @@ class GadgetRuntime(private val appContext: Context) {
         var recorder: AudioRecord? = null
         val startedMs = System.currentTimeMillis()
         val levels = LevelStats()
+        // Final mic route / capture rate (0.20.26,
+        // record 129): SCO 8 kHz upsampled x2 into
+        // the 16 kHz LC3 frames.
+        var route = AudioPolicy.MicRoute.BUILTIN
+        var rateHz = CAPTURE_RATE_HZ
         var captureThread: Thread? = null
         var senderThread: Thread? = null
     }
@@ -6778,6 +7686,7 @@ class GadgetRuntime(private val appContext: Context) {
         }
         flushSpeechQueue("recording start")
         fun fail(reason: String) {
+            stopBtSco("mg")
             log("mg: capture not started: $reason (signalling only)")
             synchronized(captureLock) { if (capture === session) capture = null }
             try { session.recorder?.release() } catch (e: Exception) { /* ignore */ }
@@ -6788,14 +7697,17 @@ class GadgetRuntime(private val appContext: Context) {
             fail("RECORD_AUDIO permission not granted")
             return
         }
+        val micRoute = resolveMicRoute("mg")
+        session.route = micRoute
+        session.rateHz = AudioPolicy.captureRateHz(micRoute)
         val minBuf = AudioRecord.getMinBufferSize(
-            CAPTURE_RATE_HZ, AudioFormat.CHANNEL_IN_MONO,
+            session.rateHz, AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT
         )
         val bufBytes = maxOf(minBuf, CAPTURE_FRAME_SAMPLES * 2 * 8)
         val recorder = try {
             AudioRecord(
-                MediaRecorder.AudioSource.MIC, CAPTURE_RATE_HZ,
+                captureSource(micRoute), session.rateHz,
                 AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
                 bufBytes
             )
@@ -6808,7 +7720,7 @@ class GadgetRuntime(private val appContext: Context) {
             fail("AudioRecord not initialized (state=${recorder.state})")
             return
         }
-        preferHeadsetMic(recorder, "mg")
+        preferMic(recorder, "mg", micRoute)
         try {
             recorder.startRecording()
         } catch (e: Exception) {
@@ -6823,9 +7735,10 @@ class GadgetRuntime(private val appContext: Context) {
             .apply { isDaemon = true; start() }
         session.captureThread = Thread({ captureLoop(session) }, "ptt-audio-capture")
             .apply { isDaemon = true; start() }
-        logAudioRoute(recorder, "mg")
+        logAudioRoute(recorder, "mg", micRoute)
         notifyRecording(true, 0f, session.startedMs)
         log("mg: capture started (LC3 ${CAPTURE_RATE_HZ} Hz mono, " +
+            "capture ${session.rateHz} Hz route=$micRoute, " +
             "${CAPTURE_FRAME_BYTES} B / 10 ms frames, buffer $bufBytes B)")
     }
 
@@ -6834,10 +7747,28 @@ class GadgetRuntime(private val appContext: Context) {
         val recorder = session.recorder ?: return
         val encoder = Lc3Encoder()
         val pcm = ShortArray(CAPTURE_FRAME_SAMPLES)
+        // SCO 8 kHz: read half-frames and upsample x2
+        // into each 16 kHz LC3 frame (0.20.26,
+        // record 129). Native routes read directly.
+        val raw = ShortArray(CAPTURE_FRAME_SAMPLES / 2)
+        val upsampler = Upsampler2x()
         var filled = 0
         while (!session.stopRequested) {
             val n = try {
-                recorder.read(pcm, filled, CAPTURE_FRAME_SAMPLES - filled)
+                if (session.rateHz == CAPTURE_RATE_HZ) {
+                    recorder.read(pcm, filled, CAPTURE_FRAME_SAMPLES - filled)
+                } else {
+                    val rn = recorder.read(
+                        raw, filled / 2,
+                        CAPTURE_FRAME_SAMPLES / 2 - filled / 2
+                    )
+                    if (rn > 0) {
+                        val tmp = ShortArray(rn * 2)
+                        upsampler.process(raw, rn, tmp)
+                        System.arraycopy(tmp, 0, pcm, filled, rn * 2)
+                        rn * 2
+                    } else rn
+                }
             } catch (e: Exception) {
                 if (!session.stopRequested) log("mg: capture read threw: ${e.message}")
                 break
@@ -7150,6 +8081,7 @@ class GadgetRuntime(private val appContext: Context) {
 
     private fun stopCaptureClaimed(session: CaptureSession, flush: Boolean) {
         session.stopRequested = true
+        stopBtSco("mg")
         try { session.recorder?.stop() } catch (e: Exception) { /* ignore */ }
         session.captureThread?.join(1000)
         var flushMs = 0L

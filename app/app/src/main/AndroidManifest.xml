@@ -23,6 +23,11 @@
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <!-- PTT voice capture (0.5.0): runtime permission at targetSdk 28 -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- BT SCO mic (0.20.23, fixed 0.20.24): startBluetoothSco /
+         setBluetoothScoOn / setMode throw SecurityException
+         without this normal permission; the recorder then
+         pinned the dead SCO input and captured silence. -->
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <!-- M4 residency (0.6.0): foreground service + wake lock + Doze exemption request -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />

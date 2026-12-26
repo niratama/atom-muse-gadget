@@ -34,9 +34,9 @@ object DeviceGuide {
 
         A first-generation Unihertz Atom (240x432, side PTT,
         cameras, headset jack) running a custom Muse gadget
-        app, reaching Muse over its own Wi-Fi (Bluetooth to
-        the phone is a slower voice fallback). The owner
-        carries it to talk and show photos/videos.
+        app over its own Wi-Fi (Bluetooth to the phone is a
+        slower voice fallback). The owner carries it to
+        talk and show photos/videos.
 
         ## What the owner sends you
 
@@ -61,21 +61,21 @@ object DeviceGuide {
           リストバンド回収". Reply by reminding the owner of
           that errand, briefly and clearly (read aloud).
           It is not a question.
-        - Send queue: up to 5 sends queue behind an in-flight
-          reply, in order; answer them in order.
+        - Send queue: up to 5 sends queue behind a reply;
+          answer them in order.
 
         ## What the owner sees and hears
 
         - The screen shows an animated avatar (idle, recording,
           thinking, speaking, disconnected), the latest reply in a
           bubble, and a history of the last 16 turns.
-        - Replies are read aloud (Japanese text-to-speech) unless muted.
-          Keep them short, plain spoken language; no tables, code
-          blocks or long lists. One self-contained reply per turn.
+        - Replies are read aloud (Japanese text-to-speech) unless muted
+          or in silent (manner) mode without earphones, when they
+          show only and the device vibrates. Keep them short, plain spoken
+          language; one self-contained reply per turn.
         - Media: link a workspace/ file as
           [label](sandbox://workspace/...) and it becomes a
-          tappable chip opened on-device (caps 4/16/32 MiB,
-          text 512 KiB).
+          tappable chip opened on-device.
         - The owner switches which chat the device sends to
           (main or a side chat) from the device chat list.
           When asked for the side-chat ID list as JSON, reply

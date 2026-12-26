@@ -744,11 +744,12 @@ object ChatBadges {
 }
 
 /**
- * Badge alert mode setting (0.20.21): LED only for now.
- * Vibrate / sound choices are stored but deliberately
- * do nothing yet (dummy) — they land together with the
- * silent-mode handling in the audio rework TODO, so the
- * setting surface exists without half-wired behaviour.
+ * Badge alert mode setting (0.20.21 stored dummy;
+ * made real in 0.20.23 with the silent-mode audio
+ * rework, record 126): on a newly set badge, LED only,
+ * LED + vibrate, or LED + sound. In silent (manner)
+ * mode the sound choice degrades to vibration when
+ * the silent-mode behaviour follows the ringer.
  */
 object BadgeAlertMode {
     const val LED = "led"
@@ -758,9 +759,288 @@ object BadgeAlertMode {
     fun normalize(value: String?): String =
         if (value in CHOICES) value!! else LED
     fun labelJa(value: String?): String = when (normalize(value)) {
-        LED_VIBRATE -> "LED＋バイブ（準備中）"
-        LED_SOUND -> "LED＋音（準備中）"
+        LED_VIBRATE -> "LED＋バイブ"
+        LED_SOUND -> "LED＋音"
         else -> "LEDのみ"
+    }
+}
+
+/**
+ * Silent-mode (manner) audio policy + earphone routing
+ * choices (0.20.23, record 126). Pure: the runtime
+ * feeds it the AudioManager ringer mode and the device
+ * types present, and acts on the decision.
+ *
+ * Behaviour setting: EARPHONE (default since
+ * 0.20.33, record 136) sounds while a wired or BT
+ * earphone is connected even in manner mode -- the
+ * sound stays in the earphone, not the room -- and
+ * vibrates otherwise; FOLLOW silences reply speech,
+ * beeps and badge sound while the ringer is
+ * vibrate/silent and vibrates instead; ALWAYS keeps
+ * sounding (the pre-0.20.23 behaviour). Alarms always
+ * sound regardless — an explicit alarm must not be
+ * swallowed by manner mode (the owner can still stop
+ * it with PTT / the earphone button).
+ */
+object AudioPolicy {
+    const val FOLLOW = "follow"
+    const val EARPHONE = "earphone"
+    const val ALWAYS = "always"
+    val BEHAVIORS = listOf(EARPHONE, FOLLOW, ALWAYS)
+    fun normalizeBehavior(value: String?): String =
+        if (value in BEHAVIORS) value!! else EARPHONE
+    fun behaviorLabelJa(value: String?): String =
+        when (normalizeBehavior(value)) {
+            ALWAYS -> "マナーでも鳴らす"
+            FOLLOW -> "マナーに従う"
+            else -> "イヤホン接続中は鳴らす（既定）"
+        }
+
+    // AudioManager ringer modes, as literals to stay
+    // pure JVM: SILENT=0, VIBRATE=1, NORMAL=2.
+    const val RINGER_SILENT = 0
+    const val RINGER_VIBRATE = 1
+    const val RINGER_NORMAL = 2
+
+    fun ringerLabelJa(ringerMode: Int): String =
+        when (ringerMode) {
+            RINGER_SILENT -> "サイレント"
+            RINGER_VIBRATE -> "バイブ"
+            else -> "通常"
+        }
+
+    enum class SoundKind { SPEECH, BEEP, BADGE, ALARM }
+    enum class Decision { SOUND, VIBRATE }
+
+    fun decide(
+        kind: SoundKind, ringerMode: Int,
+        behavior: String?,
+        earphoneConnected: Boolean = false
+    ): Decision {
+        if (kind == SoundKind.ALARM) return Decision.SOUND
+        if (ringerMode == RINGER_NORMAL) {
+            return Decision.SOUND
+        }
+        return when (normalizeBehavior(behavior)) {
+            ALWAYS -> Decision.SOUND
+            // 0.20.33 (record 136): with an earphone
+            // connected the sound does not reach the
+            // room, so manner mode need not silence
+            // it (2026-12-26 18:07 owner request,
+            // after wired earphones also stayed
+            // silent in manner mode). Badge sound
+            // follows the same rule.
+            EARPHONE -> if (earphoneConnected) {
+                Decision.SOUND
+            } else {
+                Decision.VIBRATE
+            }
+            else -> Decision.VIBRATE
+        }
+    }
+
+    // AudioDeviceInfo types, literals (pure JVM):
+    // WIRED_HEADSET=3, WIRED_HEADPHONES=4,
+    // BLUETOOTH_SCO=7, BLUETOOTH_A2DP=8, BUILTIN_MIC=15.
+    const val TYPE_WIRED_HEADSET = 3
+    const val TYPE_WIRED_HEADPHONES = 4
+    const val TYPE_BLUETOOTH_SCO = 7
+    const val TYPE_BLUETOOTH_A2DP = 8
+    const val TYPE_BUILTIN_MIC = 15
+
+    /** Output types that keep sound off the speaker. */
+    fun isEarphoneOutputType(type: Int): Boolean =
+        type == TYPE_WIRED_HEADSET ||
+            type == TYPE_WIRED_HEADPHONES ||
+            type == TYPE_BLUETOOTH_SCO ||
+            type == TYPE_BLUETOOTH_A2DP
+
+    enum class MicRoute { WIRED, BT_SCO, BUILTIN }
+
+    /**
+     * Recording mic choice: a wired headset mic wins
+     * (proven path, no link setup), then the BT
+     * earphone mic over SCO when the setting allows
+     * and a BT audio device is present, else builtin.
+     * SCO needs the link brought up at record start,
+     * so it is only chosen when explicitly enabled.
+     */
+    fun micRoute(
+        wiredMicPresent: Boolean,
+        btAudioPresent: Boolean,
+        btMicEnabled: Boolean,
+        scoAvailableOffCall: Boolean
+    ): MicRoute = when {
+        wiredMicPresent -> MicRoute.WIRED
+        btAudioPresent && btMicEnabled &&
+            scoAvailableOffCall -> MicRoute.BT_SCO
+        else -> MicRoute.BUILTIN
+    }
+
+    /**
+     * Preferred output type for our own AudioTracks
+     * (beeps, sanoTTS): pin to A2DP when a BT earphone
+     * is present and nothing wired is plugged in, so
+     * the sound cannot fall back to the loudspeaker
+     * (2026-12-23 report: TTS from the speaker with BT
+     * earphones connected). Null = system default
+     * (wired / speaker), which already routes right.
+     */
+    fun preferredOutputType(
+        wiredPlugged: Boolean, btA2dpPresent: Boolean
+    ): Int? = if (!wiredPlugged && btA2dpPresent) {
+        TYPE_BLUETOOTH_A2DP
+    } else {
+        null
+    }
+
+    /**
+     * Beep output while the SCO link is up (0.20.27,
+     * record 130): A2DP is suspended during SCO, so
+     * the start beep pinned to A2DP (record 126)
+     * never reached the earphone (2026-12-26 16:40
+     * report; log showed beep routed=bluetooth-a2dp
+     * with SCO connected, while the stop beep after
+     * SCO teardown used the same pin and was the
+     * audible one). During SCO the beep must ride
+     * the SCO downlink instead.
+     */
+    fun beepOutputType(
+        wiredPlugged: Boolean, btA2dpPresent: Boolean,
+        scoConnected: Boolean
+    ): Int? = if (scoConnected && !wiredPlugged) {
+        TYPE_BLUETOOTH_SCO
+    } else {
+        preferredOutputType(wiredPlugged, btA2dpPresent)
+    }
+
+    /** SCO downlink is 8 kHz mono; render beeps so. */
+    fun beepSampleRateHz(scoConnected: Boolean): Int =
+        if (scoConnected) 8_000 else 44_100
+
+    /**
+     * SCO link dropped while we wanted it up and a
+     * toggle recording is running (0.20.25, record
+     * 128): during SCO the earphone's 1-press is an
+     * HFP hangup (EVENT_TYPE_HANGUP_CALL in the
+     * 2026-12-26 dumpsys), never a MEDIA_PLAY, so
+     * the link drop itself is the toggle-stop click.
+     * Our own stopBtSco clears scoWanted first, and
+     * NEXT-cancel ends the toggle before stopping
+     * SCO, so neither trips this.
+     */
+    fun scoHangupEndsToggle(
+        scoWanted: Boolean, toggleRecording: Boolean
+    ): Boolean = scoWanted && toggleRecording
+
+    /**
+     * Capture sample rate for a mic route. History:
+     * SCO at 16 kHz + VOICE_COMMUNICATION was
+     * near-silent (record 129), 8 kHz +
+     * VOICE_COMMUNICATION starved at ratio
+     * 0.24-0.29 (record 130), 8 kHz + MIC improved
+     * to 0.45 but still dropped the tail
+     * (record 131), and adding audio focus did
+     * not help (0.35 on 2026-12-26 17:08,
+     * record 132). The untested combination is
+     * 16 kHz + MIC: WBS/mSBC is negotiated, so
+     * the native SCO stream is 16 kHz and the
+     * 8 kHz recorder may be what starves on this
+     * MTK HAL. All routes record 16 kHz native;
+     * the x2 upsampler stays for a possible
+     * revert.
+     */
+    fun captureRateHz(route: MicRoute): Int = 16_000
+
+    /**
+     * AudioRecord buffer size in bytes (0.20.30,
+     * record 133). 16 kHz + MIC still starved on
+     * 2026-12-26 17:21 (ratio 0.38, bufBytes=6400
+     * = 200 ms, minBuf=1280): 100 ms reads returned
+     * every ~264 ms on average, so a 200 ms buffer
+     * cannot absorb the HAL's delivery gaps and
+     * overflow drops are plausible. SCO gets a
+     * 1 s buffer; other routes keep 200 ms (proven
+     * paths, untouched). The capture thread also
+     * runs at urgent-audio priority for SCO.
+     */
+    fun captureBufferBytes(
+        route: MicRoute, rateHz: Int, minBuf: Int
+    ): Int = if (route == MicRoute.BT_SCO) {
+        maxOf(minBuf, rateHz * 2) // 1 s of PCM16
+    } else {
+        maxOf(minBuf, rateHz * 2 / 5) // 200 ms
+    }
+
+    // AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE
+    // literal (pure JVM). SCO capture requests this
+    // before link-up (0.20.28, record 131): the
+    // 16:53 MIC-source turn improved the read ratio
+    // to 0.45 and carried real speech, but only the
+    // head of the utterance survived, so focus is
+    // the next single variable. MODE_IN_COMMUNICATION
+    // and setBluetoothScoOn(true) were already set.
+    const val SCO_FOCUS_GAIN = 4
+
+    /**
+     * SCO downlink silence keepalive (0.20.32,
+     * record 135): every capture-side variable
+     * (permission, link wait, three sources,
+     * 8/16 kHz, focus, buffer, thread priority)
+     * left the uplink starved at ratio 0.31-0.51,
+     * with the level meter stopping mid-turn
+     * (2026-12-26 17:39 / 17:49). The one stream
+     * never held open during capture is the
+     * downlink: only the 150 ms start beep rides
+     * it. Some earphone/HAL pairs gate or pace
+     * the uplink when no downlink stream is
+     * active, so stream digital silence on the
+     * SCO downlink for the whole recording.
+     * 8 kHz matches the proven beep path
+     * (record 130); 100 ms chunks pace the writer.
+     */
+    const val SCO_KEEPALIVE_RATE_HZ = 8_000
+    const val SCO_KEEPALIVE_CHUNK_SAMPLES = 800
+
+    /**
+     * Digital-silence guard (0.20.25, record 128;
+     * widened 0.20.26, record 129): a whole turn at
+     * peak <= 10/32767 is a dead input path, not
+     * quiet speech. The 15:09 SCO turn slipped past
+     * at peak 83 / rms 13 (starved noise floor, no
+     * speech) and still earned a hallucinated
+     * "Thank you.", so near-silence (peak < 200 and
+     * rms < 20 over the whole turn) also counts.
+     * Real quiet speech exceeds rms 20 easily.
+     */
+    fun isDigitalSilence(peak: Int, rms: Int = 0): Boolean =
+        peak <= 10 || (peak < 200 && rms < 20)
+}
+
+/**
+ * Streaming x2 linear-interpolation upsampler
+ * (0.20.26, record 129): 8 kHz SCO capture to the
+ * 16 kHz the memo WAV / LC3 frame paths expect.
+ * Keeps the previous sample across chunks so chunk
+ * boundaries do not click. Pure JVM for tests.
+ */
+class Upsampler2x {
+    private var prev: Int? = null
+
+    /** Write count*2 samples into out; returns count*2. */
+    fun process(
+        input: ShortArray, count: Int, out: ShortArray
+    ): Int {
+        var o = 0
+        for (i in 0 until count) {
+            val x = input[i].toInt()
+            val p = prev ?: x
+            out[o++] = ((p + x) / 2).toShort()
+            out[o++] = x.toShort()
+            prev = x
+        }
+        return o
     }
 }
 
@@ -835,10 +1115,13 @@ enum class SettingChoiceKind(
     // Selected-chat name at the main-screen top while
     // idle (0.20.21, stage 2; default OFF).
     CHAT_NAME_HEADER("待機中のチャット名表示", false),
-    // Badge alert mode (0.20.21, stage 3): LED only;
-    // vibrate/sound are stored dummies until the
-    // silent-mode audio rework.
-    BADGE_ALERT("バッジ通知", false)
+    // Badge alert mode (0.20.21; vibrate/sound made
+    // real in 0.20.23, record 126).
+    BADGE_ALERT("バッジ通知", false),
+    // Silent-mode behaviour (0.20.23, record 126).
+    SILENT_MODE("マナーモード時の音", false),
+    // BT earphone mic over SCO (0.20.23, record 126).
+    BT_EARPHONE_MIC("BTイヤホンマイク", false)
 }
 
 /** One row of a settings selection list (0.18.10). */
@@ -1071,13 +1354,48 @@ object SettingChoiceRows {
                     BadgeAlertMode.LED ->
                         "新着バッジで通知LEDだけ点滅（既定）"
                     BadgeAlertMode.LED_VIBRATE ->
-                        "バイブは準備中。現在はLEDのみ"
-                    else -> "音は準備中。現在はLEDのみ"
+                        "新着バッジでLED点滅＋バイブ"
+                    else ->
+                        "新着バッジでLED点滅＋音" +
+                            "（マナー中はイヤホン接続時のみ音、" +
+                            "それ以外はバイブ）"
                 },
                 mode == cur, mode
             )
         }
     }
+
+    fun silentMode(current: String?): List<SettingChoiceRow> {
+        val cur = AudioPolicy.normalizeBehavior(current)
+        return AudioPolicy.BEHAVIORS.map { mode ->
+            SettingChoiceRow(
+                AudioPolicy.behaviorLabelJa(mode),
+                when (mode) {
+                    AudioPolicy.EARPHONE ->
+                        "マナー中でも有線・無線イヤホン" +
+                            "接続中は読み上げ・ビープ・" +
+                            "バッジ音を鳴らす。未接続なら" +
+                            "バイブだけ。アラームは鳴る"
+                    AudioPolicy.FOLLOW ->
+                        "マナー中は読み上げ・ビープ・" +
+                            "バッジ音を止めてバイブだけ。" +
+                            "アラームは鳴る"
+                    else ->
+                        "マナー中でも読み上げ・ビープ・" +
+                            "バッジ音を鳴らす"
+                },
+                mode == cur, mode
+            )
+        }
+    }
+
+    fun btEarphoneMic(enabled: Boolean): List<SettingChoiceRow> =
+        onOff(
+            enabled,
+            "録音時にBTイヤホンのマイクを使う" +
+                "（SCO接続、既定）",
+            "本体マイクを使う"
+        )
 
     fun pitch(current: Float): List<SettingChoiceRow> {
         val cur = SystemTtsPrefs.normalizePitch(current)

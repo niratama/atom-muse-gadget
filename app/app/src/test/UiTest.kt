@@ -696,13 +696,184 @@ fun main() {
             headerRows.size == 2 &&
             headerRows.single { it.selected }.value == "off")
         val alertRows = SettingChoiceRows.badgeAlert(null)
-        check("badge alert dummy rows",
+        check("badge alert rows (real since 0.20.23)",
             alertRows.size == 3 &&
             alertRows.single { it.selected }.value ==
                 BadgeAlertMode.LED &&
-            alertRows[1].subtitle.contains("準備中") &&
+            !alertRows[1].subtitle.contains("準備中") &&
+            !alertRows[2].subtitle.contains("準備中") &&
             BadgeAlertMode.normalize("junk") ==
                 BadgeAlertMode.LED)
+
+        // Audio policy (0.20.23, record 126).
+        check("manner silences speech/beep/badge",
+            AudioPolicy.decide(
+                AudioPolicy.SoundKind.SPEECH,
+                AudioPolicy.RINGER_VIBRATE,
+                AudioPolicy.FOLLOW) ==
+                AudioPolicy.Decision.VIBRATE &&
+            AudioPolicy.decide(
+                AudioPolicy.SoundKind.BEEP,
+                AudioPolicy.RINGER_SILENT,
+                null) == AudioPolicy.Decision.VIBRATE &&
+            AudioPolicy.decide(
+                AudioPolicy.SoundKind.BADGE,
+                AudioPolicy.RINGER_VIBRATE,
+                AudioPolicy.FOLLOW) ==
+                AudioPolicy.Decision.VIBRATE)
+        check("alarm always sounds, normal sounds",
+            AudioPolicy.decide(
+                AudioPolicy.SoundKind.ALARM,
+                AudioPolicy.RINGER_SILENT,
+                AudioPolicy.FOLLOW) ==
+                AudioPolicy.Decision.SOUND &&
+            AudioPolicy.decide(
+                AudioPolicy.SoundKind.SPEECH,
+                AudioPolicy.RINGER_NORMAL,
+                AudioPolicy.FOLLOW) ==
+                AudioPolicy.Decision.SOUND)
+        check("always-sound setting overrides manner",
+            AudioPolicy.decide(
+                AudioPolicy.SoundKind.SPEECH,
+                AudioPolicy.RINGER_SILENT,
+                AudioPolicy.ALWAYS) ==
+                AudioPolicy.Decision.SOUND &&
+            AudioPolicy.normalizeBehavior("junk") ==
+                AudioPolicy.EARPHONE &&
+            AudioPolicy.normalizeBehavior(null) ==
+                AudioPolicy.EARPHONE &&
+            AudioPolicy.normalizeBehavior(
+                AudioPolicy.FOLLOW) ==
+                AudioPolicy.FOLLOW)
+        check("manner sounds with earphone connected",
+            AudioPolicy.decide(
+                AudioPolicy.SoundKind.SPEECH,
+                AudioPolicy.RINGER_VIBRATE,
+                AudioPolicy.EARPHONE, true) ==
+                AudioPolicy.Decision.SOUND &&
+            AudioPolicy.decide(
+                AudioPolicy.SoundKind.BEEP,
+                AudioPolicy.RINGER_SILENT,
+                null, true) ==
+                AudioPolicy.Decision.SOUND &&
+            AudioPolicy.decide(
+                AudioPolicy.SoundKind.BADGE,
+                AudioPolicy.RINGER_VIBRATE,
+                AudioPolicy.EARPHONE, true) ==
+                AudioPolicy.Decision.SOUND &&
+            AudioPolicy.decide(
+                AudioPolicy.SoundKind.SPEECH,
+                AudioPolicy.RINGER_VIBRATE,
+                AudioPolicy.EARPHONE, false) ==
+                AudioPolicy.Decision.VIBRATE &&
+            AudioPolicy.decide(
+                AudioPolicy.SoundKind.SPEECH,
+                AudioPolicy.RINGER_VIBRATE,
+                AudioPolicy.FOLLOW, true) ==
+                AudioPolicy.Decision.VIBRATE &&
+            AudioPolicy.isEarphoneOutputType(
+                AudioPolicy.TYPE_WIRED_HEADSET) &&
+            AudioPolicy.isEarphoneOutputType(
+                AudioPolicy.TYPE_WIRED_HEADPHONES) &&
+            AudioPolicy.isEarphoneOutputType(
+                AudioPolicy.TYPE_BLUETOOTH_A2DP) &&
+            AudioPolicy.isEarphoneOutputType(
+                AudioPolicy.TYPE_BLUETOOTH_SCO) &&
+            !AudioPolicy.isEarphoneOutputType(2))
+        check("mic route priority wired > sco > builtin",
+            AudioPolicy.micRoute(true, true, true, true) ==
+                AudioPolicy.MicRoute.WIRED &&
+            AudioPolicy.micRoute(false, true, true, true) ==
+                AudioPolicy.MicRoute.BT_SCO &&
+            AudioPolicy.micRoute(false, true, false, true) ==
+                AudioPolicy.MicRoute.BUILTIN &&
+            AudioPolicy.micRoute(false, true, true, false) ==
+                AudioPolicy.MicRoute.BUILTIN &&
+            AudioPolicy.micRoute(false, false, true, true) ==
+                AudioPolicy.MicRoute.BUILTIN)
+        check("output pin only for bt without wired",
+            AudioPolicy.preferredOutputType(false, true) ==
+                AudioPolicy.TYPE_BLUETOOTH_A2DP &&
+            AudioPolicy.preferredOutputType(true, true) ==
+                null &&
+            AudioPolicy.preferredOutputType(false, false) ==
+                null)
+        check("beep rides sco downlink while sco up",
+            AudioPolicy.beepOutputType(false, true, true) ==
+                AudioPolicy.TYPE_BLUETOOTH_SCO &&
+            AudioPolicy.beepOutputType(false, true, false) ==
+                AudioPolicy.TYPE_BLUETOOTH_A2DP &&
+            AudioPolicy.beepOutputType(true, true, true) ==
+                null &&
+            AudioPolicy.beepSampleRateHz(true) == 8_000 &&
+            AudioPolicy.beepSampleRateHz(false) == 44_100)
+        check("sco hangup ends toggle only when wanted+recording",
+            AudioPolicy.scoHangupEndsToggle(true, true) &&
+            !AudioPolicy.scoHangupEndsToggle(false, true) &&
+            !AudioPolicy.scoHangupEndsToggle(true, false) &&
+            !AudioPolicy.scoHangupEndsToggle(false, false))
+        check("digital silence guard threshold",
+            AudioPolicy.isDigitalSilence(0) &&
+            AudioPolicy.isDigitalSilence(7) &&
+            AudioPolicy.isDigitalSilence(10) &&
+            !AudioPolicy.isDigitalSilence(11, 50) &&
+            !AudioPolicy.isDigitalSilence(644, 20))
+        check("near-silence guard catches starved sco noise",
+            AudioPolicy.isDigitalSilence(83, 13) &&
+            !AudioPolicy.isDigitalSilence(83, 40) &&
+            !AudioPolicy.isDigitalSilence(500, 5))
+        check("sco focus gain transient exclusive",
+            AudioPolicy.SCO_FOCUS_GAIN == 4)
+        check("sco keepalive 8k 100ms chunks",
+            AudioPolicy.SCO_KEEPALIVE_RATE_HZ == 8_000 &&
+            AudioPolicy.SCO_KEEPALIVE_CHUNK_SAMPLES ==
+                AudioPolicy.SCO_KEEPALIVE_RATE_HZ / 10)
+        check("capture buffer 1s sco, 200ms others",
+            AudioPolicy.captureBufferBytes(
+                AudioPolicy.MicRoute.BT_SCO,
+                16_000, 1280) == 32_000 &&
+            AudioPolicy.captureBufferBytes(
+                AudioPolicy.MicRoute.BT_SCO,
+                16_000, 40_000) == 40_000 &&
+            AudioPolicy.captureBufferBytes(
+                AudioPolicy.MicRoute.BUILTIN,
+                16_000, 1280) == 6_400 &&
+            AudioPolicy.captureBufferBytes(
+                AudioPolicy.MicRoute.WIRED,
+                16_000, 1280) == 6_400)
+        check("capture rate 16k all routes (sco+mic)",
+            AudioPolicy.captureRateHz(
+                AudioPolicy.MicRoute.BT_SCO) == 16_000 &&
+            AudioPolicy.captureRateHz(
+                AudioPolicy.MicRoute.WIRED) == 16_000 &&
+            AudioPolicy.captureRateHz(
+                AudioPolicy.MicRoute.BUILTIN) == 16_000)
+        val up = Upsampler2x()
+        val upOut = ShortArray(8)
+        val upN = up.process(
+            shortArrayOf(0, 100, 200), 3, upOut)
+        val upOut2 = ShortArray(4)
+        val upN2 = up.process(
+            shortArrayOf(300), 1, upOut2)
+        check("upsampler2x linear with chunk state",
+            upN == 6 && upOut[0].toInt() == 0 &&
+            upOut[1].toInt() == 0 &&
+            upOut[2].toInt() == 50 &&
+            upOut[3].toInt() == 100 &&
+            upOut[4].toInt() == 150 &&
+            upOut[5].toInt() == 200 &&
+            upN2 == 2 && upOut2[0].toInt() == 250 &&
+            upOut2[1].toInt() == 300)
+        val silentRows = SettingChoiceRows.silentMode(null)
+        check("silent mode rows default earphone",
+            silentRows.size == 3 &&
+            silentRows.single { it.selected }.value ==
+                AudioPolicy.EARPHONE)
+        val btMicRows =
+            SettingChoiceRows.btEarphoneMic(true)
+        check("bt earphone mic rows default on",
+            btMicRows.size == 2 &&
+            btMicRows.single { it.selected }.value == "on")
     }
 
     println("ui: $checks checks, failures=$failures")
