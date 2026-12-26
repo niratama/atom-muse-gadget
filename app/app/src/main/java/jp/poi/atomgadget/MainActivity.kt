@@ -4332,19 +4332,26 @@ class MainActivity : Activity() {
      * page itself is the imported list as large rows;
      * the current chat carries a check. Tapping a row
      * switches (setSideChatId) and returns to main.
-     * 一覧を更新 asks Muse for a fresh JSON list in the
-     * dedicated list chat (reply imported by the runtime,
-     * rebuilding this list in place); UUID手入力 keeps
+     * 一覧を更新 asks Muse (in the marker chat, or the
+     * current chat until setup)
+     * to push a fresh list via display.chats, rebuilding
+     * this list in place; UUID手入力 keeps
      * the old paste dialog as fallback. Row order
      * (0.20.21, stage
-     * 2/3): selected > badged > imported JSON order
+     * 2/3): selected > badged > imported list order
      * (roughly update order); badged rows carry a dot.
      */
     private fun rebuildChatList() {
         if (!::chatsList.isInitialized) return
         chatsList.removeAllViews()
         val rows = ChatPickerRows.build(
-            sideChatEntries(), sideChatId(), chatBadges()
+            sideChatEntries(), sideChatId(), chatBadges(),
+            runtime?.markerChatId()
+                ?: SideChatList.normalizeMarkerId(
+                    uiPrefs().getString(
+                        SideChatList.MARKER_CHAT_PREF, null
+                    )
+                )
         )
         for (row in rows) {
             chatsList.addView(listRow(
@@ -4364,7 +4371,7 @@ class MainActivity : Activity() {
                             ?: false
                         Toast.makeText(
                             this,
-                            if (ok) "一覧を依頼しました。返信で更新されます"
+                            if (ok) "一覧を依頼しました。コマンドで更新されます"
                             else "今は依頼できません（接続・処理中を確認）",
                             Toast.LENGTH_LONG
                         ).show()

@@ -369,39 +369,77 @@ object SideChatId {
 data class SideChatEntry(val name: String, val id: String)
 
 /**
- * Side-chat list JSON import (0.14.4). The protocol has no
- * chat-list endpoint, so the gadget asks Muse itself: it
- * posts [PROMPT] as a text turn and extracts the JSON array
- * from the reply. Extraction is robust to code fences and
- * surrounding prose: every '[' is tried as an array start
- * (balanced scan respecting strings), the first candidate
- * that parses into valid entries wins. Entries need a UUID
- * id (SideChatId rules); name falls back to the short id.
+ * Side-chat list import (0.14.4; command transport
+ * 0.20.34, record 137). The protocol has no chat-list
+ * endpoint, so Muse pushes the list with the
+ * display.chats invoke ([ChatListCommand]); the hourly
+ * kiosk-sync check and the on-device refresh request
+ * both end in that invoke, so no JSON rides in chat
+ * history any more. [parseReply] stays as a fallback
+ * for a reply that still carries the old JSON array:
+ * every '[' is tried as an array start (balanced scan
+ * respecting strings), the first candidate that parses
+ * into valid entries wins. Entries need a UUID id
+ * (SideChatId rules); name falls back to the short id.
  * Duplicates by id are dropped, order preserved, cap 64.
  */
 object SideChatList {
     const val MAX_ENTRIES = 64
 
     /**
-     * Dedicated chat for list requests (0.20.20, record
-     * 123/124): the JSON list is large, so the request and
-     * its reply live in their own side chat instead of
-     * polluting the conversation chat. A constant, not a
-     * setting (record 124 decision): it is machinery the
-     * owner created once for this gadget, and a settings
-     * row would invite pointing it at a real chat. The
-     * runtime temporarily retargets the subscription to
-     * this chat while the request turn runs and restores
-     * it at turn end; the reply is imported only, never
-     * shown or spoken. Excluded from the picker rows.
+     * Dedicated marker chat for list requests (0.20.20,
+     * record 123/124; request channel + badge marker
+     * since 0.20.34, record 137): the on-device refresh
+     * request and the hourly marker message live in
+     * their own side chat instead of polluting the
+     * conversation chat, and its position in the
+     * update-ordered chat list is the badge check's
+     * marker. Until 0.20.34 its id was a compiled-in
+     * constant (record 124 decision), which only works
+     * for the owner who created that chat; since
+     * 0.20.35 (record 138) Muse sends it once as
+     * display.chats marker_chat_id and the device
+     * persists it under this prefs key. The runtime
+     * temporarily retargets the subscription to this
+     * chat while a refresh turn runs and restores it
+     * at turn end; the reply is never shown or spoken.
+     * Excluded from picker rows and display.chats
+     * imports. Unconfigured (fresh install, or before
+     * the first sync after upgrading): refresh
+     * requests go to the current chat with the setup
+     * prompt instead.
      */
-    const val LIST_CHAT_ID =
-        "2facf55b-1a22-47d6-9a38-4485a1eeaf34"
+    const val MARKER_CHAT_PREF = "marker_chat_id"
 
-    const val PROMPT =
-        "サイドチャットのID一覧をJSON形式 " +
-            "[{\"name\":\"サイドチャット名\",\"id\":\"サイドチャットID\"},...] " +
-            "で出力して。説明文なしでJSONだけ返して"
+    /** Stored marker id, canonical UUID only, else null. */
+    fun normalizeMarkerId(stored: String?): String? {
+        val id = stored?.trim() ?: return null
+        val normalized = SideChatId.normalize(id) ?: return null
+        return if (normalized.isNotEmpty() &&
+            id == normalized
+        ) normalized else null
+    }
+
+    /** Refresh request text; setup form when unconfigured. */
+    fun prompt(markerConfigured: Boolean): String =
+        if (markerConfigured) {
+            "Atom Gadgetへ display.chats コマンドで" +
+                "サイドチャット一覧を送って。chatsには" +
+                "アーカイブ済みを除く全サイドチャットを" +
+                "更新順に [{name, id}] で入れ、badgeは" +
+                "付けないで。このチャット自体は除いて。" +
+                "marker_chat_idにはこのチャットのidを" +
+                "入れて。返信は短く一言だけにして"
+        } else {
+            "Atom Gadgetの初期設定をして。device.helpの" +
+                "setupの手順どおり、専用のマーカー用" +
+                "サイドチャットを作って、display.chats" +
+                "コマンドで一覧（アーカイブ済みを除く全" +
+                "サイドチャットを更新順に [{name, id}]、" +
+                "badgeなし）と marker_chat_id（その" +
+                "チャットのid）を送って。返信は短く" +
+                "一言だけにして"
+        }
 
     /** Entries from a reply text; empty when none parse. */
     fun parseReply(text: String): List<SideChatEntry> {
@@ -533,7 +571,8 @@ data class ChatPickerRow(
 object ChatPickerRows {
     fun build(
         entries: List<SideChatEntry>, currentId: String,
-        badges: Set<String> = emptySet()
+        badges: Set<String> = emptySet(),
+        markerChatId: String? = null
     ): List<ChatPickerRow> {
         // Order (0.20.21, stage 2): selected first, then
         // badged chats, then the imported JSON order
@@ -558,9 +597,9 @@ object ChatPickerRows {
             ), -1
         ))
         entries.forEachIndexed { i, e ->
-            // The dedicated list chat is machinery, not a
+            // The marker chat is machinery, not a
             // conversation target (0.20.20).
-            if (e.id == SideChatList.LIST_CHAT_ID) {
+            if (e.id == markerChatId) {
                 return@forEachIndexed
             }
             val selected = e.id == currentId
@@ -598,7 +637,7 @@ object ChatPickerRows {
         val manualKnown = currentId.isEmpty() ||
             entries.any {
                 it.id == currentId &&
-                    it.id != SideChatList.LIST_CHAT_ID
+                    it.id != markerChatId
             }
         rows.add(
             ChatPickerRow(
@@ -681,6 +720,38 @@ object ChatBadges {
         return next
     }
 
+    /**
+     * Apply a display.chats badge update (0.20.34):
+     * badge=true entries (plus main_badge) are added,
+     * never cleared by absence -- opening a chat on the
+     * device is what clears, and the hourly sender only
+     * flags newly moved chats, so a cleared badge is
+     * not re-added. Badges for chats no longer in the
+     * list are pruned (archived/deleted chats must not
+     * hold the LED on); the open chat never carries one.
+     */
+    fun applyList(
+        current: Set<String>, request: ChatListCommand.Request,
+        currentChatId: String
+    ): Set<String> {
+        val known = request.entries.map { it.id }.toSet() + ""
+        val next = LinkedHashSet(current.filter { it in known })
+        for (id in request.badgeIds) {
+            if (id != currentChatId &&
+                (next.size < MAX_BADGES || id in next)
+            ) {
+                next.add(id)
+            }
+        }
+        if (request.mainBadge && currentChatId.isNotEmpty() &&
+            (next.size < MAX_BADGES || "" in next)
+        ) {
+            next.add("")
+        }
+        next.remove(currentChatId)
+        return next
+    }
+
     /** Opening a chat clears its badge. */
     fun clearedOnOpen(
         current: Set<String>, chatId: String
@@ -737,6 +808,124 @@ object ChatBadges {
                 "description" to
                     "Chat name for the caller's records; " +
                     "not stored or shown by the device"
+            )
+        ),
+        "timeout_ms" to 5000
+    )
+}
+
+/**
+ * display.chats invoke (0.20.34, record 137): Muse
+ * pushes the side-chat list to the device instead of
+ * the device asking for a JSON reply in chat (the
+ * owner's 2026-12-26 observation that the list could
+ * ride the command path like display.badge does).
+ * Params: chats (required array of {name, id, badge?}
+ * in update order, archived excluded by the sender),
+ * main_badge (optional bool). badge=true is additive
+ * only (see ChatBadges.applyList); the sender flags
+ * only newly moved chats. The dedicated list chat is
+ * dropped if present. Strict validation: any malformed
+ * entry rejects the whole invoke, so a half-parsed
+ * list never replaces the stored one. Pure so the
+ * rules are unit-tested; the runtime owns storage,
+ * the LED and the alert.
+ */
+object ChatListCommand {
+    const val COMMAND = "display.chats"
+
+    data class Request(
+        val entries: List<SideChatEntry>,
+        val badgeIds: Set<String>,
+        val mainBadge: Boolean,
+        /** Marker chat id to persist (0.20.35), if sent. */
+        val markerChatId: String? = null
+    )
+
+    fun parseRequest(
+        params: Map<String, Any?>,
+        storedMarkerId: String? = null
+    ): Request? {
+        val raw = params["chats"] as? List<*> ?: return null
+        if (raw.isEmpty()) return null
+        val mainBadge = when (val v = params["main_badge"]) {
+            null -> false
+            is Boolean -> v
+            else -> return null
+        }
+        val markerChatId = when (
+            val v = params["marker_chat_id"]
+        ) {
+            null -> null
+            is String -> SideChatList.normalizeMarkerId(v)
+                ?: return null
+            else -> return null
+        }
+        val seen = HashSet<String>()
+        val entries = ArrayList<SideChatEntry>()
+        val badgeIds = LinkedHashSet<String>()
+        for (item in raw) {
+            val map = item as? Map<*, *> ?: return null
+            val rawId = map["id"] as? String ?: return null
+            val id = SideChatId.normalize(rawId) ?: return null
+            // Canonical ids only, like display.badge:
+            // an invoke names chats exactly.
+            if (id.isEmpty() || rawId.trim() != id) return null
+            val badge = when (val v = map["badge"]) {
+                null -> false
+                is Boolean -> v
+                else -> return null
+            }
+            if (id == markerChatId ||
+                id == storedMarkerId
+            ) continue
+            if (!seen.add(id)) continue
+            val name = (map["name"] as? String)?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?: SideChatId.label(id)
+            entries.add(SideChatEntry(name.take(80), id))
+            if (badge) badgeIds.add(id)
+            if (entries.size >= SideChatList.MAX_ENTRIES) break
+        }
+        if (entries.isEmpty()) return null
+        return Request(
+            entries, badgeIds, mainBadge, markerChatId
+        )
+    }
+
+    /** commands_v2 declaration for display.chats. */
+    fun spec(): Map<String, Any?> = linkedMapOf(
+        "description" to
+            "Replace this device's side-chat list. Send " +
+            "all non-archived side chats in update order; " +
+            "the device shows selected first, then badged, " +
+            "then this order. badge=true on an entry (or " +
+            "main_badge for the main chat) adds a " +
+            "new-activity dot plus the notification LED; " +
+            "it never clears one -- opening the chat on " +
+            "the device does. Flag only newly moved chats.",
+        "required" to linkedMapOf(
+            "chats" to linkedMapOf(
+                "type" to "array",
+                "description" to
+                    "Array of {name, id, badge?} objects: " +
+                    "side chat name and chat id, optional " +
+                    "badge boolean"
+            )
+        ),
+        "optional" to linkedMapOf(
+            "main_badge" to linkedMapOf(
+                "type" to "boolean",
+                "description" to
+                    "True badges the main chat as newly moved"
+            ),
+            "marker_chat_id" to linkedMapOf(
+                "type" to "string",
+                "description" to
+                    "Dedicated marker side chat id; the " +
+                    "device stores it for list-refresh " +
+                    "requests (see device.help setup). " +
+                    "Send it on every call."
             )
         ),
         "timeout_ms" to 5000

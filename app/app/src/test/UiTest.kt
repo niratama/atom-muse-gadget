@@ -311,8 +311,9 @@ fun main() {
             SideChatList.labelFor(bare, b) == "Tips")
         check("list label main",
             SideChatList.labelFor(bare, "") == "Main")
-        check("list prompt shape",
-            SideChatList.PROMPT.contains("[{\"name\""))
+        check("list prompt asks display.chats (0.20.34)",
+            SideChatList.prompt(true).contains("display.chats") &&
+            !SideChatList.prompt(true).contains("JSON"))
     }
 
     // Reply bubble empty state (0.16.2, emptied 0.18.1)
@@ -367,17 +368,33 @@ fun main() {
         check("picker empty list still has actions",
             emptyRows.size == 3 && emptyRows.first().selected &&
             emptyRows.last().kind == ChatPickerRow.Kind.MANUAL)
-        // Dedicated list chat is machinery (0.20.20):
-        // never a picker row, even when current.
+        // Marker chat is machinery (0.20.20; id learned
+        // via display.chats since 0.20.35): never a
+        // picker row, even when current.
+        val markerId = "123e4567-e89b-12d3-a456-4266141740ff"
         val withList = ChatPickerRows.build(
             entries + SideChatEntry(
-                "Atomサイドチャット一覧", SideChatList.LIST_CHAT_ID
-            ), SideChatList.LIST_CHAT_ID
+                "Atomサイドチャット一覧", markerId
+            ), markerId, emptySet(), markerId
         )
-        check("picker excludes dedicated list chat",
-            withList.none {
-                it.chatId == SideChatList.LIST_CHAT_ID
-            } && withList.none { it.selected })
+        check("picker excludes marker chat",
+            withList.none { it.chatId == markerId } &&
+            withList.none { it.selected })
+        check("marker id normalize",
+            SideChatList.normalizeMarkerId(markerId) ==
+                markerId &&
+            SideChatList.normalizeMarkerId(null) == null &&
+            SideChatList.normalizeMarkerId("") == null &&
+            SideChatList.normalizeMarkerId("nope") == null &&
+            SideChatList.normalizeMarkerId("x $markerId") ==
+                null)
+        check("list prompt setup vs configured",
+            SideChatList.prompt(false).contains("初期設定") &&
+            SideChatList.prompt(false)
+                .contains("marker_chat_id") &&
+            SideChatList.prompt(true)
+                .contains("marker_chat_id") &&
+            !SideChatList.prompt(true).contains("初期設定"))
     }
 
     // Settings selection lists (0.18.10): one checked row
@@ -675,6 +692,72 @@ fun main() {
             ChatBadges.COLOR_ARGB == 0xFF1D9BF0.toInt() &&
             (ChatBadges.COLOR_ARGB and 0xFF) >
                 ((ChatBadges.COLOR_ARGB shr 16) and 0xFF))
+        // display.chats (0.20.34, record 137): pushed
+        // list + additive badge flags.
+        val pushed = ChatListCommand.parseRequest(mapOf(
+            "chats" to listOf(
+                mapOf("name" to "A", "id" to a, "badge" to true),
+                mapOf("name" to "B", "id" to b),
+                mapOf("name" to "dup", "id" to a),
+                mapOf("name" to "list", "id" to
+                    "123e4567-e89b-12d3-a456-4266141740ff",
+                    "badge" to true)
+            ),
+            "main_badge" to true,
+            "marker_chat_id" to
+                "123e4567-e89b-12d3-a456-4266141740ff"
+        ))
+        check("chats parse entries badges main",
+            pushed != null &&
+            pushed.entries.map { it.id } == listOf(a, b) &&
+            pushed.badgeIds == setOf(a) && pushed.mainBadge &&
+            pushed.markerChatId ==
+                "123e4567-e89b-12d3-a456-4266141740ff")
+        check("chats parse rejects junk",
+            ChatListCommand.parseRequest(emptyMap()) == null &&
+            ChatListCommand.parseRequest(
+                mapOf("chats" to emptyList<Any>())) == null &&
+            ChatListCommand.parseRequest(mapOf(
+                "chats" to listOf(
+                    mapOf("name" to "x", "id" to "nope")))) == null &&
+            ChatListCommand.parseRequest(mapOf(
+                "chats" to listOf(
+                    mapOf("name" to "x", "id" to "x $a")))) == null &&
+            ChatListCommand.parseRequest(mapOf(
+                "chats" to listOf(mapOf(
+                    "name" to "x", "id" to a,
+                    "badge" to "yes")))) == null &&
+            ChatListCommand.parseRequest(mapOf(
+                "chats" to listOf(mapOf("name" to "x", "id" to a)),
+                "main_badge" to "yes")) == null &&
+            ChatListCommand.parseRequest(mapOf(
+                "chats" to listOf(mapOf("name" to "x", "id" to a)),
+                "marker_chat_id" to "nope")) == null &&
+            ChatListCommand.parseRequest(mapOf(
+                "chats" to listOf(mapOf("name" to "x", "id" to a)),
+                "marker_chat_id" to "")) == null)
+        check("chats parse drops stored marker",
+            ChatListCommand.parseRequest(
+                mapOf("chats" to listOf(
+                    mapOf("name" to "A", "id" to a),
+                    mapOf("name" to "M", "id" to c))),
+                storedMarkerId = c
+            )?.entries?.map { it.id } == listOf(a))
+        val appliedList = ChatBadges.applyList(
+            setOf(b, c), pushed!!, c)
+        check("chats apply adds prunes skips open",
+            appliedList == setOf(a, b, ""))
+        check("chats apply never clears by absence",
+            ChatBadges.applyList(
+                appliedList,
+                ChatListCommand.Request(entries, emptySet(), false),
+                c) == setOf(a, b, ""))
+        check("chats spec shape",
+            ChatListCommand.COMMAND == "display.chats" &&
+            (ChatListCommand.spec()["required"] as Map<*, *>)
+                .containsKey("chats") &&
+            (ChatListCommand.spec()["optional"] as Map<*, *>)
+                .containsKey("marker_chat_id"))
         check("badge spec shape",
             ChatBadges.spec()["description"] is String &&
             (ChatBadges.spec()["required"] as Map<*, *>)

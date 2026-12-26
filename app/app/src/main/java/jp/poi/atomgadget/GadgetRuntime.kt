@@ -252,7 +252,7 @@ class GadgetRuntime(private val appContext: Context) {
         private const val CHUNK_MAGIC = 0xFE
         private const val CHUNK_HEADER_BYTES = 3
         private const val MAX_NOTIFY_CHUNK = 160
-        const val VERSION = "0.20.33"
+        const val VERSION = "0.20.35"
         // Badge LED notification (0.20.21): own channel /
         // id / request code, distinct from the resident
         // service notification (id 1, request code 2).
@@ -4308,6 +4308,7 @@ class GadgetRuntime(private val appContext: Context) {
                     "timeout_ms" to 5000
                 ),
                 DeviceGuide.COMMAND to DeviceGuide.spec(),
+                DeviceGuide.HELP_COMMAND to DeviceGuide.helpSpec(),
                 DeviceLocation.COMMAND to DeviceLocation.spec(),
                 Alarm.SET_COMMAND to Alarm.setSpec(),
                 Alarm.CANCEL_COMMAND to Alarm.cancelSpec(),
@@ -4316,7 +4317,8 @@ class GadgetRuntime(private val appContext: Context) {
                 Geofence.CANCEL_COMMAND to Geofence.cancelSpec(),
                 Geofence.LIST_COMMAND to Geofence.listSpec(),
                 ReonTag.COMMAND to ReonTag.spec(),
-                ChatBadges.COMMAND to ChatBadges.spec()
+                ChatBadges.COMMAND to ChatBadges.spec(),
+                ChatListCommand.COMMAND to ChatListCommand.spec()
             )
         )
     )
@@ -4353,6 +4355,8 @@ class GadgetRuntime(private val appContext: Context) {
             "battery" to currentBatteryLevel(), "overall" to "ok"
         )
         DeviceGuide.COMMAND -> DeviceGuide.payload()
+        DeviceGuide.HELP_COMMAND ->
+            DeviceGuide.helpPayload(params["topic"] as? String)
         DeviceLocation.COMMAND -> locationFetcher.current()
         Alarm.SET_COMMAND -> alarmSet(params)
         Alarm.CANCEL_COMMAND -> alarmCancel(params)
@@ -4368,6 +4372,7 @@ class GadgetRuntime(private val appContext: Context) {
         )
         ReonTag.COMMAND -> reonTagRead()
         ChatBadges.COMMAND -> displayBadge(params)
+        ChatListCommand.COMMAND -> displayChats(params)
         else -> null
     }
 
@@ -5264,9 +5269,25 @@ class GadgetRuntime(private val appContext: Context) {
     }
 
     /** Imported side-chat list (0.14.4), ui prefs JSON. */
-    fun sideChatList(): List<SideChatEntry> =
-        SideChatList.decodeStored(
+    fun sideChatList(): List<SideChatEntry> {
+        val marker = markerChatId()
+        return SideChatList.decodeStored(
             uiPrefs().getString("side_chat_list_json", null)
+        ).filter { it.id != marker }
+    }
+
+    /**
+     * Marker chat id (0.20.35, record 138): learned from
+     * display.chats marker_chat_id and persisted in ui
+     * prefs; null until Muse does the setup (device.help
+     * topic setup). Replaces the compiled-in constant,
+     * which only worked for its creator.
+     */
+    fun markerChatId(): String? =
+        SideChatList.normalizeMarkerId(
+            uiPrefs().getString(
+                SideChatList.MARKER_CHAT_PREF, null
+            )
         )
 
     // ------------------------------------------------- chat badges (0.20.21)
@@ -5332,6 +5353,75 @@ class GadgetRuntime(private val appContext: Context) {
         return linkedMapOf(
             "ok" to true, "badges" to next.size,
             "badged" to (request.chatId in next)
+        )
+    }
+
+/**
+     * display.chats invoke handler (0.20.34, record
+     * 137): replaces the stored side-chat list with the
+     * pushed one and additively applies its badge flags
+     * (ChatBadges.applyList). One alert per invoke when
+     * at least one badge is newly set, however many
+     * chats moved. Counts only in the log, never names.
+     */
+    private fun displayChats(
+        params: Map<String, Any?>
+    ): Map<String, Any?> {
+        val request = ChatListCommand.parseRequest(
+            params, markerChatId()
+        )
+            ?: return linkedMapOf(
+                "ok" to false, "error" to "invalid_params"
+            )
+        var newlyBadged = 0
+        val next = synchronized(badgeLock) {
+            val before = ChatBadges.decodeStored(
+                uiPrefs().getString("chat_badges", null)
+            )
+            val applied = ChatBadges.applyList(
+                before, request, sideChatId()
+            )
+            newlyBadged = applied.count { it !in before }
+            saveBadges(applied)
+            applied
+        }
+        val edit = uiPrefs().edit()
+            .putString(
+                "side_chat_list_json",
+                SideChatList.encode(request.entries)
+            )
+        if (request.markerChatId != null) {
+            edit.putString(
+                SideChatList.MARKER_CHAT_PREF,
+                request.markerChatId
+            )
+        }
+        edit.apply()
+        if (sideChatListPendingUntilMs > 0L) {
+            listInvokeReceived = true
+        }
+        log(
+            "mg: display.chats entries=${request.entries.size} " +
+                "badges=${next.size} newly=$newlyBadged " +
+                "marker=" +
+                if (request.markerChatId != null) "set"
+                else if (markerChatId() != null) "kept"
+                else "unset"
+        )
+        syncBadgeNotification()
+        if (newlyBadged > 0) badgeAlert()
+        uiListener?.onSideChatListUpdated()
+        uiListener?.onBadgesChanged()
+        updateStatus(
+            "サイドチャット一覧を更新しました" +
+                "（${request.entries.size}件）"
+        )
+        return linkedMapOf(
+            "ok" to true,
+            "entries" to request.entries.size,
+            "badges" to next.size,
+            "newly_badged" to newlyBadged,
+            "marker_configured" to (markerChatId() != null)
         )
     }
 
@@ -5471,10 +5561,23 @@ class GadgetRuntime(private val appContext: Context) {
      */
     @Volatile private var listChatOverride = false
 
-    /** Subscription target: list chat during a list turn. */
+    /**
+     * A display.chats invoke landed inside the refresh
+     * window (0.20.34): the turn's reply is then just an
+     * acknowledgement, suppressed without the failure
+     * status the old JSON import needed.
+     */
+    @Volatile private var listInvokeReceived = false
+
+    /**
+     * Subscription target: marker chat during a list
+     * turn, or the current chat while the marker is
+     * unconfigured (the setup request goes there).
+     */
     private fun effectiveChatId(): String =
-        if (listChatOverride) SideChatList.LIST_CHAT_ID
-        else sideChatId()
+        if (listChatOverride) {
+            markerChatId() ?: sideChatId()
+        } else sideChatId()
 
     private fun restoreListChatOverride() {
         if (!listChatOverride) return
@@ -5529,6 +5632,7 @@ class GadgetRuntime(private val appContext: Context) {
     /** Post one item now; memoTurnInFlight already claimed. */
     private fun sendNow(item: SendQueue.Item): Boolean {
         if (item.sideChatListRequest) {
+            listInvokeReceived = false
             sideChatListPendingUntilMs =
                 System.currentTimeMillis() + SIDE_CHAT_LIST_WAIT_MS
         }
@@ -5624,12 +5728,14 @@ class GadgetRuntime(private val appContext: Context) {
     }
 
     /**
-     * Ask Muse for the side-chat list (0.14.4; dedicated
-     * list chat since 0.20.20, record 124): posts
-     * SideChatList.PROMPT as a text turn in the dedicated
-     * list chat, temporarily retargeting the subscription
-     * there so the reply is captured; restored at turn
-     * end. Only while idle — retargeting mid-turn would
+     * Ask Muse to push the side-chat list (0.14.4;
+     * dedicated list chat since 0.20.20, record 124;
+     * display.chats invoke since 0.20.34, record 137):
+     * posts the list-refresh prompt as a text turn in
+     * the marker chat (current chat until setup), temporarily retargeting the
+     * subscription there so the acknowledgement reply
+     * is suppressed; restored at turn end. Only while
+     * idle — retargeting mid-turn would
      * lose the running turn's reply, and queueing behind
      * it would hold the override across other chats'
      * turns. False when busy / already requesting /
@@ -5648,13 +5754,20 @@ class GadgetRuntime(private val appContext: Context) {
             val result = submitSend(
                 SendQueue.Item(
                     SendQueue.Kind.TEXT,
-                    text = SideChatList.PROMPT,
+                    text = SideChatList.prompt(
+                        markerChatId() != null
+                    ),
                     sideChatListRequest = true,
-                    sessionId = SideChatList.LIST_CHAT_ID
+                    sessionId = markerChatId() ?: sideChatId()
                 )
             )
             if (result == SubmitResult.SENT) {
-                log("chat: side chat list requested (dedicated chat)")
+                log(
+                    "chat: side chat list requested (" +
+                        if (markerChatId() != null) {
+                            "marker chat)"
+                        } else "setup, current chat)"
+                )
                 updateStatus("サイドチャット一覧を依頼中…")
             } else {
                 // No turn will end to restore the override.
@@ -6343,11 +6456,13 @@ class GadgetRuntime(private val appContext: Context) {
         // applyTranscript when it already arrived early.
         // UiListener.onReply keeps its single-text signature.
         userText?.let { applyTranscript(it) }
-        // Side-chat list import (0.14.4; dedicated chat
-        // 0.20.20): the reply is JSON machinery, not
-        // conversation — store it, skip history, bubble
-        // and TTS entirely. Parse failure is suppressed
-        // too, with a status line.
+        // Side-chat list refresh window (0.14.4;
+        // dedicated chat 0.20.20; display.chats 0.20.34):
+        // the reply is machinery, not conversation —
+        // skip history, bubble and TTS entirely. A JSON
+        // array reply is still imported as a fallback;
+        // otherwise the display.chats invoke is the
+        // import and this reply only acknowledges it.
         if (sideChatListPendingUntilMs > 0L &&
             System.currentTimeMillis() <= sideChatListPendingUntilMs
         ) {
@@ -6371,6 +6486,19 @@ class GadgetRuntime(private val appContext: Context) {
                 uiListener?.onSideChatListUpdated()
                 updateStatus(
                     "サイドチャット一覧を更新しました（${entries.size}件）"
+                )
+                return
+            }
+            if (listInvokeReceived) {
+                // The list already arrived by display.chats
+                // (0.20.34); this reply is only the
+                // acknowledgement. Suppress it and close
+                // the window without a failure status.
+                sideChatListPendingUntilMs = 0L
+                listInvokeReceived = false
+                log(
+                    "chat: list acknowledgement suppressed " +
+                        "(len=${text.length})"
                 )
                 return
             }
