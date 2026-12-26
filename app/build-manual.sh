@@ -102,6 +102,8 @@ CLANG="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-cl
   "$APP_DIR/app/src/main/java/jp/poi/atomgadget/SanottsTts.kt" \
   "$APP_DIR/app/src/main/java/jp/poi/atomgadget/NfcTag.kt" \
   "$APP_DIR/app/src/main/java/jp/poi/atomgadget/Geofence.kt" \
+  "$APP_DIR/app/src/main/java/jp/poi/atomgadget/OsmMap.kt" \
+  "$APP_DIR/app/src/main/java/jp/poi/atomgadget/OsmMapView.kt" \
   "$APP_DIR/app/src/main/java/jp/poi/atomgadget/GeofenceMonitor.kt" \
   "$APP_DIR/app/src/main/java/jp/poi/atomgadget/Alarm.kt" \
   "$APP_DIR/app/src/main/java/jp/poi/atomgadget/AlarmScheduler.kt" \
@@ -123,7 +125,7 @@ CLANG="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-cl
   --manifest "$APP_DIR/app/src/main/AndroidManifest.xml" \
   -A "$BUILD/assets" \
   --min-sdk-version 28 --target-sdk-version 28 \
-  --version-code 142 --version-name 0.20.35 \
+  --version-code 146 --version-name 0.20.39 \
   "$BUILD/res.zip"
 
 # 3) dex

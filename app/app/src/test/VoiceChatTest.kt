@@ -971,6 +971,13 @@ private fun speechQueueTests() {
     check("queue selective drop empty",
         SpeechQueue().dropForced() ==
             SpeechQueue.Drop(0, false))
+    val wfq = SpeechQueue()
+    wfq.enqueue(item("reply"))
+    check("queue waitingForced false for reply",
+        !wfq.waitingForced())
+    wfq.enqueue(forced("alarm-waiting"))
+    check("queue waitingForced true for alarm",
+        wfq.waitingForced())
 
     // Rebind requeue (issue #1): the active item goes
     // back to the head, ahead of waiting items, with

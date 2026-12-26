@@ -65,6 +65,12 @@ adb install -r app/atomgadget-m0-debug.apk
 インストール後はユーザー補助「Atom Gadget イヤホンボタン」が
 ON のままか確認してください。
 
+常駐の前提はフォアグラウンドサービス＋電池最適化除外です。
+ベンダー省電力（DuraSpeed等）がバックグラウンドを止める
+機種では、白リスト登録か省電力機能自体のOFFも必要です
+（開発機は2026-12-27にDuraSpeed自体をOFFし、白リスト前提は
+外れました）。
+
 ## テスト
 
 純 JVM テストが `app/test-*.sh` にあります（Android 不要、

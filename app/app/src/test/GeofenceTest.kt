@@ -297,7 +297,7 @@ fun main() {
             .startsWith("2件登録・有効2件"))
     check("subtitle",
         Geofence.listSubtitle(entry) ==
-            "有効・半径300m・一回だけ・タップで編集・削除")
+            "有効・入る・半径300m・一回だけ・タップで編集・削除")
 
     // Invoke params (0.18.17): numbers arrive as Double.
     val setOk = Geofence.parseSetParams(mapOf(
@@ -340,7 +340,7 @@ fun main() {
             Geofence.parseCancelParams(emptyMap()) == null &&
             Geofence.parseCancelParams(mapOf("id" to 3)) == null)
 
-    // Specs / payloads: coordinates never leave the device.
+    // Specs / payloads: coordinates in responses only.
     check("command names",
         Geofence.SET_COMMAND == "geofence.set" &&
             Geofence.CANCEL_COMMAND == "geofence.cancel" &&
@@ -355,8 +355,9 @@ fun main() {
     check("set payload fields", payload["ok"] == true &&
         geo["id"] == "abc" && geo["radius_m"] == 300 &&
         geo["once"] == true && geo["enabled"] == true)
-    check("payload hides coords",
-        "latitude" !in geo && "longitude" !in geo)
+    check("payload includes coords (record 143)",
+        geo["latitude"] == 35.0 && geo["longitude"] == 139.0 &&
+            geo["transition"] == "enter")
     val list = Geofence.listPayload(listOf(entry))
     check("list payload", list["ok"] == true &&
         (list["geofences"] as List<*>).size == 1)
@@ -370,6 +371,61 @@ fun main() {
     check("set log masked", "nameLen=3" in setLog &&
         "川口駅" !in setLog && "35" !in setLog &&
         "回収" !in setLog)
+
+    // Transition (record 143): exit-only confirms inside
+    // silently, fires on exit; both fires each crossing.
+    val exitOnly = entry.copy(
+        once = false, transition = Geofence.Transition.EXIT)
+    val x1 = Geofence.evaluate(exitOnly, 100.0, 10.0)
+    val x2 = Geofence.evaluate(x1.entry, 100.0, 10.0)
+    check("exit-only silent enter",
+        x2.decision == Geofence.Decision.NONE && x2.entry.inside)
+    val x3 = Geofence.evaluate(x2.entry, 900.0, 10.0)
+    check("exit-only fires on exit",
+        x3.decision == Geofence.Decision.FIRE &&
+            x3.fired == Geofence.Transition.EXIT &&
+            !x3.entry.inside)
+    val both = entry.copy(
+        once = true, transition = Geofence.Transition.BOTH)
+    val b1 = Geofence.evaluate(both, 100.0, 10.0)
+    val b2 = Geofence.evaluate(b1.entry, 100.0, 10.0)
+    check("both fires on enter, once disables",
+        b2.decision == Geofence.Decision.FIRE &&
+            b2.fired == Geofence.Transition.ENTER &&
+            !b2.entry.enabled)
+    val exitOnce = entry.copy(
+        once = true, inside = true,
+        transition = Geofence.Transition.EXIT)
+    val e1 = Geofence.evaluate(exitOnce, 900.0, 10.0)
+    check("exit once disables",
+        e1.decision == Geofence.Decision.FIRE &&
+            !e1.entry.enabled)
+    val exitRearm = Geofence.rearmAfterRefused(
+        e1.entry, Geofence.Transition.EXIT)
+    check("exit rearm back inside",
+        exitRearm.enabled && exitRearm.inside)
+    check("exit canned text",
+        "から出ました" in Geofence.cannedText(
+            entry, "11:30", Geofence.Transition.EXIT))
+    // Registry: transition round-trips; legacy 10-field
+    // lines parse as ENTER.
+    val parsedExit = Geofence.parse(
+        Geofence.serialize(listOf(exitOnly)))
+    check("transition round-trip",
+        parsedExit.single().transition ==
+            Geofence.Transition.EXIT)
+    val legacy = Geofence.serialize(listOf(entry))
+        .substringBeforeLast("\t")
+    check("legacy registry parses as enter",
+        Geofence.parse(legacy).single().transition ==
+            Geofence.Transition.ENTER)
+    val setExit = Geofence.parseSetParams(
+        base + ("transition" to "exit"))
+    check("set transition exit",
+        setExit is Geofence.SetRequest.Ok &&
+            setExit.transition == Geofence.Transition.EXIT)
+    check("set transition invalid", setErr(
+        base + ("transition" to "dwell")))
 
     println("geofence checks=$checks failures=$failures")
     if (failures > 0) kotlin.system.exitProcess(1)

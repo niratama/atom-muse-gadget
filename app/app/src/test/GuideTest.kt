@@ -58,6 +58,7 @@ fun main() {
     check("mentions marker setup",
         g.contains("marker_chat_id") && g.contains("setup"))
     check("mentions display.chats", g.contains("display.chats"))
+    check("mentions display.map", g.contains("display.map"))
     check("no json list reply instruction",
         !g.contains("JSON array only"))
     check("no stale no-location claim",
@@ -104,6 +105,11 @@ fun main() {
     check("alarms explains device ringing",
         alarms.contains("alarm.set") &&
             alarms.contains("offline"))
+    val map = DeviceGuide.helpPayload("map")["help"] as String
+    check("map explains display.map",
+        map.contains("display.map") &&
+            map.contains("latitude") &&
+            map.contains("OpenStreetMap"))
 
     println("guide checks=$checks failures=$failures " +
         "bytes=${DeviceGuide.guideBytes()} " +

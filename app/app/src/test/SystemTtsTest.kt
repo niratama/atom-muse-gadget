@@ -253,6 +253,94 @@ fun main() {
             refreshFail, "jp.poi.chibitts"
         ).contains("既存の一覧（声2件）を保持"))
 
+    // Fallback identity + recovery (record 145): the
+    // bound fallback must not be reported under the
+    // preferred engine's name, and recovery waits while
+    // the preferred package is stopped or speech is
+    // active, then rebinds at an idle moment.
+    check("bound name override wins over preferred",
+        SystemTtsPrefs.boundEngineName(
+            "com.google.android.tts", "jp.poi.chibitts",
+            "jp.poi.chibitts"
+        ) == "com.google.android.tts")
+    check("bound name preferred when no override",
+        SystemTtsPrefs.boundEngineName(
+            null, "jp.poi.chibitts", "com.google.android.tts"
+        ) == "jp.poi.chibitts")
+    check("bound name platform default when unset",
+        SystemTtsPrefs.boundEngineName(
+            null, null, "com.google.android.tts"
+        ) == "com.google.android.tts")
+    check("bound name empty override ignored",
+        SystemTtsPrefs.boundEngineName(
+            "", "jp.poi.chibitts", null
+        ) == "jp.poi.chibitts")
+    check("fallback recovery waits while stopped",
+        SystemTtsPrefs.fallbackRecovery(
+            "jp.poi.chibitts", "jp.poi.chibitts",
+            preferredStopped = true, speechIdle = true,
+            systemSelected = true
+        ) == SystemTtsPrefs.FallbackRecovery.WAIT)
+    check("fallback recovery waits while speaking",
+        SystemTtsPrefs.fallbackRecovery(
+            "jp.poi.chibitts", "jp.poi.chibitts",
+            preferredStopped = false, speechIdle = false,
+            systemSelected = true
+        ) == SystemTtsPrefs.FallbackRecovery.WAIT)
+    check("fallback recovery rebinds when launchable+idle",
+        SystemTtsPrefs.fallbackRecovery(
+            "jp.poi.chibitts", "jp.poi.chibitts",
+            preferredStopped = false, speechIdle = true,
+            systemSelected = true
+        ) == SystemTtsPrefs.FallbackRecovery.REBIND)
+    check("fallback recovery unknown stopped retries idle",
+        SystemTtsPrefs.fallbackRecovery(
+            "jp.poi.chibitts", "jp.poi.chibitts",
+            preferredStopped = null, speechIdle = true,
+            systemSelected = true
+        ) == SystemTtsPrefs.FallbackRecovery.REBIND)
+    check("fallback recovery none when not fallback",
+        SystemTtsPrefs.fallbackRecovery(
+            null, "jp.poi.chibitts",
+            preferredStopped = false, speechIdle = true,
+            systemSelected = true
+        ) == SystemTtsPrefs.FallbackRecovery.NONE)
+    check("fallback recovery none when preferred changed",
+        SystemTtsPrefs.fallbackRecovery(
+            "jp.poi.chibitts", "com.google.android.tts",
+            preferredStopped = false, speechIdle = true,
+            systemSelected = true
+        ) == SystemTtsPrefs.FallbackRecovery.NONE)
+    check("fallback recovery none when sano selected",
+        SystemTtsPrefs.fallbackRecovery(
+            "jp.poi.chibitts", "jp.poi.chibitts",
+            preferredStopped = false, speechIdle = true,
+            systemSelected = false
+        ) == SystemTtsPrefs.FallbackRecovery.NONE)
+    check("maintenance summary names fallback actual",
+        SystemTtsPrefs.maintenanceSummary(
+            "com.google.android.tts", ready = true, 9,
+            voicesKnown = true,
+            fallbackFor = "jp.poi.chibitts",
+            preferredStopped = true
+        ).contains("com.google.android.tts（代替）") &&
+            SystemTtsPrefs.maintenanceSummary(
+                "com.google.android.tts", ready = true, 9,
+                voicesKnown = true,
+                fallbackFor = "jp.poi.chibitts",
+                preferredStopped = true
+            ).contains("優先エンジン停止中"))
+    check("reconnect fallback stopped guidance",
+        SystemTtsPrefs.reconnectMessage(
+            "com.google.android.tts", 9, fallback = true,
+            preferredStopped = true
+        ).contains("アプリを一度開くと自動で戻ります"))
+    check("voice refresh fallback names actual engine",
+        SystemTtsPrefs.voiceRefreshMessage(
+            refreshOk, "com.google.android.tts",
+            fallback = true, preferredStopped = true
+        ).contains("com.google.android.tts（代替）"))
+
     println("system-tts: $checks checks, failures=$failures")
     if (failures > 0) kotlin.system.exitProcess(1)
 }

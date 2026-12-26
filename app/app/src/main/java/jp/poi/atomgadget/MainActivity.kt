@@ -194,8 +194,29 @@ class MainActivity : Activity() {
         CHATS, MAIN, MENU, HISTORY, SETTINGS, LOG, CAMERA,
         NFC_LIST, SETTING_CHOICE, TOKEN_INPUT,
         GEOFENCE_LIST, ALARM_LIST, REON_SCAN, VM_IMAGE,
-        MEDIA_VIEWER
+        MEDIA_VIEWER, MAP
     }
+
+    /** Map screen mode (0.20.36, record 142). */
+    private enum class MapMode { EDIT_CENTRE, DISPLAY }
+
+    /**
+     * Geofence edit-dialog contents carried across the
+     * map screen (0.20.36): opening the map dismisses
+     * the dialog, so the draft is what reopens it with
+     * the adjusted centre. Coordinates stay on-device.
+     */
+    private data class GeofenceDraft(
+        val existingId: String?,
+        val name: String,
+        val message: String,
+        val radiusM: Int,
+        val once: Boolean,
+        val enabled: Boolean,
+        val transition: Geofence.Transition,
+        val latitude: Double?,
+        val longitude: Double?
+    )
 
     // @Volatile: read on the NFC binder thread for the
     // tap gate (record 83 #19).
@@ -217,6 +238,21 @@ class MainActivity : Activity() {
     private lateinit var geofenceListView: View
     private lateinit var geofenceList: LinearLayout
     private lateinit var geofenceListScroll: ScrollView
+    /** OSM map screen (0.20.36, record 142). */
+    private lateinit var mapView: View
+    private lateinit var osmMapView: OsmMapView
+    private lateinit var mapTitleView: TextView
+    private lateinit var mapFooterView: TextView
+    private lateinit var mapRadiusButton: Button
+    private lateinit var mapCentreButton: Button
+    private lateinit var mapConfirmButton: Button
+    private lateinit var mapPinButton: Button
+    private var mapMode = MapMode.DISPLAY
+    private var mapReturnScreen = Screen.MAIN
+    private var geofenceDraft: GeofenceDraft? = null
+    private var mapDisplayNote: String? = null
+    private var mapTileMissing = 0
+    private var mapTileFailed = 0
     private lateinit var alarmListView: View
     private lateinit var alarmList: LinearLayout
     private lateinit var alarmListScroll: ScrollView
@@ -635,6 +671,8 @@ class MainActivity : Activity() {
             intent?.removeExtra(AlarmScheduler.EXTRA_ID)
             showAlarmRinging(rt.ringingAlarm)
             if (screen == Screen.HISTORY) rebuildHistory()
+            // display.map held while unbound (0.20.36).
+            rt.consumePendingMap()?.let { openDisplayMap(it) }
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
@@ -748,6 +786,9 @@ class MainActivity : Activity() {
         }
         override fun onAlarmRinging(entry: Alarm.Entry?) =
             runOnUiThread { showAlarmRinging(entry) }
+        override fun onDisplayMap(
+            request: OsmMap.DisplayRequest
+        ) = runOnUiThread { openDisplayMap(request) }
         override fun onRecordingLevel(
             active: Boolean, fraction: Float, elapsedMs: Long
         ) = runOnUiThread {
@@ -777,13 +818,27 @@ class MainActivity : Activity() {
                     screen == Screen.REON_SCAN ||
                     screen == Screen.VM_IMAGE ||
                     screen == Screen.MEDIA_VIEWER ||
+                    screen == Screen.MAP ||
                     screen == Screen.TOKEN_INPUT)
             ) {
                 // Recording start returns to main (0.18.0);
                 // media playback/fetch stops with it (98).
+                // The map closes too (0.20.36); an edit
+                // draft is dropped, the saved entry is
+                // untouched.
                 if (screen == Screen.MEDIA_VIEWER) {
                     closeMediaViewer(toMain = true)
                 } else {
+                    if (screen == Screen.MAP &&
+                        mapMode == MapMode.EDIT_CENTRE
+                    ) {
+                        geofenceDraft = null
+                        Toast.makeText(
+                            this@MainActivity,
+                            "録音のため地図を閉じました",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
                     showScreen(Screen.MAIN)
                 }
             }
@@ -1048,6 +1103,8 @@ class MainActivity : Activity() {
         val rt = runtime
         if (rt != null) {
             showAlarmRinging(rt.ringingAlarm)
+            // display.map held while unbound (0.20.36).
+            rt.consumePendingMap()?.let { openDisplayMap(it) }
         } else if (intent?.hasExtra(
                 AlarmScheduler.EXTRA_ID
             ) == true
@@ -1819,6 +1876,429 @@ class MainActivity : Activity() {
         }
     }
 
+    // ---- OSM map (0.20.36, record 142) ----
+    //
+    // Stage 4 of the UI reorganization (record 123):
+    // geofence centre fine-tuning on a self-drawn OSM
+    // tile map (centre pin fixed, drag to adjust,
+    // radius circle), plus display.map for showing a
+    // destination Muse looked up. Tiles fetch only
+    // while this screen is open (explicit owner
+    // action; OsmMapView.setActive), with attribution
+    // on screen. Coordinates are never logged.
+
+    private fun buildMapView(): View {
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(COLOR_BG)
+        }
+        mapTitleView = TextView(this)
+        col.addView(headerBar(
+            "地図",
+            onBack = { closeMap(confirm = false) },
+            titleView = mapTitleView
+        ))
+        val frame = FrameLayout(this)
+        osmMapView = OsmMapView(this).apply {
+            onCentreChanged = { updateMapFooter() }
+            onPinChanged = {
+                updateMapPinButton()
+                updateMapFooter()
+            }
+            onTilesState = { missing, failed ->
+                if (missing != mapTileMissing ||
+                    failed != mapTileFailed
+                ) {
+                    mapTileMissing = missing
+                    mapTileFailed = failed
+                    // Posted: this fires from onDraw.
+                    mapFooterView.post { updateMapFooter() }
+                }
+            }
+        }
+        frame.addView(osmMapView, matchParent())
+        // Attribution (OSM tile usage policy).
+        frame.addView(TextView(this).apply {
+            text = OsmMap.ATTRIBUTION
+            textSize = 10f
+            setTextColor(COLOR_TEXT)
+            setBackgroundColor(
+                Color.argb(0x99, 0x00, 0x00, 0x00)
+            )
+            setPadding(dp(6), dp(2), dp(6), dp(2))
+        }, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            Gravity.BOTTOM or Gravity.END
+        ))
+        // Zoom +/- overlay, top right.
+        val zoomCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        zoomCol.addView(darkButton("＋") {
+            osmMapView.setZoom(osmMapView.zoom + 1)
+        }, LinearLayout.LayoutParams(dp(52), dp(52)))
+        zoomCol.addView(darkButton("－") {
+            osmMapView.setZoom(osmMapView.zoom - 1)
+        }, LinearLayout.LayoutParams(dp(52), dp(52)).apply {
+            topMargin = dp(8)
+        })
+        frame.addView(zoomCol, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            Gravity.TOP or Gravity.END
+        ).apply {
+            topMargin = dp(8); rightMargin = dp(8)
+        })
+        col.addView(frame, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
+        ))
+        mapFooterView = TextView(this).apply {
+            textSize = 13f
+            setTextColor(COLOR_MUTED)
+            setPadding(dp(16), dp(8), dp(16), dp(4))
+        }
+        col.addView(mapFooterView)
+        val buttons = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(8), dp(4), dp(8), dp(12))
+        }
+        mapRadiusButton = darkButton("半径") {
+            cycleMapRadius()
+        }
+        buttons.addView(mapRadiusButton,
+            LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+            ).apply { rightMargin = dp(8) })
+        mapCentreButton = darkButton("現在地へ") {
+            centreMapOnCurrentOrTarget()
+        }
+        buttons.addView(mapCentreButton,
+            LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+            ).apply { rightMargin = dp(8) })
+        mapConfirmButton = darkButton("閉じる") {
+            closeMap(confirm = true)
+        }
+        buttons.addView(mapConfirmButton,
+            LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+            ))
+        col.addView(buttons)
+        // Pin actions (0.20.38, record 144): shown only
+        // while a pin is dropped (tap on the map).
+        mapPinButton = darkButton("ピンの操作") {
+            showMapPinActions()
+        }
+        mapPinButton.visibility = View.GONE
+        col.addView(mapPinButton, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply {
+            leftMargin = dp(8); rightMargin = dp(8)
+            bottomMargin = dp(12)
+        })
+        return col
+    }
+
+    private fun updateMapPinButton() {
+        if (!::mapPinButton.isInitialized) return
+        mapPinButton.visibility =
+            if (osmMapView.userPinLatitude != null) {
+                View.VISIBLE
+            } else {
+                View.GONE
+            }
+    }
+
+    /**
+     * Actions for the dropped pin (0.20.38, record 144):
+     * ask Muse about the place (coordinates ride in the
+     * message, explicit owner action), add an area
+     * reminder centred there, or clear the pin. In
+     * centre-edit mode the reminder action becomes
+     * "make this the centre" instead, since an edit is
+     * already in progress.
+     */
+    private fun showMapPinActions() {
+        val lat = osmMapView.userPinLatitude ?: return
+        val lon = osmMapView.userPinLongitude ?: return
+        val editMode = mapMode == MapMode.EDIT_CENTRE
+        val items = if (editMode) {
+            arrayOf(
+                "ここについて調べて",
+                "この位置を中心にする",
+                "ピンを消す"
+            )
+        } else {
+            arrayOf(
+                "ここについて調べて",
+                "ここにリマインダー追加",
+                "ピンを消す"
+            )
+        }
+        showTrackedDialog(
+            AlertDialog.Builder(this)
+                .setTitle(OsmMap.pinLabel(lat, lon))
+                .setItems(items) { _, which ->
+                    when (which) {
+                        0 -> askAboutMapPin(lat, lon)
+                        1 -> if (editMode) {
+                            Log.i(
+                                "AtomGadget",
+                                OsmMap.pinLogLine("centre")
+                            )
+                            osmMapView.clearUserPin()
+                            osmMapView.setCentre(
+                                lat, lon, osmMapView.zoom
+                            )
+                        } else {
+                            Log.i(
+                                "AtomGadget",
+                                OsmMap.pinLogLine("reminder")
+                            )
+                            val title = mapTitleView.text
+                                .toString()
+                            showGeofenceEditDialog(
+                                null,
+                                GeofenceDraft(
+                                    existingId = null,
+                                    name = if (
+                                        title == "地図"
+                                    ) {
+                                        ""
+                                    } else {
+                                        title
+                                    },
+                                    message = "",
+                                    radiusM =
+                                        Geofence.DEFAULT_RADIUS_M,
+                                    once = true,
+                                    enabled = true,
+                                    transition =
+                                        Geofence.Transition.ENTER,
+                                    latitude = lat,
+                                    longitude = lon
+                                )
+                            )
+                        }
+                        else -> {
+                            Log.i(
+                                "AtomGadget",
+                                OsmMap.pinLogLine("clear")
+                            )
+                            osmMapView.clearUserPin()
+                        }
+                    }
+                }
+                .setNegativeButton("キャンセル", null)
+        )
+    }
+
+    /** Send the pin ask to the current chat (record 144). */
+    private fun askAboutMapPin(lat: Double, lon: Double) {
+        Log.i("AtomGadget", OsmMap.pinLogLine("ask"))
+        val text = OsmMap.pinAskText(
+            lat, lon, mapTitleView.text.toString()
+        )
+        val result = runtime?.sendMapPinText(text)
+            ?: SubmitResult.REFUSED
+        val message = when (result) {
+            SubmitResult.SENT -> "ピンの場所について聞きました"
+            SubmitResult.QUEUED ->
+                "ピンの場所について送信待ちに追加しました"
+            SubmitResult.REFUSED ->
+                "送信できませんでした（接続を確認）"
+        }
+        Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+        if (result != SubmitResult.REFUSED &&
+            mapMode == MapMode.DISPLAY
+        ) {
+            // Back to the chat so the reply is visible;
+            // edit mode stays (draft preserved).
+            osmMapView.clearUserPin()
+            showScreen(mapReturnScreen)
+        }
+    }
+
+    /** display.map: show a destination (record 142). */
+    private fun openDisplayMap(request: OsmMap.DisplayRequest) {
+        if (!::osmMapView.isInitialized) return
+        if (screen != Screen.MAP) mapReturnScreen = screen
+        mapMode = MapMode.DISPLAY
+        geofenceDraft = null
+        mapDisplayNote = request.note
+        mapTitleView.text = request.name ?: "地図"
+        osmMapView.pinAtCentre = false
+        osmMapView.targetLatitude = request.latitude
+        osmMapView.targetLongitude = request.longitude
+        osmMapView.radiusM = request.radiusM
+        val current = lastKnownLocation()
+        osmMapView.currentLatitude = current?.first
+        osmMapView.currentLongitude = current?.second
+        osmMapView.setCentre(
+            request.latitude, request.longitude, request.zoom
+        )
+        osmMapView.clearUserPin()
+        mapRadiusButton.visibility = View.GONE
+        mapCentreButton.text = "目的地へ"
+        mapConfirmButton.text = "閉じる"
+        showScreen(Screen.MAP)
+        updateMapFooter()
+    }
+
+    /** Geofence centre fine-tuning (record 142). */
+    private fun openGeofenceMap(draft: GeofenceDraft) {
+        val lat = draft.latitude ?: return
+        val lon = draft.longitude ?: return
+        mapMode = MapMode.EDIT_CENTRE
+        geofenceDraft = draft
+        mapDisplayNote = null
+        mapTitleView.text = "中心を調整"
+        osmMapView.pinAtCentre = true
+        osmMapView.targetLatitude = null
+        osmMapView.targetLongitude = null
+        osmMapView.radiusM = draft.radiusM
+        val current = lastKnownLocation()
+        osmMapView.currentLatitude = current?.first
+        osmMapView.currentLongitude = current?.second
+        osmMapView.setCentre(
+            lat, lon,
+            OsmMap.zoomForRadius(draft.radiusM, lat)
+        )
+        osmMapView.clearUserPin()
+        mapRadiusButton.visibility = View.VISIBLE
+        mapRadiusButton.text = "半径${draft.radiusM}m"
+        mapCentreButton.text = "現在地へ"
+        mapConfirmButton.text = "この中心で決定"
+        showScreen(Screen.MAP)
+        updateMapFooter()
+    }
+
+    /**
+     * Leave the map. Edit mode reopens the geofence
+     * dialog (confirm applies the adjusted centre and
+     * radius to the draft; cancel/back keeps the
+     * original values). Display mode returns to the
+     * screen the map was opened from.
+     */
+    private fun closeMap(confirm: Boolean) {
+        if (screen != Screen.MAP) return
+        if (mapMode == MapMode.EDIT_CENTRE) {
+            val draft = geofenceDraft
+            geofenceDraft = null
+            showScreen(Screen.GEOFENCE_LIST)
+            if (draft != null) {
+                val updated = if (confirm) {
+                    draft.copy(
+                        latitude = osmMapView.centreLatitude,
+                        longitude = osmMapView.centreLongitude,
+                        radiusM = osmMapView.radiusM
+                            ?: draft.radiusM
+                    )
+                } else {
+                    draft
+                }
+                val existing = updated.existingId?.let { id ->
+                    geofenceEntries().firstOrNull { it.id == id }
+                }
+                showGeofenceEditDialog(existing, updated)
+            }
+        } else {
+            showScreen(mapReturnScreen)
+        }
+    }
+
+    private fun cycleMapRadius() {
+        val current = osmMapView.radiusM
+            ?: Geofence.DEFAULT_RADIUS_M
+        val idx = Geofence.RADII_M.indexOf(current)
+        val next = Geofence.RADII_M[
+            (idx + 1) % Geofence.RADII_M.size
+        ]
+        osmMapView.radiusM = next
+        mapRadiusButton.text = "半径${next}m"
+        osmMapView.invalidate()
+        updateMapFooter()
+    }
+
+    private fun centreMapOnCurrentOrTarget() {
+        if (mapMode == MapMode.DISPLAY) {
+            val lat = osmMapView.targetLatitude ?: return
+            val lon = osmMapView.targetLongitude ?: return
+            osmMapView.setCentre(lat, lon, osmMapView.zoom)
+            return
+        }
+        val current = lastKnownLocation()
+        if (current == null) {
+            Toast.makeText(
+                this,
+                "現在地を取得できません" +
+                    "（位置情報の許可・ONを確認）",
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        }
+        osmMapView.currentLatitude = current.first
+        osmMapView.currentLongitude = current.second
+        osmMapView.setCentre(
+            current.first, current.second, osmMapView.zoom
+        )
+    }
+
+    private fun updateMapFooter() {
+        if (!::mapFooterView.isInitialized ||
+            screen != Screen.MAP
+        ) return
+        val tileNote = when {
+            mapTileFailed > 0 && mapTileMissing > 0 ->
+                "地図を取得できません（オフライン？）"
+            mapTileMissing > 0 -> "地図取得中…"
+            else -> ""
+        }
+        val base = if (mapMode == MapMode.EDIT_CENTRE) {
+            // Owner's eyes only, like the edit dialog;
+            // never logged.
+            String.format(
+                Locale.US,
+                "中心 %.6f, %.6f（半径%dm）" +
+                    "ドラッグで調整",
+                osmMapView.centreLatitude,
+                osmMapView.centreLongitude,
+                osmMapView.radiusM
+                    ?: Geofence.DEFAULT_RADIUS_M
+            )
+        } else {
+            val parts = ArrayList<String>()
+            mapDisplayNote?.let { parts.add(it) }
+            val curLat = osmMapView.currentLatitude
+            val curLon = osmMapView.currentLongitude
+            val tgtLat = osmMapView.targetLatitude
+            val tgtLon = osmMapView.targetLongitude
+            if (curLat != null && curLon != null &&
+                tgtLat != null && tgtLon != null
+            ) {
+                val label = OsmMap.distanceLabel(
+                    Geofence.distanceM(
+                        curLat, curLon, tgtLat, tgtLon
+                    )
+                )
+                if (label.isNotEmpty()) parts.add(label)
+            }
+            parts.joinToString("・")
+        }
+        val pinLat = osmMapView.userPinLatitude
+        val pinLon = osmMapView.userPinLongitude
+        val pinNote = if (pinLat != null && pinLon != null) {
+            OsmMap.pinLabel(pinLat, pinLon)
+        } else {
+            "タップでピンを立てられます"
+        }
+        mapFooterView.text = listOf(base, pinNote, tileNote)
+            .filter { it.isNotEmpty() }
+            .joinToString("\n")
+    }
+
     // ---- Alarms (0.18.13, record 72) ----
     // Set by voice (alarm.set invoke); here the owner
     // views and cancels. Registry is ui prefs "alarms",
@@ -2016,16 +2496,21 @@ class MainActivity : Activity() {
 
     /**
      * Register (existing=null) or edit an area: name,
-     * centre latitude/longitude (typed, or filled from the
-     * current location), radius radio, reminder text,
-     * once / enabled checks. Existing entries also get a
-     * delete button. Invalid input keeps the dialog open.
+     * centre latitude/longitude (typed, filled from the
+     * current location, or adjusted on the OSM map,
+     * 0.20.36), radius radio, reminder text, once /
+     * enabled checks. Existing entries also get a delete
+     * button. Invalid input keeps the dialog open.
      * Editing resets inside/candidate so the new area is
-     * judged fresh.
+     * judged fresh. [draft] carries the dialog contents
+     * back from the map screen and wins over [existing]
+     * for the initial field values.
      */
     private fun showGeofenceEditDialog(
-        existing: Geofence.Entry?
+        existing: Geofence.Entry?,
+        draft: GeofenceDraft? = null
     ) {
+        var dialogRef: AlertDialog? = null
         val pad = dp(20)
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -2052,15 +2537,18 @@ class MainActivity : Activity() {
             return input
         }
         val nameInput = field(
-            "名前（例：川口駅）", existing?.name ?: "", false
+            "名前（例：川口駅）",
+            draft?.name ?: existing?.name ?: "", false
         )
         val latInput = field(
             "中心の緯度（例：35.000000）",
-            existing?.latitude?.toString() ?: "", true
+            (draft?.latitude ?: existing?.latitude)
+                ?.toString() ?: "", true
         )
         val lonInput = field(
             "中心の経度（例：139.000000）",
-            existing?.longitude?.toString() ?: "", true
+            (draft?.longitude ?: existing?.longitude)
+                ?.toString() ?: "", true
         )
         col.addView(darkButton("現在地を中心にする") {
             val loc = lastKnownLocation()
@@ -2082,7 +2570,7 @@ class MainActivity : Activity() {
         })
         val messageInput = field(
             "リマインド文（例：アニメイトでリストバンド回収）",
-            existing?.message ?: "", false
+            draft?.message ?: existing?.message ?: "", false
         )
         val radiusRadios = RadioGroup(this).apply {
             orientation = RadioGroup.HORIZONTAL
@@ -2096,7 +2584,8 @@ class MainActivity : Activity() {
         }
         radiusRadios.check(
             radiusButtons.firstOrNull {
-                it.tag == (existing?.radiusM
+                it.tag == (draft?.radiusM
+                    ?: existing?.radiusM
                     ?: Geofence.DEFAULT_RADIUS_M)
             }?.id ?: radiusButtons[1].id
         )
@@ -2107,18 +2596,97 @@ class MainActivity : Activity() {
             setPadding(0, dp(8), 0, 0)
         })
         col.addView(radiusRadios)
+        val transitionRadios = RadioGroup(this).apply {
+            orientation = RadioGroup.HORIZONTAL
+        }
+        val transitionButtons =
+            Geofence.Transition.entries.map { transition ->
+                RadioButton(this).apply {
+                    text = transition.labelJa
+                    id = View.generateViewId()
+                    tag = transition
+                }.also { transitionRadios.addView(it) }
+            }
+        transitionRadios.check(
+            transitionButtons.firstOrNull {
+                it.tag == (draft?.transition
+                    ?: existing?.transition
+                    ?: Geofence.Transition.ENTER)
+            }?.id ?: transitionButtons[0].id
+        )
+        col.addView(TextView(this).apply {
+            text = "きっかけ"
+            textSize = 13f
+            setTextColor(COLOR_MUTED)
+            setPadding(0, dp(8), 0, 0)
+        })
+        col.addView(transitionRadios)
         val onceCheck = CheckBox(this).apply {
             text = "一回だけ（発火後に自動で無効）"
-            isChecked = existing?.once ?: true
+            isChecked = draft?.once ?: existing?.once ?: true
         }
         col.addView(onceCheck)
         val enabledCheck = CheckBox(this).apply {
             text = "有効（位置を監視する）"
-            isChecked = existing?.enabled ?: true
+            isChecked = draft?.enabled
+                ?: existing?.enabled ?: true
         }
         col.addView(enabledCheck)
+        // Map fine-tuning (0.20.36, record 142): the
+        // dialog contents ride along as a draft and
+        // come back with the adjusted centre. Opening
+        // the map is the explicit action that allows
+        // tile fetching (record 123 privacy split).
+        col.addView(darkButton("地図で中心を調整") {
+            val typedLat = latInput.text.toString()
+                .trim().toDoubleOrNull()
+            val typedLon = lonInput.text.toString()
+                .trim().toDoubleOrNull()
+            val centre = if (
+                typedLat != null && typedLon != null &&
+                OsmMap.validLatitude(typedLat) &&
+                OsmMap.validLongitude(typedLon)
+            ) {
+                typedLat to typedLon
+            } else {
+                lastKnownLocation()
+            }
+            if (centre == null) {
+                Toast.makeText(
+                    this,
+                    "中心の緯度経度を入れるか、" +
+                        "現在地を取得してください",
+                    Toast.LENGTH_LONG
+                ).show()
+                return@darkButton
+            }
+            val radius = radiusButtons.firstOrNull {
+                it.id == radiusRadios.checkedRadioButtonId
+            }?.tag as? Int ?: Geofence.DEFAULT_RADIUS_M
+            dialogRef?.dismiss()
+            openGeofenceMap(
+                GeofenceDraft(
+                    existingId = existing?.id,
+                    name = nameInput.text.toString(),
+                    message = messageInput.text.toString(),
+                    radiusM = radius,
+                    once = onceCheck.isChecked,
+                    enabled = enabledCheck.isChecked,
+                    transition = transitionButtons
+                        .firstOrNull {
+                            it.id == transitionRadios
+                                .checkedRadioButtonId
+                        }?.tag as? Geofence.Transition
+                        ?: Geofence.Transition.ENTER,
+                    latitude = centre.first,
+                    longitude = centre.second
+                )
+            )
+        })
         col.addView(TextView(this).apply {
-            text = "※中心座標は端末内だけに保存されます。"
+            text = "※中心座標は端末内だけに保存されます。" +
+                "地図を開くと表示範囲のタイルを" +
+                "OpenStreetMapから取得します。"
             textSize = 12f
             setTextColor(COLOR_MUTED)
             setPadding(0, dp(8), 0, dp(8))
@@ -2153,7 +2721,7 @@ class MainActivity : Activity() {
                 ).show()
             }
         }
-        val dialog = builder.create()
+        val dialog = builder.create().also { dialogRef = it }
         dialog.setOnShowListener {
             // Override so invalid input keeps the dialog open.
             dialog.getButton(AlertDialog.BUTTON_POSITIVE)
@@ -2175,7 +2743,13 @@ class MainActivity : Activity() {
                         radiusM = radius,
                         message = messageInput.text.toString(),
                         once = onceCheck.isChecked,
-                        enabled = enabledCheck.isChecked
+                        enabled = enabledCheck.isChecked,
+                        transition = transitionButtons
+                            .firstOrNull {
+                                it.id == transitionRadios
+                                    .checkedRadioButtonId
+                            }?.tag as? Geofence.Transition
+                            ?: Geofence.Transition.ENTER
                     )
                     if (entry == null) {
                         Toast.makeText(
@@ -3030,6 +3604,7 @@ class MainActivity : Activity() {
                 noteInteraction()
             }
             screen == Screen.MEDIA_VIEWER -> closeMediaViewer()
+            screen == Screen.MAP -> closeMap(confirm = false)
             screen == Screen.LOG -> showScreen(Screen.SETTINGS)
             screen == Screen.SETTINGS -> showScreen(Screen.MENU)
             screen == Screen.NFC_LIST ||
@@ -4904,6 +5479,11 @@ class MainActivity : Activity() {
         mediaViewerView.visibility =
             if (next == Screen.MEDIA_VIEWER) View.VISIBLE
             else View.GONE
+        mapView.visibility =
+            if (next == Screen.MAP) View.VISIBLE else View.GONE
+        // Tiles fetch only while the map is open
+        // (0.20.36, explicit-action rule, record 123).
+        osmMapView.setActive(next == Screen.MAP)
         if (next != Screen.TOKEN_INPUT &&
             previous == Screen.TOKEN_INPUT
         ) {
@@ -4971,6 +5551,9 @@ class MainActivity : Activity() {
             // Opened by openMediaViewer, which sets up the
             // content before showing the screen (98).
             Screen.MEDIA_VIEWER -> Unit
+            // Opened by openDisplayMap / openGeofenceMap,
+            // which set up the content first (142).
+            Screen.MAP -> Unit
             Screen.MAIN -> Unit
         }
         refreshPageDots()
@@ -5670,6 +6253,7 @@ class MainActivity : Activity() {
         buildTokenInputForm()
         vmImageView = buildVmImageView()
         mediaViewerView = buildMediaViewerView()
+        mapView = buildMapView()
         root.addView(chatsView, matchParent())
         root.addView(mainView, matchParent())
         root.addView(menuView, matchParent())
@@ -5685,6 +6269,7 @@ class MainActivity : Activity() {
         root.addView(reonScanView, matchParent())
         root.addView(vmImageView, matchParent())
         root.addView(mediaViewerView, matchParent())
+        root.addView(mapView, matchParent())
         pageMarkerView = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -5740,6 +6325,7 @@ class MainActivity : Activity() {
         reonScanView.visibility = View.GONE
         vmImageView.visibility = View.GONE
         mediaViewerView.visibility = View.GONE
+        mapView.visibility = View.GONE
         setContentView(root)
         statusView.text = "starting"
         setAvatar(AvatarState.DARK)

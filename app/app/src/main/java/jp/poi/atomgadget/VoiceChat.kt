@@ -887,6 +887,9 @@ class SpeechQueue(private val maxWaiting: Int = MAX_WAITING) {
     }
 
     @Synchronized fun waitingCount(): Int = waiting.size
+    /** Any forced (alarm) item waiting (record 145). */
+    @Synchronized fun waitingForced(): Boolean =
+        waiting.any { it.forced }
     @Synchronized fun activeId(): String? = active?.id
     @Synchronized fun isIdle(): Boolean = active == null && waiting.isEmpty()
 

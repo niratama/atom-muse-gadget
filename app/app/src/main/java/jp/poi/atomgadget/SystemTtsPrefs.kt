@@ -166,6 +166,66 @@ object SystemTtsPrefs {
     }
 
     /**
+     * Actual bound engine name (record 145).
+     * TextToSpeech.getDefaultEngine() reports the
+     * Android preferred synth, not necessarily the
+     * explicitly bound fallback: after chibi-tts was
+     * force-stopped, logs/settings said jp.poi.chibitts
+     * while Google voices were bound and speaking.
+     * An explicit override wins; otherwise the preferred
+     * package requested at creation wins; only when no
+     * preferred package is set do we use the platform
+     * default report.
+     */
+    fun boundEngineName(
+        engineOverride: String?,
+        preferred: String?,
+        platformDefault: String?
+    ): String? = engineOverride?.takeIf { it.isNotEmpty() }
+        ?: preferred?.takeIf { it.isNotEmpty() }
+        ?: platformDefault?.takeIf { it.isNotEmpty() }
+
+    /** How often to re-check a fallback for recovery. */
+    const val FALLBACK_RECOVERY_CHECK_MS = 30_000L
+
+    /** What to do about a bound fallback engine. */
+    enum class FallbackRecovery {
+        /** Not on fallback, or no longer applicable. */
+        NONE,
+        /** Stay on fallback and check again later. */
+        WAIT,
+        /** Rebind the preferred engine now. */
+        REBIND
+    }
+
+    /**
+     * Fallback recovery decision (record 145). A
+     * force-stopped preferred package cannot initialize
+     * until its app is explicitly launched, so retrying
+     * while stopped only adds a 10 s init timeout.
+     * Once the stopped flag clears, rebind at the next
+     * idle moment; never interrupt active/waiting speech
+     * just to switch voices. Unknown stopped state is
+     * treated as retryable when idle (manual reconnect
+     * has the same behavior), while a changed preferred
+     * package is handled by the synth observer instead.
+     */
+    fun fallbackRecovery(
+        fallbackFor: String?,
+        preferred: String?,
+        preferredStopped: Boolean?,
+        speechIdle: Boolean,
+        systemSelected: Boolean
+    ): FallbackRecovery = when {
+        fallbackFor == null || preferred.isNullOrEmpty() ||
+            fallbackFor != preferred || !systemSelected ->
+            FallbackRecovery.NONE
+        preferredStopped == true || !speechIdle ->
+            FallbackRecovery.WAIT
+        else -> FallbackRecovery.REBIND
+    }
+
+    /**
      * Utterance watchdog budget (record 114): how long to
      * wait for onDone before treating the engine as stuck
      * and advancing the speech queue.
@@ -242,10 +302,17 @@ object SystemTtsPrefs {
         engineName: String?,
         ready: Boolean,
         jaVoiceCount: Int,
-        voicesKnown: Boolean
+        voicesKnown: Boolean,
+        fallbackFor: String? = null,
+        preferredStopped: Boolean? = null
     ): String = when {
         engineName == null && !ready -> "未接続"
         !ready -> "接続中…"
+        fallbackFor != null && preferredStopped == true ->
+            "$engineName（代替）・声${jaVoiceCount}件・" +
+                "優先エンジン停止中"
+        fallbackFor != null ->
+            "$engineName（代替）・声${jaVoiceCount}件"
         voicesKnown -> "$engineName・声${jaVoiceCount}件"
         else -> "$engineName・声未取得"
     }
@@ -254,11 +321,18 @@ object SystemTtsPrefs {
     fun reconnectMessage(
         engineName: String?,
         jaVoiceCount: Int,
-        fallback: Boolean
+        fallback: Boolean,
+        preferredStopped: Boolean? = null
     ): String = if (fallback) {
         "優先エンジンが応答しないため" +
-            "${engineName ?: "別エンジン"}で再接続しました" +
-            "（声${jaVoiceCount}件）"
+            "${engineName ?: "別エンジン"}（代替）で" +
+            "再接続しました（声${jaVoiceCount}件）" +
+            if (preferredStopped == true) {
+                "。優先エンジンのアプリを一度開くと" +
+                    "自動で戻ります"
+            } else {
+                ""
+            }
     } else {
         "TTSエンジンを再接続しました" +
             "（${engineName ?: "不明"}・声${jaVoiceCount}件）"
@@ -272,10 +346,20 @@ object SystemTtsPrefs {
     /** Manual voice-list refresh result (record 121). */
     fun voiceRefreshMessage(
         outcome: VoiceRefreshOutcome,
-        engineName: String?
+        engineName: String?,
+        fallback: Boolean = false,
+        preferredStopped: Boolean? = null
     ): String = if (outcome.success) {
         "音声リストを再取得しました" +
-            "（${engineName ?: "不明"}・声${outcome.names.size}件）"
+            "（${engineName ?: "不明"}" +
+            (if (fallback) "（代替）" else "") +
+            "・声${outcome.names.size}件）" +
+            if (fallback && preferredStopped == true) {
+                "。優先エンジンのアプリを一度開くと" +
+                    "自動で戻ります"
+            } else {
+                ""
+            }
     } else if (outcome.known) {
         "音声リストを取得できませんでした。" +
             "既存の一覧（声${outcome.names.size}件）を保持します"

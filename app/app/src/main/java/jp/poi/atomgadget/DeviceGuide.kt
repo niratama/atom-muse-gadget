@@ -87,7 +87,7 @@ object DeviceGuide {
 
     val TOPICS: List<String> = listOf(
         "setup", "sends", "replies", "chats",
-        "location", "alarms", "reminders", "limits"
+        "location", "alarms", "reminders", "map", "limits"
     )
 
     private val INDEX: String = """
@@ -101,6 +101,7 @@ object DeviceGuide {
         - location: device.location
         - alarms: alarm.set / cancel / list
         - reminders: geofence area reminders, REON tag
+        - map: display.map (show a place on the map)
         - limits: what the device cannot do
         """.trimIndent() + "\n"
 
@@ -260,15 +261,16 @@ object DeviceGuide {
             - geofence.set / geofence.cancel /
               geofence.list: register an area reminder
               (name, latitude, longitude, message;
-              radius_m 200/300/500, once default true).
-              Use it when the owner asks to be
-              reminded on arriving somewhere; look up
-              the centre yourself and confirm name and
-              radius back. Entry sends the canned text
-              (topic sends); do not also watch the
-              location yourself for the same thing.
-              The centre stays on the device; list
-              responses do not include coordinates.
+              radius_m 200/300/500, once default true,
+              transition enter/exit/both default enter).
+              Use it when the owner asks to be reminded
+              on arriving at or leaving somewhere; look
+              up the centre yourself and confirm name,
+              radius and transition back. Crossing sends
+              the canned text (topic sends); do not also
+              watch the location yourself for the same
+              thing. List/set responses include the
+              centre coordinates.
             - reon.tag.read returns the REON POCKET
               TAG's latest temperature_c /
               humidity_percent, light_raw (0-255,
@@ -276,6 +278,26 @@ object DeviceGuide {
               not interpret), battery_percent and
               age_s; judge by age_s. ok:false:
               monitoring off or no reading yet.
+            """.trimIndent() + "\n",
+        "map" to """
+            # display.map
+
+            Show a place on the device map
+            (OpenStreetMap): display.map with latitude
+            and longitude you looked up, plus optional
+            name (map title), note (short line under
+            the map), radius_m (circle) and zoom.
+            Use it when the owner asks where something
+            is or to show a destination you found; say
+            in your reply what you are showing. The
+            owner can drag and zoom, and tap to drop a
+            pin, then ask about that place (the pin
+            coordinates arrive as a message) or add an
+            area reminder there. Tiles are fetched
+            only while the map is open. The response
+            says shown, or queued when no screen was
+            bound (it opens on next wake). Coordinates
+            are shown on the device only.
             """.trimIndent() + "\n",
         "limits" to """
             # Limits
@@ -334,10 +356,12 @@ object DeviceGuide {
 
         - device.help: detail by topic (setup, sends,
           replies, chats, location, alarms, reminders,
-          limits). Fetch the topic before using a command
-          you are unsure about.
+          map, limits). Fetch the topic before using a
+          command you are unsure about.
         - display.chats / display.badge: chat list and
           new-activity dots (topic chats).
+        - display.map: show a place you looked up on
+          the device map (topic map).
         - device.location: last known location + fresh
           fix (topic location).
         - alarm.set / alarm.cancel / alarm.list: alarms

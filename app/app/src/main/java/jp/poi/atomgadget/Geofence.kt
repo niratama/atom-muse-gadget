@@ -15,10 +15,11 @@ import kotlin.math.sqrt
  * GeofenceMonitor owns LocationManager, MainActivity owns
  * the registration UI, GadgetRuntime owns prefs + sending.
  *
- * Privacy split (plan): the centre coordinates live only
- * on the device (registration dialog + local prefs). The
- * canned text sent to Muse carries the owner-chosen name,
- * time and reminder text, never coordinates. Logs carry
+ * Privacy split: centre coordinates are returned in
+ * geofence.list/set responses (owner decision
+ * 2026-12-26, matching the phone geofence), but never
+ * written to logs; the canned text carries the
+ * owner-chosen name, time and reminder text. Logs carry
  * distance band / accuracy / result only.
  */
 object Geofence {
@@ -81,6 +82,19 @@ object Geofence {
     fun isStaleFix(ageMs: Long): Boolean =
         ageMs > MAX_FIX_AGE_MS
 
+    /** Which crossing fires (record 143). */
+    enum class Transition(val wire: String, val labelJa: String) {
+        ENTER("enter", "入る"),
+        EXIT("exit", "出る"),
+        BOTH("both", "出入り");
+        val firesOnEnter: Boolean get() = this != EXIT
+        val firesOnExit: Boolean get() = this != ENTER
+        companion object {
+            fun fromWire(raw: String?): Transition? =
+                entries.firstOrNull { it.wire == raw }
+        }
+    }
+
     data class Entry(
         /** Stable local id (timestamp/random hex). */
         val id: String,
@@ -98,7 +112,8 @@ object Geofence {
         /** Consecutive candidate fixes so far (not persisted
          *  across process death in spirit, but stored with
          *  the entry so state stays in one place). */
-        val candidateCount: Int = 0
+        val candidateCount: Int = 0,
+        val transition: Transition = Transition.ENTER
     )
 
     // -------------------------------------------------- validation
@@ -138,7 +153,8 @@ object Geofence {
         once: Boolean,
         enabled: Boolean,
         inside: Boolean = false,
-        candidateCount: Int = 0
+        candidateCount: Int = 0,
+        transition: Transition = Transition.ENTER
     ): Entry? {
         val n = normalizeName(name) ?: return null
         val m = normalizeMessage(message) ?: return null
@@ -147,7 +163,7 @@ object Geofence {
         ) return null
         return Entry(
             id, n, latitude, longitude, radiusM, m,
-            once, enabled, inside, candidateCount
+            once, enabled, inside, candidateCount, transition
         )
     }
 
@@ -168,6 +184,8 @@ object Geofence {
     // One escaped line per entry in ui prefs:
     //   id TAB enabled TAB once TAB inside TAB candidate
     //   TAB radius TAB lat TAB lon TAB name TAB message
+    //   TAB transition (record 143; legacy 10-field lines
+    //   without it parse as ENTER)
     // Names/messages escape backslash / tab / CR / LF.
     // Malformed lines are skipped on parse so a corrupt
     // pref cannot wedge monitoring.
@@ -183,7 +201,8 @@ object Geofence {
                 e.latitude.toString(),
                 e.longitude.toString(),
                 escape(e.name),
-                escape(e.message)
+                escape(e.message),
+                e.transition.wire
             ).joinToString("\t")
         }
 
@@ -192,7 +211,7 @@ object Geofence {
         val out = ArrayList<Entry>()
         for (line in text.split("\n")) {
             val p = line.split("\t")
-            if (p.size != 10) continue
+            if (p.size != 10 && p.size != 11) continue
             val entry = validated(
                 id = p[0].trim(),
                 name = unescape(p[8]),
@@ -204,7 +223,13 @@ object Geofence {
                 enabled = p[1].trim() == "1",
                 inside = p[3].trim() == "1",
                 candidateCount = (p[4].toIntOrNull() ?: 0)
-                    .coerceIn(0, CONFIRM_FIXES)
+                    .coerceIn(0, CONFIRM_FIXES),
+                transition = if (p.size == 11) {
+                    Transition.fromWire(p[10].trim())
+                        ?: continue
+                } else {
+                    Transition.ENTER
+                }
             ) ?: continue
             if (out.any { it.id == entry.id }) continue
             out.add(entry)
@@ -259,7 +284,8 @@ object Geofence {
             val radiusM: Int,
             val message: String,
             val once: Boolean,
-            val enabled: Boolean
+            val enabled: Boolean,
+            val transition: Transition
         ) : SetRequest()
         data class Err(val error: String) : SetRequest()
     }
@@ -270,10 +296,11 @@ object Geofence {
      * longitude, message. Optional: id (update that entry,
      * resetting its inside/candidate state), radius_m
      * (200/300/500, default 300), once (default true),
-     * enabled (default true). Coordinates are accepted
-     * here because Muse looked the place up; they are
-     * stored on-device only and never echoed back in
-     * payloads or logs (see entryPayload).
+     * enabled (default true), transition
+     * (enter/exit/both, default enter; record 143).
+     * Coordinates are accepted here because Muse looked
+     * the place up; they are echoed in list/set payloads
+     * (owner decision 2026-12-26) but never logged.
      */
     fun parseSetParams(params: Map<String, Any?>): SetRequest {
         val rawName = params["name"]
@@ -340,6 +367,16 @@ object Geofence {
                 "enabled must be a boolean"
             )
         }
+        val transition = when (val raw = params["transition"]) {
+            null -> Transition.ENTER
+            is String -> Transition.fromWire(raw.trim())
+                ?: return SetRequest.Err(
+                    "transition must be enter, exit or both"
+                )
+            else -> return SetRequest.Err(
+                "transition must be enter, exit or both"
+            )
+        }
         val id = when (val raw = params["id"]) {
             null -> null
             is String -> raw.trim().takeIf { validId(it) }
@@ -348,7 +385,7 @@ object Geofence {
         }
         return SetRequest.Ok(
             id, name, latitude, longitude, radiusM,
-            message, once, enabled
+            message, once, enabled, transition
         )
     }
 
@@ -363,10 +400,10 @@ object Geofence {
     fun setSpec(): Map<String, Any?> = linkedMapOf(
         "description" to
             "Register an area reminder on this device: when " +
-            "the owner enters the circle, the device sends " +
-            "a canned text with the name and message to the " +
-            "current chat. Returns the entry id. Coordinates " +
-            "are stored on the device only.",
+            "the owner crosses the circle boundary " +
+            "(transition), the device sends a canned text " +
+            "with the name and message to the current chat. " +
+            "Returns the entry id and centre coordinates.",
         "required" to linkedMapOf(
             "name" to linkedMapOf(
                 "type" to "string",
@@ -384,7 +421,7 @@ object Geofence {
             "message" to linkedMapOf(
                 "type" to "string",
                 "description" to
-                    "Reminder text sent on entry, up to " +
+                    "Reminder text sent on crossing, up to " +
                     "$MAX_MESSAGE_CHARS characters"
             )
         ),
@@ -410,6 +447,11 @@ object Geofence {
                 "type" to "boolean",
                 "description" to
                     "Start monitoring at once (default true)"
+            ),
+            "transition" to linkedMapOf(
+                "type" to "string",
+                "description" to
+                    "enter, exit or both (default enter)"
             )
         ),
         "timeout_ms" to 5000
@@ -429,14 +471,18 @@ object Geofence {
 
     fun listSpec(): Map<String, Any?> = linkedMapOf(
         "description" to
-            "List area reminders on this device " +
-            "(coordinates are not included).",
+            "List area reminders on this device, " +
+            "including centre coordinates.",
         "required" to emptyMap<String, Any?>(),
         "optional" to emptyMap<String, Any?>(),
         "timeout_ms" to 5000
     )
 
-    /** Payload view of an entry; coordinates never leave. */
+    /**
+     * Payload view of an entry. Centre coordinates are
+     * included (owner decision 2026-12-26, record 143);
+     * logs stay coordinate-free.
+     */
     fun entryPayload(entry: Entry): Map<String, Any?> =
         linkedMapOf(
             "id" to entry.id,
@@ -445,7 +491,10 @@ object Geofence {
             "message" to entry.message,
             "once" to entry.once,
             "enabled" to entry.enabled,
-            "inside" to entry.inside
+            "inside" to entry.inside,
+            "transition" to entry.transition.wire,
+            "latitude" to entry.latitude,
+            "longitude" to entry.longitude
         )
 
     fun setPayload(entry: Entry): Map<String, Any?> = linkedMapOf(
@@ -471,7 +520,8 @@ object Geofence {
             "nameLen=${entry.name.length} " +
             "messageLen=${entry.message.length} " +
             "radius=${entry.radiusM} once=${entry.once} " +
-            "enabled=${entry.enabled}"
+            "enabled=${entry.enabled} " +
+            "transition=${entry.transition.wire}"
 
     // -------------------------------------------------- policy
 
@@ -491,7 +541,12 @@ object Geofence {
     // Ordinal order doubles as log priority (FIRE highest).
     enum class Decision { NONE, EXIT, CANDIDATE, FIRE }
 
-    data class Outcome(val entry: Entry, val decision: Decision)
+    data class Outcome(
+        val entry: Entry,
+        val decision: Decision,
+        /** Crossing that fired, when decision is FIRE. */
+        val fired: Transition? = null
+    )
 
     /**
      * One fix against one entry (plan): entry candidate when
@@ -540,10 +595,26 @@ object Geofence {
                 if (distanceM - accuracy >
                     entry.radiusM + EXIT_MARGIN_M
                 ) {
-                    Outcome(
-                        entry.copy(inside = false, candidateCount = 0),
-                        Decision.EXIT
-                    )
+                    if (entry.transition.firesOnExit) {
+                        Outcome(
+                            entry.copy(
+                                inside = false,
+                                candidateCount = 0,
+                                enabled = if (entry.once) false
+                                else entry.enabled
+                            ),
+                            Decision.FIRE,
+                            Transition.EXIT
+                        )
+                    } else {
+                        Outcome(
+                            entry.copy(
+                                inside = false,
+                                candidateCount = 0
+                            ),
+                            Decision.EXIT
+                        )
+                    }
                 } else {
                     Outcome(entry, Decision.NONE)
                 }
@@ -553,15 +624,28 @@ object Geofence {
             distanceM - credited <= entry.radiusM -> {
                 val count = entry.candidateCount + 1
                 if (count >= CONFIRM_FIXES) {
-                    Outcome(
-                        entry.copy(
-                            inside = true,
-                            candidateCount = 0,
-                            enabled = if (entry.once) false
-                            else entry.enabled
-                        ),
-                        Decision.FIRE
-                    )
+                    if (entry.transition.firesOnEnter) {
+                        Outcome(
+                            entry.copy(
+                                inside = true,
+                                candidateCount = 0,
+                                enabled = if (entry.once) false
+                                else entry.enabled
+                            ),
+                            Decision.FIRE,
+                            Transition.ENTER
+                        )
+                    } else {
+                        // Exit-only: confirm inside silently
+                        // so the later exit can fire.
+                        Outcome(
+                            entry.copy(
+                                inside = true,
+                                candidateCount = 0
+                            ),
+                            Decision.NONE
+                        )
+                    }
                 } else {
                     Outcome(
                         entry.copy(candidateCount = count),
@@ -577,9 +661,19 @@ object Geofence {
         }
     }
 
-    /** State to store when a FIRE send was refused: retry later. */
-    fun rearmAfterRefused(entry: Entry): Entry =
-        entry.copy(enabled = true, inside = false, candidateCount = 0)
+    /**
+     * State to store when a FIRE send was refused: retry
+     * on later fixes. An enter fire retries from outside;
+     * an exit fire retries from inside so the exit
+     * judgement runs again.
+     */
+    fun rearmAfterRefused(
+        entry: Entry, fired: Transition? = null
+    ): Entry = entry.copy(
+        enabled = true,
+        inside = fired == Transition.EXIT,
+        candidateCount = 0
+    )
 
     /**
      * Re-arm entries whose queued fire send was dropped
@@ -605,10 +699,20 @@ object Geofence {
         var rearmed = 0
         val updated = entries.map { entry ->
             if (entry.id in ids && entry.once &&
-                !entry.enabled && entry.inside
+                !entry.enabled &&
+                // Fired state: enter leaves inside=true,
+                // exit leaves inside=false (record 143).
+                entry.inside == entry.transition.firesOnEnter
             ) {
                 rearmed++
-                rearmAfterRefused(entry)
+                rearmAfterRefused(
+                    entry,
+                    if (entry.transition.firesOnEnter) {
+                        Transition.ENTER
+                    } else {
+                        Transition.EXIT
+                    }
+                )
             } else {
                 entry
             }
@@ -660,10 +764,20 @@ object Geofence {
 
     // -------------------------------------------------- text / logs
 
-    /** Canned text sent to Muse on entry (plan wording). */
-    fun cannedText(entry: Entry, timeHhMm: String): String =
-        "エリアリマインダー『${entry.name}』に入りました" +
+    /** Canned text sent to Muse on crossing. */
+    fun cannedText(
+        entry: Entry,
+        timeHhMm: String,
+        fired: Transition = Transition.ENTER
+    ): String {
+        val verb = if (fired == Transition.EXIT) {
+            "から出ました"
+        } else {
+            "に入りました"
+        }
+        return "エリアリマインダー『${entry.name}』$verb" +
             "（$timeHhMm）。リマインド: ${entry.message}"
+    }
 
     /** Coarse distance band for logs; never exact/coords. */
     fun distanceBand(distanceM: Double): String = when {
@@ -707,7 +821,8 @@ object Geofence {
     fun listSubtitle(entry: Entry): String {
         val state = if (entry.enabled) "有効" else "無効"
         val once = if (entry.once) "一回だけ" else "毎回"
-        return "$state・半径${entry.radiusM}m・$once・" +
+        return "$state・${entry.transition.labelJa}・" +
+            "半径${entry.radiusM}m・$once・" +
             "タップで編集・削除"
     }
 }

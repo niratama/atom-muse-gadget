@@ -25,6 +25,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.database.ContentObserver
 import android.hardware.input.InputManager
@@ -252,7 +253,7 @@ class GadgetRuntime(private val appContext: Context) {
         private const val CHUNK_MAGIC = 0xFE
         private const val CHUNK_HEADER_BYTES = 3
         private const val MAX_NOTIFY_CHUNK = 160
-        const val VERSION = "0.20.35"
+        const val VERSION = "0.20.39"
         // Badge LED notification (0.20.21): own channel /
         // id / request code, distinct from the resident
         // service notification (id 1, request code 2).
@@ -410,6 +411,8 @@ class GadgetRuntime(private val appContext: Context) {
         fun onAlarmRinging(entry: Alarm.Entry?)
         /** Chat badge set changed (0.20.21, stage 3). */
         fun onBadgesChanged()
+        /** display.map invoke (0.20.36): open the map. */
+        fun onDisplayMap(request: OsmMap.DisplayRequest)
     }
 
     @Volatile var uiListener: UiListener? = null
@@ -938,7 +941,9 @@ class GadgetRuntime(private val appContext: Context) {
             speechWatchdog?.let { avatarHandler.removeCallbacks(it) }
             speechWatchdog = null
             cancelTtsInitWatchdogLocked()
+            cancelTtsFallbackRecoveryLocked()
             ttsFallbackFor = null
+            ttsPreferredStopped = null
             ttsManualPending = null
             ttsManualPrevVoices = null
             try { tts?.shutdown() } catch (e: Exception) { /* ignore */ }
@@ -3627,7 +3632,9 @@ class GadgetRuntime(private val appContext: Context) {
                 .apply()
             uiListener?.onGeofencesChanged()
         },
-        onFire = { entry -> fireGeofenceReminder(entry) }
+        onFire = { entry, fired ->
+            fireGeofenceReminder(entry, fired)
+        }
     )
 
     /** Reconcile geofence monitoring after a UI edit. */
@@ -3695,7 +3702,8 @@ class GadgetRuntime(private val appContext: Context) {
                             radiusM = req.radiusM,
                             message = req.message,
                             once = req.once,
-                            enabled = req.enabled
+                            enabled = req.enabled,
+                            transition = req.transition
                         )
                         if (entry == null) {
                             // parseSetParams already validated;
@@ -3794,7 +3802,8 @@ class GadgetRuntime(private val appContext: Context) {
     }
 
     private fun fireGeofenceReminder(
-        entry: Geofence.Entry
+        entry: Geofence.Entry,
+        fired: Geofence.Transition
     ): Boolean {
         // Record 83 #17: with the session down, refuse
         // here instead of queueing behind an in-flight
@@ -3816,7 +3825,7 @@ class GadgetRuntime(private val appContext: Context) {
         val result = submitSend(
             SendQueue.Item(
                 SendQueue.Kind.TEXT,
-                text = Geofence.cannedText(entry, time),
+                text = Geofence.cannedText(entry, time, fired),
                 sessionId = sideChatId(),
                 geofenceId = entry.id
             )
@@ -4318,7 +4327,8 @@ class GadgetRuntime(private val appContext: Context) {
                 Geofence.LIST_COMMAND to Geofence.listSpec(),
                 ReonTag.COMMAND to ReonTag.spec(),
                 ChatBadges.COMMAND to ChatBadges.spec(),
-                ChatListCommand.COMMAND to ChatListCommand.spec()
+                ChatListCommand.COMMAND to ChatListCommand.spec(),
+                OsmMap.COMMAND to OsmMap.spec()
             )
         )
     )
@@ -4373,6 +4383,7 @@ class GadgetRuntime(private val appContext: Context) {
         ReonTag.COMMAND -> reonTagRead()
         ChatBadges.COMMAND -> displayBadge(params)
         ChatListCommand.COMMAND -> displayChats(params)
+        OsmMap.COMMAND -> displayMap(params)
         else -> null
     }
 
@@ -4956,6 +4967,14 @@ class GadgetRuntime(private val appContext: Context) {
     private var ttsInitWatchdog: Runnable? = null
     private var ttsFallbackFor: String? = null
     /**
+     * Last stopped-state check for the preferred package
+     * while on fallback (record 145), and the periodic
+     * recovery check that rebinds it once the owner has
+     * launched its app again. Guarded by ttsLock.
+     */
+    private var ttsPreferredStopped: Boolean? = null
+    private var ttsFallbackRecovery: Runnable? = null
+    /**
      * Pending manual TTS maintenance result (record 121):
      * "reconnect" or "refresh_voices" plus the UI callback
      * to report to, set when the owner taps the settings
@@ -5425,6 +5444,54 @@ class GadgetRuntime(private val appContext: Context) {
         )
     }
 
+    /**
+     * display.map request that arrived with no Activity
+     * bound (0.20.36, record 142): held in memory only
+     * (coordinates never persist) and handed to the
+     * Activity on bind/resume via [consumePendingMap].
+     * A newer request replaces an older held one.
+     */
+    @Volatile private var pendingMapRequest:
+        OsmMap.DisplayRequest? = null
+
+    /** Take the held display.map request, if any. */
+    fun consumePendingMap(): OsmMap.DisplayRequest? {
+        val request = pendingMapRequest
+        pendingMapRequest = null
+        return request
+    }
+
+    /**
+     * display.map invoke handler (0.20.36, record 142):
+     * Muse looked a destination up and asks the device
+     * to show it on the OSM map screen. Delivered to
+     * the Activity when bound; otherwise held for the
+     * next bind/resume and reported queued. The log
+     * carries name length / radius / zoom only --
+     * coordinates stay on the device (OsmMap.logLine).
+     */
+    private fun displayMap(
+        params: Map<String, Any?>
+    ): Map<String, Any?> {
+        val request = when (
+            val parsed = OsmMap.parseDisplayParams(params)
+        ) {
+            is OsmMap.ParseResult.Err ->
+                return OsmMap.errorPayload(parsed.error)
+            is OsmMap.ParseResult.Ok -> parsed.request
+        }
+        val listener = uiListener
+        return if (listener != null) {
+            log("mg: " + OsmMap.logLine(request, "shown"))
+            listener.onDisplayMap(request)
+            OsmMap.payload(shown = true, queued = false)
+        } else {
+            pendingMapRequest = request
+            log("mg: " + OsmMap.logLine(request, "queued"))
+            OsmMap.payload(shown = false, queued = true)
+        }
+    }
+
     /** Opening a chat clears its badge (setSideChatId). */
     private fun clearBadgeOnOpen(chatId: String) {
         val changed = synchronized(badgeLock) {
@@ -5806,6 +5873,20 @@ class GadgetRuntime(private val appContext: Context) {
         )
     )
 
+    /**
+     * Send a map-pin ask (0.20.38, record 144) as a text
+     * turn in the current chat via the send queue. The
+     * text carries the pin coordinates because the owner
+     * explicitly asked about that place; the log line
+     * from submitSend carries kind/size only.
+     */
+    fun sendMapPinText(text: String): SubmitResult = submitSend(
+        SendQueue.Item(
+            SendQueue.Kind.TEXT, text = text,
+            sessionId = sideChatId()
+        )
+    )
+
     /** Local-only announcement (NFC LOCAL tag); respects TTS on/off. */
     fun speakLocalAnnouncement(text: String) = speakReply(text)
 
@@ -5996,6 +6077,13 @@ class GadgetRuntime(private val appContext: Context) {
             .apply()
         log("memo: TTS engine=${ttsEngine()}")
         flushSpeechQueue("TTS engine switch")
+        if (ttsEngine() == SanottsPrefs.ENGINE_SYSTEM) {
+            synchronized(ttsLock) {
+                maybeRecoverTtsFallbackLocked(
+                    "engine switch", allowWaiting = true
+                )
+            }
+        }
     }
 
     /**
@@ -6044,6 +6132,12 @@ class GadgetRuntime(private val appContext: Context) {
         // instead of showing the old engine's voices.
         synchronized(ttsLock) {
             checkDefaultSynthChangedLocked("voice options")
+            // Record 145: do not present the fallback
+            // engine's voices as the preferred engine's
+            // once the preferred app is launchable again.
+            maybeRecoverTtsFallbackLocked(
+                "voice options", allowWaiting = false
+            )
         }
         if (!jaVoicesKnown) {
             log("memo: TTS voice list: voices not known yet, " +
@@ -6058,9 +6152,15 @@ class GadgetRuntime(private val appContext: Context) {
 
     /** Settings summary for TTS maintenance (record 121). */
     fun ttsMaintenanceSummary(): String = synchronized(ttsLock) {
+        if (ttsFallbackFor != null) {
+            ttsPreferredStopped =
+                isPackageStopped(ttsFallbackFor)
+        }
         SystemTtsPrefs.maintenanceSummary(
             systemTtsEngineName, ttsReady,
-            jaVoiceNames.size, jaVoicesKnown
+            jaVoiceNames.size, jaVoicesKnown,
+            fallbackFor = ttsFallbackFor,
+            preferredStopped = ttsPreferredStopped
         )
     }
 
@@ -6110,6 +6210,29 @@ class GadgetRuntime(private val appContext: Context) {
      */
     fun refreshTtsVoicesManually(onResult: (String) -> Unit) {
         synchronized(ttsLock) {
+            // Record 145: a refresh while on fallback
+            // used to return the fallback voice list under
+            // the preferred engine's name. If the
+            // preferred app is launchable again and no
+            // utterance is active, recover first; onInit
+            // completes this pending refresh with the
+            // preferred engine's list.
+            if (ttsFallbackFor != null &&
+                speechQueue.activeId() == null
+            ) {
+                ttsManualPending = "refresh_voices" to onResult
+                ttsManualPrevVoices =
+                    jaVoiceNames to jaVoicesKnown
+                if (maybeRecoverTtsFallbackLocked(
+                        "manual voice refresh",
+                        allowWaiting = true
+                    )
+                ) {
+                    return
+                }
+                ttsManualPending = null
+                ttsManualPrevVoices = null
+            }
             val engine = tts
             if (engine == null || !ttsReady) {
                 log(
@@ -6150,7 +6273,9 @@ class GadgetRuntime(private val appContext: Context) {
                 applySystemTtsTuningLocked(engine)
             }
             val msg = SystemTtsPrefs.voiceRefreshMessage(
-                outcome, systemTtsEngineName
+                outcome, systemTtsEngineName,
+                fallback = ttsFallbackFor != null,
+                preferredStopped = ttsPreferredStopped
             )
             log(
                 "memo: TTS manual voice refresh " +
@@ -6194,13 +6319,16 @@ class GadgetRuntime(private val appContext: Context) {
             pending.first == "reconnect" ->
                 SystemTtsPrefs.reconnectMessage(
                     systemTtsEngineName, jaVoiceNames.size,
-                    fallback
+                    fallback,
+                    preferredStopped = ttsPreferredStopped
                 )
             else -> SystemTtsPrefs.voiceRefreshMessage(
                 SystemTtsPrefs.VoiceRefreshOutcome(
                     jaVoiceNames, known = true, success = true
                 ),
-                systemTtsEngineName
+                systemTtsEngineName,
+                fallback = fallback,
+                preferredStopped = ttsPreferredStopped
             )
         }
         log(
@@ -6626,6 +6754,19 @@ class GadgetRuntime(private val appContext: Context) {
             // this only drops a stale bound system engine
             // (the active sano utterance is untouched).
             checkDefaultSynthChangedLocked("speak")
+            // Record 145: if the preferred engine became
+            // launchable again while Google was bound as
+            // fallback, switch before this utterance when
+            // nothing is actively speaking. Waiting items
+            // stay queued and pump on the preferred init.
+            if (!force &&
+                ttsEngine() == SanottsPrefs.ENGINE_SYSTEM &&
+                maybeRecoverTtsFallbackLocked(
+                    "speak", allowWaiting = true
+                )
+            ) {
+                return
+            }
             if (ttsEngine() == SanottsPrefs.ENGINE_SANOTTS || tts != null) {
                 // Ready: pump now. Still initializing: onInit
                 // pumps, so early replies are not shown-only.
@@ -6780,7 +6921,9 @@ class GadgetRuntime(private val appContext: Context) {
         // any init watchdog on the old instance and any
         // fallback state are void.
         cancelTtsInitWatchdogLocked()
+        cancelTtsFallbackRecoveryLocked()
         ttsFallbackFor = null
+        ttsPreferredStopped = null
         try { old?.shutdown() } catch (e: Exception) { /* ignore */ }
         tts = null
         ttsReady = false
@@ -6912,6 +7055,18 @@ class GadgetRuntime(private val appContext: Context) {
         }
         tts = created
         ttsReady = false
+        // Record 145: name the engine actually requested,
+        // not TextToSpeech.getDefaultEngine() (which
+        // reports the preferred synth even when an
+        // explicit fallback is bound).
+        systemTtsEngineName = SystemTtsPrefs.boundEngineName(
+            engineOverride,
+            if (engineOverride == null) readDefaultSynth()
+            else null,
+            try { created.defaultEngine } catch (e: Exception) {
+                null
+            }
+        )
         if (pendingInitStatus != null) {
             onTtsInitLocked(created, pendingInitStatus!!, engineOverride)
         } else {
@@ -6923,6 +7078,116 @@ class GadgetRuntime(private val appContext: Context) {
     private fun cancelTtsInitWatchdogLocked() {
         ttsInitWatchdog?.let { avatarHandler.removeCallbacks(it) }
         ttsInitWatchdog = null
+    }
+
+    /** Caller holds ttsLock. */
+    private fun cancelTtsFallbackRecoveryLocked() {
+        ttsFallbackRecovery?.let {
+            avatarHandler.removeCallbacks(it)
+        }
+        ttsFallbackRecovery = null
+    }
+
+    /**
+     * Whether [pkg] is in Android's stopped state
+     * (force-stopped / never launched), in which its
+     * TTS service cannot initialize until the app is
+     * explicitly launched. Null when the package cannot
+     * be queried. Caller holds ttsLock.
+     */
+    private fun isPackageStopped(pkg: String?): Boolean? {
+        if (pkg.isNullOrEmpty()) return null
+        return try {
+            val info = appContext.packageManager
+                .getApplicationInfo(pkg, 0)
+            (info.flags and ApplicationInfo.FLAG_STOPPED) != 0
+        } catch (e: Exception) {
+            log(
+                "memo: TTS package stopped check failed " +
+                    "for $pkg: ${e.message}"
+            )
+            null
+        }
+    }
+
+    /**
+     * Schedule the next fallback-recovery check while a
+     * fallback engine is bound. Caller holds ttsLock.
+     */
+    private fun scheduleTtsFallbackRecoveryLocked() {
+        if (ttsFallbackFor == null ||
+            ttsFallbackRecovery != null ||
+            !bleGate.started
+        ) {
+            return
+        }
+        val r = Runnable {
+            synchronized(ttsLock) {
+                ttsFallbackRecovery = null
+                maybeRecoverTtsFallbackLocked(
+                    "periodic", allowWaiting = false
+                )
+            }
+        }
+        ttsFallbackRecovery = r
+        avatarHandler.postDelayed(
+            r, SystemTtsPrefs.FALLBACK_RECOVERY_CHECK_MS
+        )
+    }
+
+    /**
+     * Recover from fallback to the preferred engine
+     * (record 145) once it is launchable again.
+     * [allowWaiting] lets a speak/refresh that just
+     * queued (or is about to read the voice list) switch
+     * before its utterance/list, while an active
+     * utterance is never interrupted. Returns true when
+     * a rebind was started. Caller holds ttsLock.
+     */
+    private fun maybeRecoverTtsFallbackLocked(
+        source: String, allowWaiting: Boolean
+    ): Boolean {
+        if (tts == null || !ttsReady ||
+            ttsFallbackFor == null || !bleGate.started
+        ) {
+            return false
+        }
+        val preferred = readDefaultSynth()
+        ttsPreferredStopped = isPackageStopped(preferred)
+        // Never delay a waiting forced alarm label for
+        // an engine switch (record 145).
+        val switchIdle = speechQueue.activeId() == null &&
+            !speechQueue.waitingForced() &&
+            (allowWaiting || speechQueue.waitingCount() == 0)
+        return when (SystemTtsPrefs.fallbackRecovery(
+            fallbackFor = ttsFallbackFor,
+            preferred = preferred,
+            preferredStopped = ttsPreferredStopped,
+            speechIdle = switchIdle,
+            systemSelected =
+                ttsEngine() == SanottsPrefs.ENGINE_SYSTEM
+        )) {
+            SystemTtsPrefs.FallbackRecovery.REBIND -> {
+                log(
+                    "memo: TTS preferred engine launchable " +
+                        "again; recovering from fallback " +
+                        "${systemTtsEngineName ?: "?"} to " +
+                        "$preferred ($source, " +
+                        "waiting=${speechQueue.waitingCount()})"
+                )
+                rebindSystemTtsLocked(
+                    "fallback recovery",
+                    restartActive = false,
+                    forceCreate = true
+                )
+                true
+            }
+            SystemTtsPrefs.FallbackRecovery.WAIT -> {
+                scheduleTtsFallbackRecoveryLocked()
+                false
+            }
+            SystemTtsPrefs.FallbackRecovery.NONE -> false
+        }
     }
 
     /**
@@ -6983,11 +7248,23 @@ class GadgetRuntime(private val appContext: Context) {
                 )
                 if (fallback != null) {
                     ttsFallbackFor = preferred ?: ""
+                    ttsPreferredStopped =
+                        isPackageStopped(preferred)
                     log(
                         "memo: TTS preferred engine unreachable; " +
                             "falling back to $fallback " +
-                            "(waiting=${speechQueue.waitingCount()})"
+                            "(preferred=${preferred ?: "(unset)"}, " +
+                            "preferredStopped=" +
+                            "${ttsPreferredStopped ?: "?"}, " +
+                            "waiting=${speechQueue.waitingCount()})"
                     )
+                    if (ttsPreferredStopped == true) {
+                        updateStatus(
+                            "優先TTSが停止中のため代替エンジンで" +
+                                "読み上げます。優先エンジンの" +
+                                "アプリを一度開いてください"
+                        )
+                    }
                     ensureSystemTtsLocked(engineOverride = fallback)
                     updateSpeakingFace()
                     return
@@ -6995,7 +7272,9 @@ class GadgetRuntime(private val appContext: Context) {
             }
         }
         val n = speechQueue.clear()
+        cancelTtsFallbackRecoveryLocked()
         ttsFallbackFor = null
+        ttsPreferredStopped = null
         log(
             "memo: TTS init failed with no fallback; " +
                 "dropped $n queued, will retry on next reply"
@@ -7040,7 +7319,9 @@ class GadgetRuntime(private val appContext: Context) {
         if (engineOverride == null) {
             // Preferred engine works again; any earlier
             // fallback mark is void.
+            cancelTtsFallbackRecoveryLocked()
             ttsFallbackFor = null
+            ttsPreferredStopped = null
         }
         val lang = created.setLanguage(Locale.JAPANESE)
         // Listener bound to this instance (issue #1): a
@@ -7051,7 +7332,17 @@ class GadgetRuntime(private val appContext: Context) {
             speechListenerFor(created)
         )
         ttsReady = true
-        systemTtsEngineName = created.defaultEngine
+        // Keep the actual bound name set at creation
+        // (record 145); created.defaultEngine would
+        // report the preferred synth on fallback.
+        if (systemTtsEngineName == null) {
+            systemTtsEngineName =
+                SystemTtsPrefs.boundEngineName(
+                    engineOverride, readDefaultSynth(),
+                    try { created.defaultEngine }
+                    catch (e: Exception) { null }
+                )
+        }
         // Cache Japanese voices for settings cycling and log
         // the full list once: which voice is actually in use
         // was unanswerable from logs before (0.17.1).
@@ -7068,9 +7359,11 @@ class GadgetRuntime(private val appContext: Context) {
         jaVoicesKnown = true
         val tuning = applySystemTtsTuningLocked(created)
         log(
-            "memo: TTS ready (engine=${created.defaultEngine}" +
+            "memo: TTS ready (engine=${systemTtsEngineName ?: "?"}" +
                 (if (engineOverride != null) ", fallback" else "") +
-                ", " +
+                ", preferred=${readDefaultSynth() ?: "(unset)"}" +
+                ", preferredStopped=" +
+                "${ttsPreferredStopped ?: "?"}, " +
                 "ja setLanguage=$lang, $tuning, " +
                 "jaVoices=${jaVoiceNames.joinToString(",")})"
         )
@@ -7088,6 +7381,9 @@ class GadgetRuntime(private val appContext: Context) {
         completeTtsManualLocked(
             success = true, fallback = engineOverride != null
         )
+        if (engineOverride != null) {
+            scheduleTtsFallbackRecoveryLocked()
+        }
     }
 
     /** Submit the next queued utterance if the engine is idle. Caller holds ttsLock. */
@@ -7273,6 +7569,17 @@ class GadgetRuntime(private val appContext: Context) {
         if (!speechQueue.finish(utteranceId)) return
         speechWatchdog?.let { avatarHandler.removeCallbacks(it) }
         speechWatchdog = null
+        // Record 145: switch back to the preferred
+        // engine between utterances once it is
+        // launchable again; waiting speech pumps on
+        // its init instead of continuing on fallback.
+        if (ttsEngine() == SanottsPrefs.ENGINE_SYSTEM &&
+            maybeRecoverTtsFallbackLocked(
+                "utterance done", allowWaiting = true
+            )
+        ) {
+            return
+        }
         pumpSpeechQueueLocked()
     }
 

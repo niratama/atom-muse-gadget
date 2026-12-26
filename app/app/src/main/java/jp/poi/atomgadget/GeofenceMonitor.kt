@@ -57,7 +57,7 @@ class GeofenceMonitor(
      * when accepted (sent or queued); false (refused, e.g.
      * Wi-Fi down) re-arms the entry so a later fix retries.
      */
-    private val onFire: (Geofence.Entry) -> Boolean
+    private val onFire: (Geofence.Entry, Geofence.Transition) -> Boolean
 ) {
     // All mutable state below is guarded by this object's
     // monitor: every entry point is @Synchronized, and the
@@ -367,7 +367,7 @@ class GeofenceMonitor(
             var next = outcome.entry
             if (outcome.decision == Geofence.Decision.FIRE) {
                 val accepted = try {
-                    onFire(entry)
+                    onFire(entry, outcome.fired ?: Geofence.Transition.ENTER)
                 } catch (e: Exception) {
                     log("geofence: fire send failed: ${e.javaClass.simpleName}")
                     false
@@ -376,7 +376,7 @@ class GeofenceMonitor(
                     // Refused (Wi-Fi down / queue full): stay
                     // armed so the next fixes retry instead
                     // of losing a once-only reminder.
-                    next = Geofence.rearmAfterRefused(entry)
+                    next = Geofence.rearmAfterRefused(entry, outcome.fired)
                 }
             }
             if (next != entry) {
