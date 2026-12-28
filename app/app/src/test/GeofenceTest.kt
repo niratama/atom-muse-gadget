@@ -427,6 +427,127 @@ fun main() {
     check("set transition invalid", setErr(
         base + ("transition" to "dwell")))
 
+    // Destination chat (record 148): null unspecified,
+    // "" main, UUID pinned.
+    val uuid = "e8972ced-0bab-4922-b400-a75cd62465ae"
+    check("target valid forms",
+        Geofence.validTargetChatId(null) &&
+            Geofence.validTargetChatId("") &&
+            Geofence.validTargetChatId(uuid) &&
+            !Geofence.validTargetChatId(uuid.uppercase()) &&
+            !Geofence.validTargetChatId("main") &&
+            !Geofence.validTargetChatId("chat-a"))
+    check("target param absent unspecified",
+        Geofence.normalizeTargetChatParam(null) ==
+            (true to null))
+    check("target param main",
+        Geofence.normalizeTargetChatParam("main") ==
+            (true to "") &&
+            Geofence.normalizeTargetChatParam("") ==
+                (true to "") &&
+            Geofence.normalizeTargetChatParam(" main ") ==
+                (true to ""))
+    check("target param uuid lowercased",
+        Geofence.normalizeTargetChatParam(uuid.uppercase()) ==
+            (true to uuid))
+    check("target param rejects junk",
+        !Geofence.normalizeTargetChatParam("chat-a").first &&
+            !Geofence.normalizeTargetChatParam(3).first &&
+            !Geofence.normalizeTargetChatParam(
+                "see $uuid please").first)
+    check("target wire forms",
+        Geofence.targetChatWire(null) == null &&
+            Geofence.targetChatWire("") == "main" &&
+            Geofence.targetChatWire(uuid) == uuid)
+    val pinned = entry.copy(targetChatId = uuid)
+    val pinnedMain = entry.copy(targetChatId = "")
+    val pinnedB = pinnedMain.copy(id = "def")
+    val plainC = entry.copy(id = "ghi")
+    check("target registry round-trip",
+        Geofence.parse(Geofence.serialize(
+            listOf(pinned, pinnedB, plainC))) ==
+            listOf(pinned, pinnedB, plainC))
+    // Legacy lines: 11 fields (transition, no target)
+    // and 10 fields (neither) parse as unspecified.
+    val eleven = Geofence.serialize(listOf(pinned))
+        .substringBeforeLast("\t")
+    check("legacy 11-field target unspecified",
+        Geofence.parse(eleven).single().targetChatId == null)
+    val ten = eleven.substringBeforeLast("\t")
+    check("legacy 10-field target unspecified",
+        Geofence.parse(ten).single().let {
+            it.targetChatId == null &&
+                it.transition == Geofence.Transition.ENTER
+        })
+    check("registry skips bad target field",
+        Geofence.parse(
+            Geofence.serialize(listOf(entry)) + "\tjunk"
+        ).isEmpty())
+    check("resolve pinned beats current",
+        Geofence.resolveTargetChatId(pinned, "other") == uuid &&
+            Geofence.resolveTargetChatId(pinnedMain, uuid) == "" &&
+            Geofence.resolveTargetChatId(entry, uuid) == uuid &&
+            Geofence.resolveTargetChatId(entry, "") == "")
+    check("has pinned target",
+        Geofence.hasPinnedTarget(pinned) &&
+            Geofence.hasPinnedTarget(pinnedMain) &&
+            !Geofence.hasPinnedTarget(entry))
+    val setPinned = Geofence.parseSetParams(
+        base + ("chat_session_id" to uuid))
+    check("set chat_session_id uuid",
+        setPinned is Geofence.SetRequest.Ok &&
+            setPinned.targetChatId == uuid)
+    val setMain = Geofence.parseSetParams(
+        base + ("chat_session_id" to "main"))
+    check("set chat_session_id main",
+        setMain is Geofence.SetRequest.Ok &&
+            setMain.targetChatId == "")
+    check("set chat_session_id absent unspecified",
+        setOk is Geofence.SetRequest.Ok &&
+            setOk.targetChatId == null)
+    check("set chat_session_id invalid", setErr(
+        base + ("chat_session_id" to "atom-chat")))
+    check("set spec has chat_session_id",
+        "chat_session_id" in
+            (setSpec["optional"] as Map<*, *>).keys)
+    @Suppress("UNCHECKED_CAST")
+    val pinnedGeo = Geofence.setPayload(pinned)["geofence"]
+        as Map<String, Any?>
+    check("payload chat_session_id",
+        pinnedGeo["chat_session_id"] == uuid &&
+            geo["chat_session_id"] == null &&
+            (Geofence.setPayload(pinnedMain)["geofence"]
+                as Map<*, *>)["chat_session_id"] == "main")
+    check("set log target masked",
+        "target=pinned" in Geofence.logLine("set", pinned) &&
+            uuid !in Geofence.logLine("set", pinned) &&
+            "target=current" in Geofence.logLine("set", entry))
+    val choices = Geofence.targetChoices(
+        listOf("Atom" to uuid, "メイン" to "",
+            "Atom" to uuid), null)
+    check("target choices current/main/chats dedup",
+        choices == listOf<Pair<String, String?>>(
+            "現在のチャット" to null,
+            "メイン" to "",
+            "Atom" to uuid))
+    val orphan = "11111111-2222-3333-4444-555555555555"
+    check("target choices keeps unknown pin",
+        Geofence.targetChoices(
+            listOf("Atom" to uuid), orphan).last() ==
+            ("11111111…" to orphan))
+    check("target labels",
+        Geofence.targetLabelJa(null) == "現在のチャット" &&
+            Geofence.targetLabelJa("") == "メイン" &&
+            Geofence.targetLabelJa(uuid) { "Atom" } == "Atom" &&
+            Geofence.targetLabelJa(uuid) == "e8972ced…")
+    check("subtitle names pinned target",
+        Geofence.listSubtitle(pinned) { "Atom" } ==
+            "有効・入る・半径300m・一回だけ・" +
+                "送信先:Atom・タップで編集・削除" &&
+            Geofence.listSubtitle(pinnedMain) ==
+                "有効・入る・半径300m・一回だけ・" +
+                    "送信先:メイン・タップで編集・削除")
+
     println("geofence checks=$checks failures=$failures")
     if (failures > 0) kotlin.system.exitProcess(1)
 }

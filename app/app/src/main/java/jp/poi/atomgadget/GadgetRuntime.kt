@@ -37,6 +37,7 @@ import android.media.AudioRecord
 import android.media.AudioAttributes
 import android.media.AudioManager
 import android.media.MediaMetadata
+import android.media.MediaPlayer
 import android.media.MediaRecorder
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
@@ -253,19 +254,31 @@ class GadgetRuntime(private val appContext: Context) {
         private const val CHUNK_MAGIC = 0xFE
         private const val CHUNK_HEADER_BYTES = 3
         private const val MAX_NOTIFY_CHUNK = 160
-        const val VERSION = "0.20.39"
+        const val VERSION = "0.20.45"
         // Badge LED notification (0.20.21): own channel /
         // id / request code, distinct from the resident
         // service notification (id 1, request code 2).
-        // Channel id bumped in 0.20.22: an existing
-        // channel keeps its light colour, so the blue
-        // LED needs a fresh channel to take effect.
-        private const val BADGE_CHANNEL_ID = "chat_badge_blue"
+        // Channel id bumped in 0.20.22 (blue) and again
+        // in 0.20.44: the LOW-importance ongoing blue
+        // channel never lit the LED screen-off, so the
+        // badge moved to a fresh DEFAULT-importance
+        // silent channel, non-ongoing, green (the only
+        // distinct colour the Atom LED renders; see
+        // LedCommand, record 149 follow-up).
+        private const val BADGE_CHANNEL_ID =
+            LedCommand.BADGE_CHANNEL_ID
         private const val BADGE_NOTIFICATION_ID = 4
         private const val BADGE_REQUEST_CODE = 4
-        // Same blue as the on-screen dot (0.20.22);
-        // was light blue 0xFF33B5E5 in 0.20.21.
-        private const val BADGE_LED_COLOR = ChatBadges.COLOR_ARGB
+        // device.led test notification (0.20.41):
+        // own id / request code so switching the
+        // test LED off never cancels the badge
+        // notification above.
+        private const val LED_NOTIFICATION_ID = 5
+        private const val LED_REQUEST_CODE = 5
+        // Green since 0.20.44: blue rendered as red
+        // on the Atom LED (measured, record 149).
+        private const val BADGE_LED_COLOR =
+            LedCommand.BADGE_COLOR_ARGB
         const val SIDE_CHAT_LIST_WAIT_MS = 180_000L
         // Linux network.py CURRENT_CONNECTION_LABEL: the dummy
         // wifi_scan entry offered when already online.
@@ -413,6 +426,8 @@ class GadgetRuntime(private val appContext: Context) {
         fun onBadgesChanged()
         /** display.map invoke (0.20.36): open the map. */
         fun onDisplayMap(request: OsmMap.DisplayRequest)
+        /** Pin armed for next voice memo (0.20.40). */
+        fun onPinAttachChanged(armed: Boolean)
     }
 
     @Volatile var uiListener: UiListener? = null
@@ -3611,9 +3626,11 @@ class GadgetRuntime(private val appContext: Context) {
      * Geofence reminders (0.18.12, record 71): the monitor
      * subscribes only while an area is enabled, judges
      * fixes with Geofence.evaluate, and fires the canned
-     * text through the send queue (current chat, queued
-     * behind an in-flight turn). Coordinates stay in ui
-     * prefs on this device; logs are band/accuracy only.
+     * text through the send queue (pinned destination
+     * chat when the entry has one, else the chat open
+     * at fire time; queued behind an in-flight turn).
+     * Coordinates stay in ui prefs on this device; logs
+     * are band/accuracy only.
      */
     private val geofenceMonitor = GeofenceMonitor(
         appContext = appContext,
@@ -3665,8 +3682,10 @@ class GadgetRuntime(private val appContext: Context) {
      * registry the settings UI edits; the monitor starts
      * watching at once when enabled. An explicit id
      * updates that entry (inside/candidate reset, like a
-     * UI edit); no id mints one. Coordinates stay in ui
-     * prefs; the payload and log never carry them.
+     * UI edit); no id mints one. chat_session_id pins
+     * the destination chat (record 148); omitted means
+     * unspecified, including on update. Coordinates
+     * ride in the payload (record 143), never the log.
      */
     private fun geofenceSet(params: Map<String, Any?>): Any? {
         return when (val req = Geofence.parseSetParams(params)) {
@@ -3703,7 +3722,8 @@ class GadgetRuntime(private val appContext: Context) {
                             message = req.message,
                             once = req.once,
                             enabled = req.enabled,
-                            transition = req.transition
+                            transition = req.transition,
+                            targetChatId = req.targetChatId
                         )
                         if (entry == null) {
                             // parseSetParams already validated;
@@ -3822,12 +3842,22 @@ class GadgetRuntime(private val appContext: Context) {
         }
         val time = SimpleDateFormat("HH:mm", Locale.JAPAN)
             .format(Date())
+        // Destination resolved once, here at fire time
+        // (record 148): the pinned chat when the entry
+        // has one, else the chat open now. The queued
+        // item carries it fixed, so a chat switch while
+        // it waits behind a turn cannot move it — and
+        // fixedChat items survive that switch in the
+        // queue (SendQueue.removeOtherChatItems).
         val result = submitSend(
             SendQueue.Item(
                 SendQueue.Kind.TEXT,
                 text = Geofence.cannedText(entry, time, fired),
-                sessionId = sideChatId(),
-                geofenceId = entry.id
+                sessionId = Geofence.resolveTargetChatId(
+                    entry, sideChatId()
+                ),
+                geofenceId = entry.id,
+                fixedChat = Geofence.hasPinnedTarget(entry)
             )
         )
         log(
@@ -4328,7 +4358,8 @@ class GadgetRuntime(private val appContext: Context) {
                 ReonTag.COMMAND to ReonTag.spec(),
                 ChatBadges.COMMAND to ChatBadges.spec(),
                 ChatListCommand.COMMAND to ChatListCommand.spec(),
-                OsmMap.COMMAND to OsmMap.spec()
+                OsmMap.COMMAND to OsmMap.spec(),
+                LedCommand.COMMAND to LedCommand.spec()
             )
         )
     )
@@ -4384,6 +4415,7 @@ class GadgetRuntime(private val appContext: Context) {
         ChatBadges.COMMAND -> displayBadge(params)
         ChatListCommand.COMMAND -> displayChats(params)
         OsmMap.COMMAND -> displayMap(params)
+        LedCommand.COMMAND -> deviceLed(params)
         else -> null
     }
 
@@ -4444,11 +4476,13 @@ class GadgetRuntime(private val appContext: Context) {
             // submitSend claim the turn, after which the
             // drain posted in parallel, failed, and dropped
             // the whole queue.
-            // A list-request turn ran subscribed to the
-            // dedicated list chat (0.20.20); restore the
-            // conversation subscription before draining
-            // queued items addressed to it.
-            restoreListChatOverride()
+            // A list-request or fixed-destination turn
+            // ran subscribed to another chat (0.20.20 /
+            // record 148); restore the conversation
+            // subscription before draining queued items
+            // addressed to it (draining may immediately
+            // retarget again for the next fixed item).
+            restoreSubscriptionOverride("turn done")
             drainSendQueue()
             refreshAvatar()
             scheduleWakeLockRelease()
@@ -5183,12 +5217,23 @@ class GadgetRuntime(private val appContext: Context) {
             return
         }
         val wav = VoiceMemo.wrapWav(pcm, CAPTURE_RATE_HZ)
+        // Armed map pin (0.20.40, record 146): its
+        // location line rides in this memo. Peeked, not
+        // consumed, until the submit is accepted — a
+        // refused memo (queue full / session down) keeps
+        // the arm for the retry; silence/too-short
+        // discards above never reach here.
+        val pinText = peekPinAttachText()
         val result = submitSend(
             SendQueue.Item(
                 SendQueue.Kind.VOICE, bytes = wav,
+                text = pinText,
                 sessionId = sideChatId()
             )
         )
+        if (pinText != null && result != SubmitResult.REFUSED) {
+            consumePinAttach()
+        }
         log(
             "memo: recorded ${"%.1f".format(seconds)}s, wav=${wav.size}B, " +
                 "result=$result (held ${System.currentTimeMillis() - session.startedMs}ms, " +
@@ -5236,7 +5281,14 @@ class GadgetRuntime(private val appContext: Context) {
         // the new chat, so their replies could never
         // arrive and each would stall the queue for the
         // 120 s turn timeout. Geofence fires among them
-        // re-arm instead of vanishing (#17).
+        // re-arm instead of vanishing (#17). Pinned-
+        // destination fires are exempt (record 148):
+        // their chat does not move with the switch and
+        // the subscription retargets for their turn at
+        // drain time. A switch during an override turn
+        // likewise leaves the subscription on the
+        // turn's chat until it restores onto the new
+        // open chat at turn end.
         val droppedQueued = synchronized(sendQueueLock) {
             sendQueue.removeOtherChatItems(id)
         }
@@ -5542,7 +5594,7 @@ class GadgetRuntime(private val appContext: Context) {
                         "badge (manner)"
                     )
                 } else {
-                    beep(BeepTone.Kind.BADGE)
+                    playBadgeSound()
                 }
             }
             else -> log("mg: badge alert LED only")
@@ -5550,12 +5602,121 @@ class GadgetRuntime(private val appContext: Context) {
     }
 
     /**
+     * Badge sound (0.20.45, record 149 follow-up):
+     * the system default notification sound, fetched
+     * fresh each time so a changed default is
+     * followed. Played by us (MediaPlayer) under the
+     * badgeAlert manner/earphone decision, not as
+     * channel sound: the LED channel stays silent,
+     * so notification re-posts never ring and the
+     * earphone-connected manner rule still sounds.
+     * Usage/routing mirror the old badge beep (media
+     * usage + A2DP pin, SCO downlink while SCO is
+     * up; AudioPolicy.badgeSoundUsage/OutputType).
+     * No default sound, or a playback failure, falls
+     * back to the old rising two-tone beep so a new
+     * badge is never silent by accident.
+     */
+    private fun playBadgeSound() {
+        val uri = try {
+            RingtoneManager.getDefaultUri(
+                RingtoneManager.TYPE_NOTIFICATION
+            )
+        } catch (e: Exception) { null }
+        if (uri == null) {
+            log("mg: badge sound no default, beep fallback")
+            beep(BeepTone.Kind.BADGE)
+            return
+        }
+        val sco = scoConnected
+        Thread {
+            var player: MediaPlayer? = null
+            try {
+                player = MediaPlayer().apply {
+                    setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(
+                                AudioPolicy
+                                    .badgeSoundUsage(sco)
+                            )
+                            .setContentType(
+                                AudioAttributes
+                                    .CONTENT_TYPE_SONIFICATION
+                            )
+                            .build()
+                    )
+                    setDataSource(appContext, uri)
+                }
+                val outs = outputDevices()
+                val type = AudioPolicy
+                    .badgeSoundOutputType(
+                        wiredPlugged = headsetPlugged,
+                        btA2dpPresent = outs.any {
+                            it.type == AudioDeviceInfo
+                                .TYPE_BLUETOOTH_A2DP
+                        },
+                        scoConnected = sco
+                    )
+                val dev = type?.let { t ->
+                    outs.firstOrNull { it.type == t }
+                }
+                val pinned = if (dev != null) {
+                    val ok = try {
+                        player.setPreferredDevice(dev)
+                    } catch (e: Exception) { false }
+                    "${audioDeviceTypeName(dev.type)}" +
+                        "(ok=$ok)"
+                } else "default"
+                player.prepare()
+                player.start()
+                log(
+                    "mg: badge sound system default " +
+                        "sco=$sco pin=$pinned routed=" +
+                        (player.routedDevice?.let {
+                            audioDeviceTypeName(it.type)
+                        } ?: "null")
+                )
+                // Notification sounds are short; wait
+                // for completion with a hard cap so a
+                // long custom default cannot ring on.
+                val deadline = SystemClock
+                    .elapsedRealtime() + 10_000L
+                while (player.isPlaying &&
+                    SystemClock.elapsedRealtime() <
+                        deadline
+                ) {
+                    Thread.sleep(100)
+                }
+            } catch (e: Exception) {
+                log(
+                    "mg: badge sound failed, " +
+                        "beep fallback: ${e.message}"
+                )
+                beep(BeepTone.Kind.BADGE)
+            } finally {
+                try { player?.stop() }
+                catch (e: Exception) { /* ignore */ }
+                try { player?.release() }
+                catch (e: Exception) { /* ignore */ }
+            }
+        }.apply {
+            isDaemon = true; name = "badge-sound"
+        }.start()
+    }
+
+    /**
      * LED notification sync: posted while any badge is
-     * set, cancelled when the set empties. Channel is
-     * low-importance with lights enabled and no sound;
-     * the notification itself carries setLights. Whether
-     * the Atom LED honours colour/pattern and blinks
-     * screen-off is a device check (record 125).
+     * set, cancelled when the set empties. Shape
+     * mirrors the device.led test notification that
+     * actually blinked screen-off (DEFAULT importance,
+     * silent channel, non-ongoing, green setLights);
+     * the old LOW/ongoing/blue shape never lit
+     * (record 149 follow-up, 0.20.44). Non-ongoing
+     * means the owner can swipe it away while badges
+     * remain; the next badge change or service start
+     * re-posts it. The badge alert sound/vibration is
+     * separate (badgeAlert/playBadgeSound), so
+     * DEFAULT importance here stays silent.
      */
     private fun syncBadgeNotification() {
         try {
@@ -5566,26 +5727,7 @@ class GadgetRuntime(private val appContext: Context) {
                 mgr.cancel(BADGE_NOTIFICATION_ID)
                 return
             }
-            if (mgr.getNotificationChannel(
-                    BADGE_CHANNEL_ID
-                ) == null
-            ) {
-                mgr.createNotificationChannel(
-                    NotificationChannel(
-                        BADGE_CHANNEL_ID,
-                        "チャットの新着",
-                        NotificationManager.IMPORTANCE_LOW
-                    ).apply {
-                        description =
-                            "サイドチャットの新着バッジ（LED）"
-                        enableLights(true)
-                        lightColor = BADGE_LED_COLOR
-                        setSound(null, null)
-                        enableVibration(false)
-                        setShowBadge(false)
-                    }
-                )
-            }
+            ensureBadgeChannel(mgr)
             val open = PendingIntent.getActivity(
                 appContext, BADGE_REQUEST_CODE,
                 Intent(appContext, MainActivity::class.java),
@@ -5604,12 +5746,203 @@ class GadgetRuntime(private val appContext: Context) {
                         "チャットを開くと消えます"
                 )
                 .setContentIntent(open)
-                .setOngoing(true)
+                .setOngoing(LedCommand.BADGE_ONGOING)
                 .setLights(BADGE_LED_COLOR, 1000, 2000)
-                .build()
+                .build().apply {
+                    // Explicit, though setLights sets it:
+                    // some vendor LED paths key off the
+                    // flag alone (record 149 follow-up).
+                    flags = flags or
+                        Notification.FLAG_SHOW_LIGHTS
+                }
             mgr.notify(BADGE_NOTIFICATION_ID, notification)
         } catch (e: Exception) {
             log("mg: badge LED sync failed: ${e.message}")
+        }
+    }
+
+    /**
+     * Badge LED channel (0.20.44 shape; see
+     * LedCommand). Shared by the badge notification
+     * and the device.led test command so the test
+     * exercises the exact channel the badge LED
+     * uses. Note a channel's importance/lights/colour
+     * are fixed at creation and user-editable
+     * afterwards, so read-backs (deviceLed) are the
+     * truth. The pre-0.20.44 channel is deleted so
+     * the settings list does not keep a dead entry.
+     */
+    private fun ensureBadgeChannel(
+        mgr: NotificationManager
+    ) {
+        mgr.deleteNotificationChannel(
+            LedCommand.OLD_BADGE_CHANNEL_ID
+        )
+        if (mgr.getNotificationChannel(
+                BADGE_CHANNEL_ID
+            ) == null
+        ) {
+            mgr.createNotificationChannel(
+                NotificationChannel(
+                    BADGE_CHANNEL_ID,
+                    "チャットの新着",
+                    NotificationManager.IMPORTANCE_DEFAULT
+                ).apply {
+                    description =
+                        "サイドチャットの新着バッジ（LED）"
+                    enableLights(true)
+                    lightColor = BADGE_LED_COLOR
+                    setSound(null, null)
+                    enableVibration(false)
+                    setShowBadge(false)
+                }
+            )
+        }
+    }
+
+    /**
+     * device.led invoke handler (0.20.41, record
+     * 147): light/clear the notification LED on
+     * demand to check the badge LED path. Own
+     * notification id; off cancels only the test
+     * notification. The result reads the channel
+     * back from the system (importance, lights
+     * enabled, light colour) plus the current badge
+     * count, so "channel lights switched off",
+     * "low importance" and "no badge was set" are
+     * distinguishable from the result alone.
+     */
+    private fun deviceLed(
+        params: Map<String, Any?>
+    ): Map<String, Any?> {
+        val request = LedCommand.parseRequest(params)
+            ?: return linkedMapOf(
+                "ok" to false, "error" to "invalid_params"
+            )
+        log(LedCommand.logLine(request))
+        return try {
+            val mgr = appContext.getSystemService(
+                Context.NOTIFICATION_SERVICE
+            ) as NotificationManager
+            val channelId =
+                if (request.channel ==
+                    LedCommand.CHANNEL_TEST
+                ) {
+                    LedCommand.testChannelId(request)
+                } else {
+                    BADGE_CHANNEL_ID
+                }
+            if (!request.on) {
+                mgr.cancel(LED_NOTIFICATION_ID)
+            } else {
+                if (request.channel ==
+                    LedCommand.CHANNEL_TEST
+                ) {
+                    if (mgr.getNotificationChannel(
+                            channelId
+                        ) == null
+                    ) {
+                        mgr.createNotificationChannel(
+                            NotificationChannel(
+                                channelId,
+                                "LEDテスト",
+                                NotificationManager
+                                    .IMPORTANCE_DEFAULT
+                            ).apply {
+                                description =
+                                    "device.led の動作確認用"
+                                enableLights(true)
+                                lightColor =
+                                    request.colorArgb
+                                setSound(null, null)
+                                enableVibration(false)
+                                setShowBadge(false)
+                            }
+                        )
+                    }
+                } else {
+                    ensureBadgeChannel(mgr)
+                }
+                val open = PendingIntent.getActivity(
+                    appContext, LED_REQUEST_CODE,
+                    Intent(
+                        appContext, MainActivity::class.java
+                    ),
+                    PendingIntent.FLAG_UPDATE_CURRENT or
+                        PendingIntent.FLAG_IMMUTABLE
+                )
+                val notification = Notification.Builder(
+                    appContext, channelId
+                )
+                    .setSmallIcon(
+                        android.R.drawable.stat_notify_chat
+                    )
+                    .setContentTitle("LEDテスト")
+                    .setContentText(
+                        "device.led " +
+                            LedCommand.colorHex(
+                                request.colorArgb
+                            ) +
+                            " ${request.onMs}/" +
+                            "${request.offMs}ms" +
+                            if (request.ongoing) {
+                                " ongoing"
+                            } else ""
+                    )
+                    .setContentIntent(open)
+                    .setOngoing(request.ongoing)
+                    .setLights(
+                        request.colorArgb,
+                        request.onMs, request.offMs
+                    )
+                    .build().apply {
+                        flags = flags or
+                            Notification.FLAG_SHOW_LIGHTS
+                    }
+                mgr.notify(LED_NOTIFICATION_ID, notification)
+            }
+            val channel =
+                mgr.getNotificationChannel(channelId)
+            linkedMapOf(
+                "ok" to true,
+                "on" to request.on,
+                "channel" to request.channel,
+                "channel_id" to channelId,
+                "color" to LedCommand.colorHex(
+                    request.colorArgb
+                ),
+                "on_ms" to request.onMs,
+                "off_ms" to request.offMs,
+                "ongoing" to request.ongoing,
+                "channel_importance" to
+                    channel?.importance,
+                "channel_lights" to
+                    channel?.shouldShowLights(),
+                "channel_light_color" to channel?.let {
+                    LedCommand.colorHex(it.lightColor)
+                },
+                "badges" to chatBadges().size,
+                // 0.20.43 (record 149): the Atom LED
+                // only shows with the screen off (and
+                // USB charging takes it over), so report
+                // the state that decides visibility
+                // instead of leaving "did not light"
+                // ambiguous.
+                "screen_interactive" to
+                    (appContext.getSystemService(
+                        Context.POWER_SERVICE
+                    ) as PowerManager).isInteractive,
+                "notifications_enabled" to
+                    mgr.areNotificationsEnabled(),
+                "interruption_filter" to
+                    mgr.currentInterruptionFilter
+            )
+        } catch (e: Exception) {
+            log("mg: device.led failed: ${e.message}")
+            linkedMapOf(
+                "ok" to false,
+                "error" to (e.message ?: "failed")
+            )
         }
     }
 
@@ -5619,14 +5952,22 @@ class GadgetRuntime(private val appContext: Context) {
     @Volatile private var sideChatListPendingUntilMs = 0L
 
     /**
-     * True while a list-request turn runs (0.20.20): the
-     * subscription (and only it — the persisted target
-     * chat is untouched) points at the dedicated list
-     * chat so its large JSON reply neither pollutes the
-     * conversation chat nor needs showing/speaking.
-     * Restored at turn end, before the queue drains.
+     * Subscription override chat while a turn runs in
+     * a chat other than the open one (null = subscribed
+     * to the open chat): the dedicated list chat during
+     * a list-request turn (0.20.20, so its reply neither
+     * pollutes the conversation chat nor needs
+     * showing/speaking), or a reminder's pinned
+     * destination chat during its fire turn (record
+     * 148, so the reply is captured, shown and read
+     * aloud instead of stalling the queue unseen).
+     * Only the subscription moves — the persisted open
+     * chat is untouched, so a chat switch mid-turn
+     * lands on the new chat when the override restores
+     * at turn end, before the queue drains.
      */
-    @Volatile private var listChatOverride = false
+    @Volatile private var subscriptionOverrideChatId:
+        String? = null
 
     /**
      * A display.chats invoke landed inside the refresh
@@ -5636,21 +5977,28 @@ class GadgetRuntime(private val appContext: Context) {
      */
     @Volatile private var listInvokeReceived = false
 
-    /**
-     * Subscription target: marker chat during a list
-     * turn, or the current chat while the marker is
-     * unconfigured (the setup request goes there).
-     */
+    /** Subscription target: override chat, else open chat. */
     private fun effectiveChatId(): String =
-        if (listChatOverride) {
-            markerChatId() ?: sideChatId()
-        } else sideChatId()
+        subscriptionOverrideChatId ?: sideChatId()
 
-    private fun restoreListChatOverride() {
-        if (!listChatOverride) return
-        listChatOverride = false
-        log("chat: list chat override restored")
-        wifiSession.reconnectSubscribe("list request done")
+    /**
+     * True while the running turn belongs to a chat
+     * other than the open one (record 148): its reply
+     * is shown/spoken, but it is not this chat's
+     * history and its canned text is not a transcript.
+     * The list window has its own suppression and is
+     * checked first wherever both could apply.
+     */
+    private fun isOtherChatTurn(): Boolean {
+        val override = subscriptionOverrideChatId
+        return override != null && override != sideChatId()
+    }
+
+    private fun restoreSubscriptionOverride(reason: String) {
+        if (subscriptionOverrideChatId == null) return
+        subscriptionOverrideChatId = null
+        log("chat: subscription override restored ($reason)")
+        wifiSession.reconnectSubscribe(reason)
     }
 
     // ------------------------------------------------- send queue (0.15.4)
@@ -5698,6 +6046,26 @@ class GadgetRuntime(private val appContext: Context) {
 
     /** Post one item now; memoTurnInFlight already claimed. */
     private fun sendNow(item: SendQueue.Item): Boolean {
+        // Fixed-destination turn (record 148): the item
+        // is addressed to a chat other than the open
+        // one, so point the subscription there first or
+        // its reply never arrives and the queue stalls
+        // behind the turn timeout. Restored at turn end
+        // (onTurnEnded) or below when the post fails.
+        // The list request sets its override before
+        // submitting, so it is already in place here.
+        if (item.sessionId != sideChatId() &&
+            subscriptionOverrideChatId == null
+        ) {
+            subscriptionOverrideChatId = item.sessionId
+            log(
+                "chat: subscription override for " +
+                    "fixed-destination turn"
+            )
+            wifiSession.reconnectSubscribe(
+                "fixed destination turn"
+            )
+        }
         if (item.sideChatListRequest) {
             listInvokeReceived = false
             sideChatListPendingUntilMs =
@@ -5706,7 +6074,10 @@ class GadgetRuntime(private val appContext: Context) {
         refreshAvatar()
         val posted = when (item.kind) {
             SendQueue.Kind.VOICE ->
-                wifiSession.postVoiceMemo(item.bytes!!, item.sessionId)
+                wifiSession.postVoiceMemo(
+                    item.bytes!!, item.sessionId,
+                    item.text ?: ""
+                )
             SendQueue.Kind.TEXT ->
                 wifiSession.postTextMessage(item.text!!, item.sessionId)
             SendQueue.Kind.PHOTO ->
@@ -5716,6 +6087,8 @@ class GadgetRuntime(private val appContext: Context) {
         }
         if (!posted) {
             if (item.sideChatListRequest) sideChatListPendingUntilMs = 0L
+            // No turn will end to restore the override.
+            restoreSubscriptionOverride("post failed")
             synchronized(sendQueueLock) { memoTurnInFlight = false }
             refreshAvatar()
             log("queue: ${item.kind} not posted (session down, size=${item.sizeBytes})")
@@ -5810,12 +6183,14 @@ class GadgetRuntime(private val appContext: Context) {
      * (the caller is the settings/chats UI).
      */
     fun requestSideChatList(): Boolean {
-        if (listChatOverride || memoTurnInFlight ||
+        if (subscriptionOverrideChatId != null ||
+            memoTurnInFlight ||
             sendQueueCount() > 0 || !wifiSession.isUp()
         ) {
             return false
         }
-        listChatOverride = true
+        subscriptionOverrideChatId =
+            markerChatId() ?: sideChatId()
         Thread({
             wifiSession.reconnectSubscribe("list request")
             val result = submitSend(
@@ -5837,9 +6212,13 @@ class GadgetRuntime(private val appContext: Context) {
                 )
                 updateStatus("サイドチャット一覧を依頼中…")
             } else {
-                // No turn will end to restore the override.
+                // No turn will end to restore the override
+                // (sendNow already restored on post
+                // failure; this covers a refused submit).
                 sideChatListPendingUntilMs = 0L
-                restoreListChatOverride()
+                restoreSubscriptionOverride(
+                    "list request not sent"
+                )
             }
         }, "side-chat-list-request").also {
             it.isDaemon = true
@@ -5887,6 +6266,88 @@ class GadgetRuntime(private val appContext: Context) {
         )
     )
 
+    // --------------------------------- pin -> next voice (0.20.40)
+    //
+    // "次の音声に位置をつける" (record 146): the pin
+    // is held in memory only (never persisted, never
+    // logged with coordinates), consumed by the first
+    // voice memo actually submitted, cancellable from
+    // the pin dialog, and dropped after
+    // OsmMap.PIN_ATTACH_TTL_MS so a forgotten arm does
+    // not attach a stale place later. BLE-fallback
+    // voice cannot carry the line, so it does not
+    // consume the arm either.
+    private val pinAttachLock = Any()
+    private var pendingPin: OsmMap.PendingPin? = null
+
+    /** Arm (or replace) the pin for the next memo. */
+    fun armPinAttach(
+        latitude: Double, longitude: Double,
+        contextName: String?
+    ) {
+        synchronized(pinAttachLock) {
+            pendingPin = OsmMap.pendingPin(
+                latitude, longitude, contextName,
+                System.currentTimeMillis()
+            )
+        }
+        log(OsmMap.pinLogLine("attach-arm"))
+        uiListener?.onPinAttachChanged(true)
+    }
+
+    /** Cancel the armed pin, if any. */
+    fun cancelPinAttach() {
+        val had = synchronized(pinAttachLock) {
+            val h = pendingPin != null
+            pendingPin = null
+            h
+        }
+        if (had) {
+            log(OsmMap.pinLogLine("attach-cancel"))
+            uiListener?.onPinAttachChanged(false)
+        }
+    }
+
+    /**
+     * True while a pin is armed and unexpired; an
+     * expired arm is dropped here (lazy expiry, also
+     * driven by the Activity ticker for the label).
+     */
+    fun pinAttachArmed(): Boolean {
+        var expired = false
+        val armed = synchronized(pinAttachLock) {
+            val pin = pendingPin
+            when {
+                pin == null -> false
+                pin.isExpired(System.currentTimeMillis()) -> {
+                    pendingPin = null
+                    expired = true
+                    false
+                }
+                else -> true
+            }
+        }
+        if (expired) {
+            log(OsmMap.pinLogLine("attach-expired"))
+            uiListener?.onPinAttachChanged(false)
+        }
+        return armed
+    }
+
+    /** Location line for the next memo, if armed. */
+    private fun peekPinAttachText(): String? {
+        if (!pinAttachArmed()) return null
+        return synchronized(pinAttachLock) {
+            pendingPin?.voiceText()
+        }
+    }
+
+    private fun consumePinAttach() {
+        synchronized(pinAttachLock) { pendingPin = null }
+        log(OsmMap.pinLogLine("attach-consumed"))
+        uiListener?.onPinAttachChanged(false)
+    }
+
     /** Local-only announcement (NFC LOCAL tag); respects TTS on/off. */
     fun speakLocalAnnouncement(text: String) = speakReply(text)
 
@@ -5919,10 +6380,10 @@ class GadgetRuntime(private val appContext: Context) {
      * local history (fallback). Counts only in the log.
      */
     fun refreshChatHistory(reason: String) {
-        // During a list turn the fetch would read the
-        // dedicated chat's history into the current
-        // chat's store (0.20.20).
-        if (listChatOverride) return
+        // During an override turn the fetch would read
+        // the other chat's history into the current
+        // chat's store (0.20.20; record 148).
+        if (subscriptionOverrideChatId != null) return
         val targetChatId: String
         val generation: Long
         synchronized(historyLock) {
@@ -6522,6 +6983,10 @@ class GadgetRuntime(private val appContext: Context) {
         if (sideChatListPendingUntilMs > 0L &&
             System.currentTimeMillis() <= sideChatListPendingUntilMs
         ) return
+        // A fixed-destination reminder's canned text is
+        // not the owner's utterance in this chat
+        // (record 148); the reply still shows/speaks.
+        if (isOtherChatTurn()) return
         if (text.isEmpty() || text == lastTranscriptText) return
         lastTranscriptText = text
         log("ui: transcript updated (len=${text.length})")
@@ -6648,7 +7113,12 @@ class GadgetRuntime(private val appContext: Context) {
             return
         }
         lastReplyText = display
-        recordHistory(display, userText)
+        // A fixed-destination turn's reply (record 148)
+        // shows and speaks here, but belongs to that
+        // chat's history, not the open chat's store.
+        if (!isOtherChatTurn()) {
+            recordHistory(display, userText)
+        }
         uiListener?.onReply(display)
         updateStatus("返信受信")
         wakeScreenBriefly()

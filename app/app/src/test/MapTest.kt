@@ -335,6 +335,36 @@ fun main() {
         !OsmMap.pinLogLine("ask").contains("35.")
     )
 
+    // Pin -> next voice memo (0.20.40, record 146):
+    // armed pin, expiry, location line.
+    val pending = OsmMap.pendingPin(lat, lon, "川口駅", 1_000L)
+    check(
+        "pin attach expiry set",
+        pending.expiresAtMs ==
+            1_000L + OsmMap.PIN_ATTACH_TTL_MS
+    )
+    check(
+        "pin attach not expired",
+        !pending.isExpired(1_000L) &&
+            !pending.isExpired(pending.expiresAtMs - 1)
+    )
+    check(
+        "pin attach expired at ttl",
+        pending.isExpired(pending.expiresAtMs)
+    )
+    val voiceText = pending.voiceText()
+    check("pin voice coords", voiceText.contains("緯度35."))
+    check("pin voice context", voiceText.contains("川口駅"))
+    check(
+        "pin voice no context",
+        !OsmMap.pinVoiceText(lat, lon, "地図")
+            .contains("「地図」")
+    )
+    check(
+        "pin attach log no coords",
+        !OsmMap.pinLogLine("attach-arm").contains("35.")
+    )
+
     println("map checks=$checks failures=$failures")
     if (failures > 0) kotlin.system.exitProcess(1)
 }

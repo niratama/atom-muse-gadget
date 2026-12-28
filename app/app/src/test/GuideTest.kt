@@ -59,6 +59,7 @@ fun main() {
         g.contains("marker_chat_id") && g.contains("setup"))
     check("mentions display.chats", g.contains("display.chats"))
     check("mentions display.map", g.contains("display.map"))
+    check("mentions device.led", g.contains("device.led"))
     check("no json list reply instruction",
         !g.contains("JSON array only"))
     check("no stale no-location claim",
@@ -101,6 +102,8 @@ fun main() {
     val chats = DeviceGuide.helpPayload("chats")["help"] as String
     check("chats explains hourly marker",
         chats.contains("marker") && chats.contains("badge"))
+    check("chats explains device.led",
+        chats.contains("device.led"))
     val alarms = DeviceGuide.helpPayload("alarms")["help"] as String
     check("alarms explains device ringing",
         alarms.contains("alarm.set") &&

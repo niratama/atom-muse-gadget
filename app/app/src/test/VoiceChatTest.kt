@@ -76,6 +76,30 @@ private fun payloadTests() {
         VoiceMemo.payloadJson("gadget-6a7e12", wav, ""))
     check("payload empty session omitted",
         !emptyBody.containsKey("session_id"))
+    // Pin location line (0.20.40, record 146): rides in
+    // the message field and as a text item before the
+    // file, same turn as the transcript.
+    val pinLine = "（この音声は、地図にピンを立てた場所" +
+        "（緯度35.000000、経度139.000000）についての話です。）"
+    val pinBody = MiniJson.parseObject(
+        VoiceMemo.payloadJson(
+            "gadget-6a7e12", wav, sideId, pinLine))
+    check("payload pin message", pinBody["message"] == pinLine)
+    check("payload pin session", pinBody["session_id"] == sideId)
+    val pinItems = pinBody["items"] as List<*>
+    check("payload pin two items", pinItems.size == 2)
+    val pinTextItem = pinItems[0] as Map<*, *>
+    check(
+        "payload pin text item",
+        pinTextItem["type"] == "text" &&
+            pinTextItem["text"] == pinLine
+    )
+    val pinFileItem = pinItems[1] as Map<*, *>
+    check(
+        "payload pin file item",
+        pinFileItem["type"] == "file" &&
+            pinFileItem["mime_type"] == "audio/wav"
+    )
     check("subscribe body main", ChatSubscribe.bodyJson("") == "{}")
     check("subscribe body null main",
         ChatSubscribe.bodyJson(null) == "{}")
@@ -1074,6 +1098,25 @@ fun sendQueueTests() {
             droppedItems[1].geofenceId == null)
     check("sendq clearItems empty",
         geo.clearItems().isEmpty())
+    // Fixed-destination items (record 148) survive a
+    // chat switch: their pinned chat does not move.
+    val fixed = SendQueue()
+    fixed.offer(SendQueue.Item(
+        SendQueue.Kind.TEXT, text = "area",
+        sessionId = "chat-a", geofenceId = "g1",
+        fixedChat = true))
+    fixed.offer(SendQueue.Item(
+        SendQueue.Kind.VOICE, bytes = ByteArray(1),
+        sessionId = "chat-a"))
+    fixed.offer(SendQueue.Item(
+        SendQueue.Kind.TEXT, text = "area2",
+        sessionId = "", geofenceId = "g2",
+        fixedChat = true))
+    val droppedFixed = fixed.removeOtherChatItems("chat-b")
+    check("sendq fixed items survive switch",
+        droppedFixed.size == 1 && fixed.size == 2 &&
+            fixed.poll()?.geofenceId == "g1" &&
+            fixed.poll()?.geofenceId == "g2")
 }
 
 

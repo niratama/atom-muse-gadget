@@ -224,6 +224,18 @@ object DeviceGuide {
             - The list shows selected first, then
               badged, then your order. Dots only, no
               counts.
+            - device.led lights/clears the
+              notification LED on demand (on, color,
+              on_ms/off_ms, channel badge/test,
+              ongoing) to check the badge LED path;
+              the result reads the channel's
+              importance/lights and the screen state
+              back. The LED only shows with the
+              screen off (USB charging takes it
+              over), off_ms=0 still blinks, and
+              most colours render red (green is
+              the badge LED colour). Use it only
+              when the owner asks to test it.
             """.trimIndent() + "\n",
         "location" to """
             # device.location
@@ -266,11 +278,19 @@ object DeviceGuide {
               Use it when the owner asks to be reminded
               on arriving at or leaving somewhere; look
               up the centre yourself and confirm name,
-              radius and transition back. Crossing sends
-              the canned text (topic sends); do not also
-              watch the location yourself for the same
-              thing. List/set responses include the
-              centre coordinates.
+              radius and transition back. Pin the
+              destination with chat_session_id ("main"
+              or this chat's UUID) so the reminder lands
+              in the conversation it belongs to, not
+              whichever chat is open on the device when
+              it fires; omit it only when any chat will
+              do. Updating an entry replaces it whole,
+              so resend chat_session_id to keep the pin.
+              Crossing sends the canned text (topic
+              sends) to that chat; do not also watch
+              the location yourself for the same thing.
+              List/set responses include the centre
+              coordinates and chat_session_id.
             - reon.tag.read returns the REON POCKET
               TAG's latest temperature_c /
               humidity_percent, light_raw (0-255,
@@ -292,8 +312,10 @@ object DeviceGuide {
             in your reply what you are showing. The
             owner can drag and zoom, and tap to drop a
             pin, then ask about that place (the pin
-            coordinates arrive as a message) or add an
-            area reminder there. Tiles are fetched
+            coordinates arrive as a message), add an
+            area reminder there, or arm the pin so its
+            location line rides in the next voice memo
+            (same turn as the transcript). Tiles are fetched
             only while the map is open. The response
             says shown, or queued when no screen was
             bound (it opens on next wake). Coordinates
@@ -360,6 +382,7 @@ object DeviceGuide {
           command you are unsure about.
         - display.chats / display.badge: chat list and
           new-activity dots (topic chats).
+        - device.led: LED on/off test (topic chats).
         - display.map: show a place you looked up on
           the device map (topic map).
         - device.location: last known location + fresh

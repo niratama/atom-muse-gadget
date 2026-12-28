@@ -513,7 +513,7 @@ class OsmMapView(context: Context) : View(context) {
         private const val MAX_TILE_BYTES = 512 * 1024
         // Descriptive UA per the OSM tile usage policy.
         private const val USER_AGENT =
-            "atomgadget/0.20.39 (Unihertz Atom; Android 9; " +
+            "atomgadget/0.20.40 (Unihertz Atom; Android 9; " +
                 "+https://github.com/niratama/atom-muse-gadget)"
     }
 }

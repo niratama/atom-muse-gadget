@@ -1108,6 +1108,37 @@ object AudioPolicy {
     fun beepSampleRateHz(scoConnected: Boolean): Int =
         if (scoConnected) 8_000 else 44_100
 
+    // AudioAttributes usages, literals (pure JVM):
+    // USAGE_MEDIA=1, USAGE_VOICE_COMMUNICATION=2.
+    const val USAGE_MEDIA = 1
+    const val USAGE_VOICE_COMMUNICATION = 2
+
+    /**
+     * Badge sound playback usage (0.20.45, record
+     * 149 follow-up): the sound itself is the system
+     * default notification sound, but we play it
+     * ourselves under the existing manner/earphone
+     * decision instead of putting it on the LED
+     * channel. Channel sound would ring on every
+     * notification re-post (badge change, service
+     * start) and let the system ringer override the
+     * earphone-connected manner rule. Media usage
+     * matches the previous badge beep (media volume,
+     * A2DP pin); during SCO it rides the voice-
+     * communication downlink like the beeps.
+     */
+    fun badgeSoundUsage(scoConnected: Boolean): Int =
+        if (scoConnected) USAGE_VOICE_COMMUNICATION
+        else USAGE_MEDIA
+
+    /** Badge sound output pin: same routing as beeps. */
+    fun badgeSoundOutputType(
+        wiredPlugged: Boolean, btA2dpPresent: Boolean,
+        scoConnected: Boolean
+    ): Int? = beepOutputType(
+        wiredPlugged, btA2dpPresent, scoConnected
+    )
+
     /**
      * SCO link dropped while we wanted it up and a
      * toggle recording is running (0.20.25, record
@@ -1669,7 +1700,9 @@ data class MenuPageRow(
     /** False = greyed placeholder (Note / realtime). */
     val enabled: Boolean
 ) {
-    enum class Kind { SETTINGS, NOTE, VOICE_MODE, GEOFENCE, ALARM }
+    enum class Kind {
+        SETTINGS, NOTE, VOICE_MODE, GEOFENCE, MAP, ALARM
+    }
 }
 
 /**
@@ -1699,6 +1732,10 @@ object MenuPageRows {
         MenuPageRow(
             MenuPageRow.Kind.GEOFENCE, "エリアリマインダー",
             geofenceSummary, enabled = true
+        ),
+        MenuPageRow(
+            MenuPageRow.Kind.MAP, "地図",
+            "現在地のまわりを見る", enabled = true
         ),
         MenuPageRow(
             MenuPageRow.Kind.ALARM, "アラーム",

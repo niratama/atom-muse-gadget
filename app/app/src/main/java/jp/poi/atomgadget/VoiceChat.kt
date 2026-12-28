@@ -83,23 +83,37 @@ object VoiceMemo {
      * speaks with Android TTS). device "mcu-wearable" asks for short
      * plain sentences (link_client.py send_chat docstring).
      */
-    fun payloadJson(nodeId: String, wav: ByteArray, sessionId: String? = null): String {
+    fun payloadJson(
+        nodeId: String, wav: ByteArray,
+        sessionId: String? = null, message: String = ""
+    ): String {
         require(wav.isNotEmpty() && wav.size <= MAX_WAV_BYTES) {
             "voice note must contain at most 2 MiB of WAV audio"
         }
+        // A non-blank message (0.20.40, record 146: the
+        // map-pin location line) rides both in the
+        // message field and as a text item before the
+        // file, mirroring PhotoMessage's fallback shape,
+        // so it lands in the same turn as the transcript
+        // whichever of the two the server reads.
+        val items = mutableListOf<LinkedHashMap<String, Any?>>()
+        if (message.isNotBlank()) {
+            items.add(linkedMapOf("type" to "text", "text" to message))
+        }
+        items.add(
+            linkedMapOf<String, Any?>(
+                "type" to "file",
+                "mime_type" to "audio/wav",
+                "filename" to "voice_note.wav",
+                "data_base64" to Base64.getEncoder().encodeToString(wav)
+            )
+        )
         val body = linkedMapOf<String, Any?>(
-            "message" to "",
+            "message" to message,
             "device_id" to nodeId,
             "output_modality" to "text",
             "device" to "mcu-wearable",
-            "items" to listOf(
-                linkedMapOf<String, Any?>(
-                    "type" to "file",
-                    "mime_type" to "audio/wav",
-                    "filename" to "voice_note.wav",
-                    "data_base64" to Base64.getEncoder().encodeToString(wav)
-                )
-            )
+            "items" to items
         )
         if (!sessionId.isNullOrEmpty()) body["session_id"] = sessionId
         return MiniJson.stringify(body)
@@ -1563,7 +1577,19 @@ class SendQueue {
          * stop), the runtime re-arms that entry so a
          * once-only reminder is not lost with the queue.
          */
-        val geofenceId: String? = null
+        val geofenceId: String? = null,
+        /**
+         * Destination pinned by the entry, not by the
+         * chat open at compose time (record 148): a
+         * geofence fire addressed to its pinned chat.
+         * Such an item survives a chat switch in the
+         * queue — its destination does not move, and
+         * the runtime retargets the subscription to it
+         * for that turn when it drains — where an
+         * ordinary old-chat item is dropped
+         * ([removeOtherChatItems]).
+         */
+        val fixedChat: Boolean = false
     ) {
         val sizeBytes: Int get() = bytes?.size ?: (text?.length ?: 0)
     }
@@ -1602,11 +1628,24 @@ class SendQueue {
      * and the queue stalls behind it until the 120 s
      * turn timeout. Returns the dropped items so the
      * caller can re-arm geofence-originated ones.
+     *
+     * Fixed-destination items ([Item.fixedChat],
+     * record 148) are exempt: their chat was pinned by
+     * the reminder entry, the switch does not move it,
+     * and the runtime retargets the subscription for
+     * that turn at drain time, so the reply does
+     * arrive. Dropping them would lose (or re-arm) a
+     * reminder for a switch that has nothing to do
+     * with it.
      */
     fun removeOtherChatItems(sessionId: String): List<Item> {
-        val dropped = items.filter { it.sessionId != sessionId }
+        val dropped = items.filter {
+            it.sessionId != sessionId && !it.fixedChat
+        }
         if (dropped.isNotEmpty()) {
-            items.removeAll { it.sessionId != sessionId }
+            items.removeAll {
+                it.sessionId != sessionId && !it.fixedChat
+            }
         }
         return dropped
     }

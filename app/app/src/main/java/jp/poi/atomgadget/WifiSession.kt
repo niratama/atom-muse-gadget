@@ -1268,9 +1268,14 @@ class WifiSession(
      * path. Sending/ack run on a worker thread; the reply arrives
      * via [onReply] when the turn completes.
      */
-    fun postVoiceMemo(wav: ByteArray, sessionId: String): Boolean =
+    fun postVoiceMemo(
+        wav: ByteArray, sessionId: String,
+        message: String = ""
+    ): Boolean =
         postChatTurn("voice memo") { cfg ->
-            VoiceMemo.payloadJson(cfg.nodeId, wav, sessionId)
+            VoiceMemo.payloadJson(
+                cfg.nodeId, wav, sessionId, message
+            )
         }
 
     /**
@@ -2361,7 +2366,7 @@ class WifiSession(
         private const val VM_FILE_TIMEOUT_MS = 15_000L
         // Kept in step with GadgetRuntime.VERSION by hand (this
         // file stays Android-free for the JVM tests).
-        private const val USER_AGENT = "atomgadget/0.20.39 (Unihertz Atom; Android 9)"
+        private const val USER_AGENT = "atomgadget/0.20.45 (Unihertz Atom; Android 9)"
         private const val PING_INTERVAL_MS = 20_000L
         private const val MAX_REDIRECTS = 5
         private const val MAX_CONTROL_MESSAGE_BYTES = 256 * 1024

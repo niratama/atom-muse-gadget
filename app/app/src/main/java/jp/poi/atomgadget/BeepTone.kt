@@ -23,8 +23,10 @@ object BeepTone {
         START("start", listOf(880 to 150)),
         STOP("stop", listOf(660 to 120, 0 to 80, 660 to 120)),
         NACK("nack", listOf(220 to 250)),
-        // Badge sound (0.20.23): rising two-tone,
-        // distinct from start/stop feedback.
+        // Badge sound fallback (0.20.23 rising
+        // two-tone; since 0.20.45 the system default
+        // notification sound is primary and this is
+        // only the no-default/failure fallback).
         BADGE("badge", listOf(1046 to 120, 0 to 60, 1568 to 160)),
     }
 

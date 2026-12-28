@@ -215,7 +215,9 @@ class MainActivity : Activity() {
         val enabled: Boolean,
         val transition: Geofence.Transition,
         val latitude: Double?,
-        val longitude: Double?
+        val longitude: Double?,
+        /** Pinned destination chat (record 148). */
+        val targetChatId: String? = null
     )
 
     // @Volatile: read on the NFC binder thread for the
@@ -360,6 +362,8 @@ class MainActivity : Activity() {
     private lateinit var avatarVideoViews: Array<TextureView>
     private lateinit var avatarBorderView: View
     private lateinit var headsetIconView: ImageView
+    /** Pin-attach indicator, top-right (0.20.40). */
+    private lateinit var pinAttachIconView: ImageView
     private lateinit var stateLabelView: TextView
     private lateinit var replyBubble: LinearLayout
     private lateinit var replyView: TextView
@@ -611,6 +615,8 @@ class MainActivity : Activity() {
     private var flickDownY = 0f
     private var flickConsumed = false
     private var sendQueueCount = 0
+    /** Pin armed for next voice memo (0.20.40). */
+    private var pinAttachArmed = false
     @Volatile private var runtime: GadgetRuntime? = null
     /**
      * bindService() has been issued and not yet unbound
@@ -659,6 +665,7 @@ class MainActivity : Activity() {
                 ReplyBubble.displayText(rt.lastReplyText),
                 scrollToBottom = false)
             sendQueueCount = rt.sendQueueCount()
+            pinAttachArmed = rt.pinAttachArmed()
             setAvatar(rt.avatarState)
             setConfirmEnabled(rt.confirmEnabled)
             refreshTtsUi()
@@ -789,6 +796,11 @@ class MainActivity : Activity() {
         override fun onDisplayMap(
             request: OsmMap.DisplayRequest
         ) = runOnUiThread { openDisplayMap(request) }
+        override fun onPinAttachChanged(armed: Boolean) =
+            runOnUiThread {
+                pinAttachArmed = armed
+                updateStateLabel(avatarState)
+            }
         override fun onRecordingLevel(
             active: Boolean, fraction: Float, elapsedMs: Long
         ) = runOnUiThread {
@@ -1857,18 +1869,23 @@ class MainActivity : Activity() {
         if (entries.isEmpty()) {
             geofenceList.addView(listEmptyText(
                 "まだ登録がありません。\n\n" +
-                    "エリアに入ると、定型文を現在のチャットへ" +
-                    "送ってリマインドを返してもらいます。" +
-                    "中心座標は端末内だけに保存され、" +
+                    "エリアに出入りすると、定型文を送信先" +
+                    "チャットへ送ってリマインドを返して" +
+                    "もらいます。送信先は登録ごとに固定" +
+                    "でき、未指定なら発火時に開いている" +
+                    "チャットへ送ります。中心座標は" +
                     "送信文とログには出しません。" +
                     "有効なエリアがある間だけ位置を見ます。"
             ))
             return
         }
+        val chatEntries = sideChatEntries()
         for (e in entries) {
             geofenceList.addView(listRow(
                 title = e.name,
-                subtitle = Geofence.listSubtitle(e),
+                subtitle = Geofence.listSubtitle(e) { id ->
+                    chatEntries.firstOrNull { it.id == id }?.name
+                },
                 selected = e.enabled
             ) {
                 showGeofenceEditDialog(e)
@@ -2024,26 +2041,46 @@ class MainActivity : Activity() {
         val lat = osmMapView.userPinLatitude ?: return
         val lon = osmMapView.userPinLongitude ?: return
         val editMode = mapMode == MapMode.EDIT_CENTRE
-        val items = if (editMode) {
-            arrayOf(
-                "ここについて調べて",
-                "この位置を中心にする",
-                "ピンを消す"
-            )
-        } else {
-            arrayOf(
-                "ここについて調べて",
-                "ここにリマインダー追加",
-                "ピンを消す"
-            )
-        }
+        // "次の音声に位置をつける" (0.20.40, record
+        // 146) in both modes; while armed, a cancel
+        // item rides along.
+        val armed = runtime?.pinAttachArmed() == true
+        val items = mutableListOf(
+            "ここについて調べて",
+            if (editMode) {
+                "この位置を中心にする"
+            } else {
+                "ここにリマインダー追加"
+            },
+            "次の音声に位置をつける"
+        )
+        if (armed) items.add("位置の添付を取り消す")
+        items.add("ピンを消す")
         showTrackedDialog(
             AlertDialog.Builder(this)
                 .setTitle(OsmMap.pinLabel(lat, lon))
-                .setItems(items) { _, which ->
-                    when (which) {
-                        0 -> askAboutMapPin(lat, lon)
-                        1 -> if (editMode) {
+                .setItems(items.toTypedArray()) { _, which ->
+                    when (items[which]) {
+                        "ここについて調べて" ->
+                            askAboutMapPin(lat, lon)
+                        "次の音声に位置をつける" ->
+                            armPinAttach(lat, lon)
+                        "位置の添付を取り消す" -> {
+                            runtime?.cancelPinAttach()
+                            Toast.makeText(
+                                this,
+                                "位置の添付を取り消しました",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                        "ピンを消す" -> {
+                            Log.i(
+                                "AtomGadget",
+                                OsmMap.pinLogLine("clear")
+                            )
+                            osmMapView.clearUserPin()
+                        }
+                        else -> if (editMode) {
                             Log.i(
                                 "AtomGadget",
                                 OsmMap.pinLogLine("centre")
@@ -2082,13 +2119,6 @@ class MainActivity : Activity() {
                                 )
                             )
                         }
-                        else -> {
-                            Log.i(
-                                "AtomGadget",
-                                OsmMap.pinLogLine("clear")
-                            )
-                            osmMapView.clearUserPin()
-                        }
                     }
                 }
                 .setNegativeButton("キャンセル", null)
@@ -2121,6 +2151,38 @@ class MainActivity : Activity() {
         }
     }
 
+    /**
+     * Arm the pin for the next voice memo (0.20.40,
+     * record 146): the location line rides in that
+     * memo's turn. Display mode returns to the chat
+     * so PTT can follow at once; edit mode stays
+     * (draft preserved). Main-screen label shows
+     * 「位置添付待ち」 while armed.
+     */
+    private fun armPinAttach(lat: Double, lon: Double) {
+        val rt = runtime
+        if (rt == null) {
+            Toast.makeText(
+                this, "サービス停止中です",
+                Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
+        rt.armPinAttach(
+            lat, lon, mapTitleView.text.toString()
+        )
+        Toast.makeText(
+            this,
+            "次の音声にピンの位置をつけます" +
+                "（10分以内・1回だけ）",
+            Toast.LENGTH_LONG
+        ).show()
+        if (mapMode == MapMode.DISPLAY) {
+            osmMapView.clearUserPin()
+            showScreen(mapReturnScreen)
+        }
+    }
+
     /** display.map: show a destination (record 142). */
     private fun openDisplayMap(request: OsmMap.DisplayRequest) {
         if (!::osmMapView.isInitialized) return
@@ -2145,6 +2207,36 @@ class MainActivity : Activity() {
         mapConfirmButton.text = "閉じる"
         showScreen(Screen.MAP)
         updateMapFooter()
+    }
+
+    /**
+     * Menu map (0.20.40, record 146): the display map
+     * centred on the current location, so the owner
+     * can drop a pin and use the pin actions (ask /
+     * reminder / attach to next voice) without a
+     * display.map invoke first. No fix: toast, stay.
+     */
+    private fun openCurrentLocationMap() {
+        val current = lastKnownLocation()
+        if (current == null) {
+            Toast.makeText(
+                this,
+                "現在地を取得できません" +
+                    "（位置情報の許可・ONを確認）",
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        }
+        openDisplayMap(
+            OsmMap.DisplayRequest(
+                latitude = current.first,
+                longitude = current.second,
+                name = "現在地",
+                note = null,
+                radiusM = null,
+                zoom = OsmMap.DEFAULT_ZOOM
+            )
+        )
     }
 
     /** Geofence centre fine-tuning (record 142). */
@@ -2621,6 +2713,59 @@ class MainActivity : Activity() {
             setPadding(0, dp(8), 0, 0)
         })
         col.addView(transitionRadios)
+        // Destination chat (0.20.42, record 148): pin
+        // where the canned text lands, so it does not
+        // follow whichever chat is open at fire time.
+        // Choices: current chat (unspecified), main,
+        // then the imported side chats by name; a pin
+        // missing from the list keeps its own row
+        // (Geofence.targetChoices).
+        var targetChatId: String? =
+            draft?.targetChatId ?: existing?.targetChatId
+        col.addView(TextView(this).apply {
+            text = "送信先チャット"
+            textSize = 13f
+            setTextColor(COLOR_MUTED)
+            setPadding(0, dp(8), 0, 0)
+        })
+        lateinit var targetButton: Button
+        fun targetButtonText(): String =
+            Geofence.targetLabelJa(targetChatId) { id ->
+                sideChatEntries()
+                    .firstOrNull { it.id == id }?.name
+            }
+        targetButton = darkButton(targetButtonText()) {
+            val marker = runtime?.markerChatId()
+                ?: SideChatList.normalizeMarkerId(
+                    uiPrefs().getString(
+                        SideChatList.MARKER_CHAT_PREF, null
+                    )
+                )
+            val choices = Geofence.targetChoices(
+                sideChatEntries()
+                    .filter { it.id != marker }
+                    .map { it.name to it.id },
+                targetChatId
+            )
+            showTrackedDialog(
+                AlertDialog.Builder(this)
+                    .setTitle("送信先チャット")
+                    .setItems(
+                        choices.map { (label, target) ->
+                            if (target == targetChatId) {
+                                "✓ $label"
+                            } else {
+                                label
+                            }
+                        }.toTypedArray()
+                    ) { _, which ->
+                        targetChatId = choices[which].second
+                        targetButton.text = targetButtonText()
+                    }
+                    .setNegativeButton("キャンセル", null)
+            )
+        }
+        col.addView(targetButton)
         val onceCheck = CheckBox(this).apply {
             text = "一回だけ（発火後に自動で無効）"
             isChecked = draft?.once ?: existing?.once ?: true
@@ -2679,7 +2824,8 @@ class MainActivity : Activity() {
                         }?.tag as? Geofence.Transition
                         ?: Geofence.Transition.ENTER,
                     latitude = centre.first,
-                    longitude = centre.second
+                    longitude = centre.second,
+                    targetChatId = targetChatId
                 )
             )
         })
@@ -2749,7 +2895,8 @@ class MainActivity : Activity() {
                                 it.id == transitionRadios
                                     .checkedRadioButtonId
                             }?.tag as? Geofence.Transition
-                            ?: Geofence.Transition.ENTER
+                            ?: Geofence.Transition.ENTER,
+                        targetChatId = targetChatId
                     )
                     if (entry == null) {
                         Toast.makeText(
@@ -4668,11 +4815,20 @@ class MainActivity : Activity() {
             else -> state.labelJa
         }
         // Queued sends (0.15.4) ride the state label:
-        // 「考え中…・送信待ち2件」.
-        val label = when {
+        // 「考え中…・送信待ち2件」. An armed map pin
+        // (0.20.40) rides it too and shows even while
+        // idle, so the owner can see the next memo will
+        // carry the pin location (and that it is still
+        // armed): 「位置添付待ち」.
+        val withQueue = when {
             sendQueueCount <= 0 -> base
             base == null -> "送信待ち${sendQueueCount}件"
             else -> "$base・送信待ち${sendQueueCount}件"
+        }
+        val label = when {
+            !pinAttachArmed -> withQueue
+            withQueue == null -> "位置添付待ち"
+            else -> "$withQueue・位置添付待ち"
         }
         // Hidden while idle. Overlaid on the avatar bottom
         // since 0.18.4, so showing it never moves the
@@ -4684,6 +4840,10 @@ class MainActivity : Activity() {
             if (state == AvatarState.RECORDING) COLOR_RECORDING
             else COLOR_ACCENT
         )
+        if (::pinAttachIconView.isInitialized) {
+            pinAttachIconView.visibility =
+                if (pinAttachArmed) View.VISIBLE else View.GONE
+        }
     }
 
     // --- Ticker (0.12.3, extended 0.13.0; slimmed 0.14.0) ---
@@ -4708,6 +4868,14 @@ class MainActivity : Activity() {
             }
             if (avatarState == AvatarState.TOUCH && now >= touchUntilMs) {
                 applyEffectiveAvatar()
+            }
+            // Pin-attach expiry (0.20.40): lazy in the
+            // runtime; the ticker keeps the label honest.
+            if (pinAttachArmed &&
+                runtime?.pinAttachArmed() == false
+            ) {
+                pinAttachArmed = false
+                updateStateLabel(avatarState)
             }
             updateScreensaver(now)
             // Record 114: while recording / waiting /
@@ -6364,6 +6532,7 @@ class MainActivity : Activity() {
                     MenuPageRow.Kind.SETTINGS ->
                         showScreen(Screen.SETTINGS)
                     MenuPageRow.Kind.GEOFENCE -> showGeofenceList()
+                    MenuPageRow.Kind.MAP -> openCurrentLocationMap()
                     MenuPageRow.Kind.ALARM -> showAlarmList()
                     MenuPageRow.Kind.NOTE,
                     MenuPageRow.Kind.VOICE_MODE -> Unit
@@ -6707,6 +6876,38 @@ class MainActivity : Activity() {
             headsetIconView,
             FrameLayout.LayoutParams(dp(32), dp(32)).apply {
                 leftMargin = dp(8); topMargin = dp(8)
+            }
+        )
+
+        // Pin armed for the next voice memo (0.20.40,
+        // record 146): orange pin, top-right; tap to
+        // cancel the arm.
+        pinAttachIconView = ImageView(this).apply {
+            setIcon(this, "ic_location_on")
+            imageTintList = ColorStateList.valueOf(Color.WHITE)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+            background = circleBg(
+                Color.rgb(0xF5, 0x7C, 0x00), filled = true
+            )
+            contentDescription =
+                "次の音声に位置添付中（タップで取消）"
+            visibility = View.GONE
+            isClickable = true
+            setOnClickListener {
+                runtime?.cancelPinAttach()
+                Toast.makeText(
+                    this@MainActivity,
+                    "位置の添付を取り消しました",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+        frame.addView(
+            pinAttachIconView,
+            FrameLayout.LayoutParams(dp(32), dp(32),
+                Gravity.TOP or Gravity.END).apply {
+                rightMargin = dp(8); topMargin = dp(8)
             }
         )
 

@@ -21,6 +21,17 @@ import kotlin.math.sqrt
  * written to logs; the canned text carries the
  * owner-chosen name, time and reminder text. Logs carry
  * distance band / accuracy / result only.
+ *
+ * Destination chat (0.20.42, record 148): an entry may
+ * pin the chat its canned text goes to, so a reminder
+ * registered for one conversation does not land in
+ * whichever chat the device happens to have open when
+ * it fires. [Entry.targetChatId] null = unspecified
+ * (the chat open at fire time, the old behaviour),
+ * "" = main chat, otherwise that side chat's UUID.
+ * Logs carry only whether a target is pinned, never
+ * the id itself beyond the short-prefix convention
+ * used elsewhere — in fact not even that.
  */
 object Geofence {
 
@@ -113,7 +124,13 @@ object Geofence {
          *  across process death in spirit, but stored with
          *  the entry so state stays in one place). */
         val candidateCount: Int = 0,
-        val transition: Transition = Transition.ENTER
+        val transition: Transition = Transition.ENTER,
+        /**
+         * Pinned destination chat (record 148): null =
+         * unspecified (chat open at fire time), "" =
+         * main chat, otherwise a side-chat UUID.
+         */
+        val targetChatId: String? = null
     )
 
     // -------------------------------------------------- validation
@@ -142,6 +159,133 @@ object Geofence {
 
     fun validRadius(v: Int): Boolean = v in RADII_M
 
+    private val CHAT_UUID_RE = Regex(
+        "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-" +
+            "[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+    )
+
+    /** Wire name for the main chat as a pinned target. */
+    const val TARGET_MAIN = "main"
+
+    /**
+     * A pinned target is null (unspecified), "" (main)
+     * or a canonical lowercase UUID. Anything else is
+     * not a destination this device can send to.
+     */
+    fun validTargetChatId(target: String?): Boolean =
+        target == null || target.isEmpty() ||
+            (CHAT_UUID_RE.matches(target) &&
+                target == target.lowercase())
+
+    /**
+     * Normalize a chat_session_id invoke param (record
+     * 148): absent/null = unspecified (null result,
+     * [ok] true), "main" or "" = main chat (""), a UUID
+     * (any case) = that side chat, lowercased. Returns
+     * (ok, target); ok=false for anything else. Unlike
+     * the settings paste path (SideChatId.normalize) no
+     * extraction from surrounding text: invoke params
+     * are machine-made, so strictness catches typos
+     * instead of silently pinning the wrong chat.
+     */
+    fun normalizeTargetChatParam(
+        raw: Any?
+    ): Pair<Boolean, String?> = when (raw) {
+        null -> true to null
+        is String -> {
+            val text = raw.trim()
+            when {
+                text.isEmpty() || text == TARGET_MAIN ->
+                    true to ""
+                CHAT_UUID_RE.matches(text) ->
+                    true to text.lowercase()
+                else -> false to null
+            }
+        }
+        else -> false to null
+    }
+
+    /** Payload form of a target: null / "main" / UUID. */
+    fun targetChatWire(target: String?): String? = when {
+        target == null -> null
+        target.isEmpty() -> TARGET_MAIN
+        else -> target
+    }
+
+    /**
+     * Registry-field form of a target: "" unspecified,
+     * "main", or the UUID. Inverse of
+     * [parseTargetChatField]; null when malformed.
+     */
+    fun targetChatField(target: String?): String =
+        targetChatWire(target) ?: ""
+
+    fun parseTargetChatField(
+        field: String
+    ): Pair<Boolean, String?> = when {
+        field.isEmpty() -> true to null
+        field == TARGET_MAIN -> true to ""
+        CHAT_UUID_RE.matches(field) &&
+            field == field.lowercase() -> true to field
+        else -> false to null
+    }
+
+    /**
+     * Chat a fire actually goes to: the pinned target
+     * when set, else the chat open at fire time
+     * ([currentChatId], "" = main). Resolved at fire
+     * time and pinned onto the queued send, so a later
+     * chat switch cannot move it (record 148).
+     */
+    fun resolveTargetChatId(
+        entry: Entry, currentChatId: String
+    ): String = entry.targetChatId ?: currentChatId
+
+    /** True when the destination is pinned (not current). */
+    fun hasPinnedTarget(entry: Entry): Boolean =
+        entry.targetChatId != null
+
+    /**
+     * Destination choices for the edit dialog: current
+     * chat (unspecified), main, then each known side
+     * chat by name. [chats] is (name, id) pairs from
+     * the imported list. A pinned target missing from
+     * the list (chat deleted / list not imported yet)
+     * still gets a row, labelled by short id, so
+     * editing an entry cannot silently unpin it.
+     */
+    fun targetChoices(
+        chats: List<Pair<String, String>>,
+        pinned: String?
+    ): List<Pair<String, String?>> {
+        val out = ArrayList<Pair<String, String?>>()
+        out.add("現在のチャット" to null)
+        out.add("メイン" to "")
+        val seen = HashSet<String>()
+        for ((name, id) in chats) {
+            if (id.isEmpty() || !seen.add(id)) continue
+            out.add(name to id)
+        }
+        if (!pinned.isNullOrEmpty() && pinned !in seen) {
+            out.add((pinned.take(8) + "…") to pinned)
+        }
+        return out
+    }
+
+    /**
+     * Short destination label for the edit dialog /
+     * list subtitle. [chatName] resolves a side-chat
+     * UUID to its display name (null = unknown).
+     */
+    fun targetLabelJa(
+        target: String?,
+        chatName: (String) -> String? = { null }
+    ): String = when {
+        target == null -> "現在のチャット"
+        target.isEmpty() -> "メイン"
+        else -> chatName(target) ?: (target.take(8) + "…")
+    }
+
     /** A fully validated entry, or null (UI shows a toast). */
     fun validated(
         id: String,
@@ -154,16 +298,19 @@ object Geofence {
         enabled: Boolean,
         inside: Boolean = false,
         candidateCount: Int = 0,
-        transition: Transition = Transition.ENTER
+        transition: Transition = Transition.ENTER,
+        targetChatId: String? = null
     ): Entry? {
         val n = normalizeName(name) ?: return null
         val m = normalizeMessage(message) ?: return null
         if (id.isEmpty() || !validLatitude(latitude) ||
-            !validLongitude(longitude) || !validRadius(radiusM)
+            !validLongitude(longitude) || !validRadius(radiusM) ||
+            !validTargetChatId(targetChatId)
         ) return null
         return Entry(
             id, n, latitude, longitude, radiusM, m,
-            once, enabled, inside, candidateCount, transition
+            once, enabled, inside, candidateCount, transition,
+            targetChatId
         )
     }
 
@@ -184,8 +331,9 @@ object Geofence {
     // One escaped line per entry in ui prefs:
     //   id TAB enabled TAB once TAB inside TAB candidate
     //   TAB radius TAB lat TAB lon TAB name TAB message
-    //   TAB transition (record 143; legacy 10-field lines
-    //   without it parse as ENTER)
+    //   TAB transition TAB target-chat (records 143/148;
+    //   legacy 10-field lines parse as ENTER +
+    //   unspecified target, 11-field as unspecified)
     // Names/messages escape backslash / tab / CR / LF.
     // Malformed lines are skipped on parse so a corrupt
     // pref cannot wedge monitoring.
@@ -202,7 +350,8 @@ object Geofence {
                 e.longitude.toString(),
                 escape(e.name),
                 escape(e.message),
-                e.transition.wire
+                e.transition.wire,
+                targetChatField(e.targetChatId)
             ).joinToString("\t")
         }
 
@@ -211,7 +360,13 @@ object Geofence {
         val out = ArrayList<Entry>()
         for (line in text.split("\n")) {
             val p = line.split("\t")
-            if (p.size != 10 && p.size != 11) continue
+            if (p.size !in 10..12) continue
+            val (targetOk, target) = if (p.size == 12) {
+                parseTargetChatField(p[11].trim())
+            } else {
+                true to null
+            }
+            if (!targetOk) continue
             val entry = validated(
                 id = p[0].trim(),
                 name = unescape(p[8]),
@@ -224,12 +379,13 @@ object Geofence {
                 inside = p[3].trim() == "1",
                 candidateCount = (p[4].toIntOrNull() ?: 0)
                     .coerceIn(0, CONFIRM_FIXES),
-                transition = if (p.size == 11) {
+                transition = if (p.size >= 11) {
                     Transition.fromWire(p[10].trim())
                         ?: continue
                 } else {
                     Transition.ENTER
-                }
+                },
+                targetChatId = target
             ) ?: continue
             if (out.any { it.id == entry.id }) continue
             out.add(entry)
@@ -285,7 +441,9 @@ object Geofence {
             val message: String,
             val once: Boolean,
             val enabled: Boolean,
-            val transition: Transition
+            val transition: Transition,
+            /** Pinned destination; null = unspecified. */
+            val targetChatId: String?
         ) : SetRequest()
         data class Err(val error: String) : SetRequest()
     }
@@ -297,7 +455,12 @@ object Geofence {
      * resetting its inside/candidate state), radius_m
      * (200/300/500, default 300), once (default true),
      * enabled (default true), transition
-     * (enter/exit/both, default enter; record 143).
+     * (enter/exit/both, default enter; record 143),
+     * chat_session_id (record 148: "main" or a side
+     * chat UUID pins the destination; absent/null
+     * leaves it unspecified = chat open at fire time).
+     * An update replaces the whole entry, so omitting
+     * chat_session_id on update unpins it.
      * Coordinates are accepted here because Muse looked
      * the place up; they are echoed in list/set payloads
      * (owner decision 2026-12-26) but never logged.
@@ -377,6 +540,14 @@ object Geofence {
                 "transition must be enter, exit or both"
             )
         }
+        val (targetOk, targetChatId) =
+            normalizeTargetChatParam(params["chat_session_id"])
+        if (!targetOk) {
+            return SetRequest.Err(
+                "chat_session_id must be \"main\" or a " +
+                    "side chat UUID"
+            )
+        }
         val id = when (val raw = params["id"]) {
             null -> null
             is String -> raw.trim().takeIf { validId(it) }
@@ -385,7 +556,7 @@ object Geofence {
         }
         return SetRequest.Ok(
             id, name, latitude, longitude, radiusM,
-            message, once, enabled, transition
+            message, once, enabled, transition, targetChatId
         )
     }
 
@@ -402,7 +573,9 @@ object Geofence {
             "Register an area reminder on this device: when " +
             "the owner crosses the circle boundary " +
             "(transition), the device sends a canned text " +
-            "with the name and message to the current chat. " +
+            "with the name and message to the pinned " +
+            "destination chat (chat_session_id), or the " +
+            "chat open on the device when unpinned. " +
             "Returns the entry id and centre coordinates.",
         "required" to linkedMapOf(
             "name" to linkedMapOf(
@@ -452,6 +625,15 @@ object Geofence {
                 "type" to "string",
                 "description" to
                     "enter, exit or both (default enter)"
+            ),
+            "chat_session_id" to linkedMapOf(
+                "type" to "string",
+                "description" to
+                    "Pin the destination chat: \"main\" " +
+                    "or a side chat UUID. Omit to send " +
+                    "to whichever chat is open on the " +
+                    "device when it fires. Pin the chat " +
+                    "this reminder belongs to when known"
             )
         ),
         "timeout_ms" to 5000
@@ -493,6 +675,8 @@ object Geofence {
             "enabled" to entry.enabled,
             "inside" to entry.inside,
             "transition" to entry.transition.wire,
+            "chat_session_id" to
+                targetChatWire(entry.targetChatId),
             "latitude" to entry.latitude,
             "longitude" to entry.longitude
         )
@@ -521,7 +705,8 @@ object Geofence {
             "messageLen=${entry.message.length} " +
             "radius=${entry.radiusM} once=${entry.once} " +
             "enabled=${entry.enabled} " +
-            "transition=${entry.transition.wire}"
+            "transition=${entry.transition.wire} " +
+            "target=${if (hasPinnedTarget(entry)) "pinned" else "current"}"
 
     // -------------------------------------------------- policy
 
@@ -817,12 +1002,27 @@ object Geofence {
         return "${entries.size}件登録・有効${on}件（タップで一覧・編集）"
     }
 
-    /** Full-screen list row subtitle; no coordinates. */
-    fun listSubtitle(entry: Entry): String {
+    /**
+     * Full-screen list row subtitle; no coordinates.
+     * A pinned destination is named (record 148) so
+     * the owner can see where the reminder will land
+     * without opening the edit dialog; unspecified
+     * stays unmentioned (the old current-chat form).
+     */
+    fun listSubtitle(
+        entry: Entry,
+        chatName: (String) -> String? = { null }
+    ): String {
         val state = if (entry.enabled) "有効" else "無効"
         val once = if (entry.once) "一回だけ" else "毎回"
+        val target = if (hasPinnedTarget(entry)) {
+            "・送信先:" +
+                targetLabelJa(entry.targetChatId, chatName)
+        } else {
+            ""
+        }
         return "$state・${entry.transition.labelJa}・" +
-            "半径${entry.radiusM}m・$once・" +
+            "半径${entry.radiusM}m・$once$target・" +
             "タップで編集・削除"
     }
 }

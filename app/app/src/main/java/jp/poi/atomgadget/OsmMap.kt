@@ -515,6 +515,67 @@ object OsmMap {
     fun pinLogLine(action: String): String =
         "map: pin action=$action"
 
+    // ------------------------------------- pin -> next voice memo
+
+    /**
+     * How long "次の音声に位置をつける" stays armed
+     * (0.20.40, record 146): long enough to close the
+     * map and talk, short enough that a forgotten arm
+     * does not attach a stale place to a later memo.
+     */
+    const val PIN_ATTACH_TTL_MS = 10 * 60 * 1000L
+
+    /**
+     * A pin armed for the next voice memo. Held in
+     * memory only, consumed by the first memo that is
+     * actually submitted, cancelled from the pin
+     * dialog, and dropped after [PIN_ATTACH_TTL_MS].
+     */
+    data class PendingPin(
+        val latitude: Double,
+        val longitude: Double,
+        val contextName: String?,
+        val expiresAtMs: Long
+    ) {
+        fun isExpired(nowMs: Long): Boolean =
+            nowMs >= expiresAtMs
+
+        /** Canned location line for the memo payload. */
+        fun voiceText(): String =
+            pinVoiceText(latitude, longitude, contextName)
+    }
+
+    fun pendingPin(
+        latitude: Double, longitude: Double,
+        contextName: String?, nowMs: Long
+    ): PendingPin = PendingPin(
+        latitude, longitude, contextName,
+        nowMs + PIN_ATTACH_TTL_MS
+    )
+
+    /**
+     * Location line riding in the voice memo's message
+     * field + text item (record 146): the transcript
+     * alone would not say which place the owner means,
+     * so the pin coordinates travel in the same turn.
+     * Sent only after the owner's explicit pin action;
+     * never logged on-device.
+     */
+    fun pinVoiceText(
+        latitude: Double, longitude: Double,
+        contextName: String?
+    ): String {
+        val where = String.format(
+            java.util.Locale.US,
+            "緯度%.6f、経度%.6f", latitude, longitude
+        )
+        val context = contextName?.trim()
+            ?.takeIf { it.isNotEmpty() && it != "地図" }
+            ?.let { "（「$it」の地図で）" } ?: ""
+        return "（この音声は、地図にピンを立てた場所" +
+            "$context（$where）についての話です。）"
+    }
+
     /** Approximate distance label for the map footer. */
     fun distanceLabel(distanceM: Double): String = when {
         !distanceM.isFinite() || distanceM < 0 -> ""

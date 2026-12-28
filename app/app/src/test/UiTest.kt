@@ -89,13 +89,15 @@ fun main() {
             rows.map { it.kind } == listOf(
                 MenuPageRow.Kind.SETTINGS, MenuPageRow.Kind.NOTE,
                 MenuPageRow.Kind.VOICE_MODE,
-                MenuPageRow.Kind.GEOFENCE, MenuPageRow.Kind.ALARM
+                MenuPageRow.Kind.GEOFENCE, MenuPageRow.Kind.MAP,
+                MenuPageRow.Kind.ALARM
             ))
         check("menu placeholders greyed",
             !rows[1].enabled && !rows[2].enabled &&
-            rows[0].enabled && rows[3].enabled && rows[4].enabled)
+            rows[0].enabled && rows[3].enabled &&
+            rows[4].enabled && rows[5].enabled)
         check("menu summaries passed through",
-            rows[3].subtitle == "2件" && rows[4].subtitle == "なし")
+            rows[3].subtitle == "2件" && rows[5].subtitle == "なし")
     }
     check("reply font sizes",
         ReplyFontSize.SMALL.textSp == 15f &&
@@ -863,6 +865,29 @@ fun main() {
             AudioPolicy.isEarphoneOutputType(
                 AudioPolicy.TYPE_BLUETOOTH_SCO) &&
             !AudioPolicy.isEarphoneOutputType(2))
+        check("badge sound is system sound, own routing",
+            AudioPolicy.badgeSoundUsage(false) ==
+                AudioPolicy.USAGE_MEDIA &&
+            AudioPolicy.badgeSoundUsage(true) ==
+                AudioPolicy.USAGE_VOICE_COMMUNICATION &&
+            AudioPolicy.badgeSoundOutputType(
+                wiredPlugged = false,
+                btA2dpPresent = true,
+                scoConnected = false) ==
+                AudioPolicy.TYPE_BLUETOOTH_A2DP &&
+            AudioPolicy.badgeSoundOutputType(
+                wiredPlugged = false,
+                btA2dpPresent = true,
+                scoConnected = true) ==
+                AudioPolicy.TYPE_BLUETOOTH_SCO &&
+            AudioPolicy.badgeSoundOutputType(
+                wiredPlugged = true,
+                btA2dpPresent = true,
+                scoConnected = false) == null &&
+            AudioPolicy.badgeSoundOutputType(
+                wiredPlugged = false,
+                btA2dpPresent = false,
+                scoConnected = false) == null)
         check("mic route priority wired > sco > builtin",
             AudioPolicy.micRoute(true, true, true, true) ==
                 AudioPolicy.MicRoute.WIRED &&
